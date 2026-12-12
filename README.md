@@ -2,89 +2,266 @@
 
 [![CI](https://github.com/desxz/dene/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/desxz/dene/actions/workflows/ci.yml)
 [![Release](https://github.com/desxz/dene/actions/workflows/release.yml/badge.svg)](https://github.com/desxz/dene/releases)
+[![Latest release](https://img.shields.io/github/v/release/desxz/dene)](https://github.com/desxz/dene/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **Try it safely.** Run any command, test suite, or local CI step inside
-a millisecond Copy-on-Write (CoW) snapshot of your workspace. On
-success, review and apply the changes; on failure, the original tree
-is untouched. Hammer the same pristine snapshot in parallel to catch
-flaky tests.
+a millisecond Copy-on-Write (CoW) snapshot of your workspace. Review
+the diff and apply it — or throw it away. If the command fails, your
+real tree is untouched. Hammer the same pristine snapshot in parallel
+to catch flaky tests before they reach CI.
 
-- macOS (APFS `clonefile`) and Linux (Btrfs/XFS reflink via `FICLONE`,
-  rootless OverlayFS via `fuse-overlayfs` when available), with a
-  plain-copy fallback everywhere else.
-- One binary, no daemon, no Docker.
-- Build caches (`target/`, `node_modules/`, `.venv/`, ...) are symlinked
-  back to the real ones so snapshots stay fast; add your own via
-  `.deneignore`.
+```console
+$ dene run -- cargo test
+✔ Command succeeded (1.42s). Changes in isolated snapshot:
+  M  src/auth/token.rs (+18, -4)
+  A  tests/auth_edge_case.rs (+45)
+Apply changes to workspace? [y/N/d]: y
+✔ Applied to workspace.
+
+$ dene hammer -n 30 -j 8 -- pytest tests/auth
+⚠ FLAKY DETECTED: 28 passed, 2 failed (6.7% failure rate).
+
+$ dene ci .github/workflows/ci.yml
+▶ Job "build"
+▶ Step 3 "Run integration tests"
+Step 3 "Run integration tests" failed. [r]ollback & retry | [s]hell in snapshot | [a]bort: r
+↻ Rolled back to checkpoint; retrying step 3 (attempt 2).
+```
+
+- **Millisecond snapshots** on CoW filesystems (APFS `clonefile`,
+  Linux reflink/`FICLONE`, rootless OverlayFS), plain-copy fallback
+  everywhere else.
+- **One binary**, no daemon, no Docker — your host tools run directly.
+- **Agent-friendly**: one stable JSON contract across all commands
+  (see [JSON output](#json-output)).
+- **Cache-aware**: `target/`, `node_modules/`, `.venv/` and friends are
+  shared by symlink instead of cloned, so snapshots stay fast even
+  with multi-GB build directories.
+
+## Contents
+
+- [Why dene?](#why-dene)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Commands](#commands)
+  - [`dene run`](#dene-run)
+  - [`dene hammer`](#dene-hammer)
+  - [`dene ci`](#dene-ci)
+  - [Exit codes](#exit-codes)
+- [JSON output](#json-output)
+- [Configuration](#configuration)
+- [How it works](#how-it-works)
+- [Platform support](#platform-support)
+- [Limitations](#limitations)
+- [FAQ](#faq)
+- [Development](#development)
+- [Contributing](#contributing)
+- [License](#license)
+
+## Why dene?
+
+Two recurring pains in local development and AI-assisted coding:
+
+1. **Irreversible mutations.** A migration, a code generator, or a
+   coding agent rewrites your tree in place. When it goes wrong,
+   `git clean` and rebuilds cost minutes — and untracked work-in-progress
+   is collateral damage.
+2. **Invisible flaky tests.** Tests pass once, then fail randomly in
+   CI because of leftovers from previous runs. `--count=N` loops don't
+   help when every iteration shares (and pollutes) the same directory.
+
+|  | dene | `git stash`/`clean` | `cp -a` + manual diff | Docker |
+|---|---|---|---|---|
+| Isolation | Full tree, incl. untracked files | Tracked (or `-u`) only | Full, manual | Full, image-based |
+| Snapshot cost | Milliseconds (CoW) | Fast, but manual | Full copy, every time | Image build + startup |
+| Rollback | Automatic on failure | Manual | Manual | Automatic |
+| Parallel clean runs | Built in (`hammer`) | No | No | Possible, heavy |
 
 ## Install
 
-Prebuilt binaries for macOS and Linux are published on
-[GitHub Releases](https://github.com/desxz/dene/releases) — download,
-unpack, and put `dene` on your `PATH`.
+Prebuilt binaries for macOS and Linux are on
+[GitHub Releases](https://github.com/desxz/dene/releases):
+
+```sh
+# macOS (Apple Silicon shown; pick your target from the release page)
+tar -xzf dene-v0.1.0-aarch64-apple-darwin.tar.gz
+sudo cp dene-v0.1.0-aarch64-apple-darwin/dene /usr/local/bin/
+
+# verify the download (Linux: sha256sum -c ...)
+shasum -a 256 -c dene-v0.1.0-aarch64-apple-darwin.tar.gz.sha256
+```
 
 Or build from source:
 
 ```sh
 cargo install --git https://github.com/desxz/dene --tag v0.1.0
-# or
+# or, from a checkout:
 cargo build --release   # binary at target/release/dene
 ```
 
-## Quick start (30 seconds)
+Linux binaries are built on Ubuntu 22.04 and need a glibc of that era
+or newer.
+
+## Quick start
 
 ```sh
-# 1. Run a risky refactor in isolation, review, apply or discard
+# 1. The interactive default: review, then y/n/d(diff)
 dene run -- cargo test
-#    ✔ Command succeeded (1.42s). Changes in isolated snapshot:
-#      M  src/auth/token.rs (+18, -4)
-#    Apply changes to workspace? [y/N/d]:
 
-# 2. Non-interactive: auto-apply on success, auto-discard on failure
+# 2. Non-interactive: apply on success, discard on failure
 dene run --apply -- npm test
 
-# 3. Was that new test flaky? 30 parallel runs from one pristine snapshot
-dene hammer -n 30 -j 8 -- pytest tests/auth
-#    ⚠ FLAKY DETECTED: 28 passed, 2 failed (6.7% failure rate).
+# 3. Dry-run / exploration: never touch the real tree
+dene run --discard -- some-generator --force
 
-# 4. Wrap an existing GitHub Actions workflow locally
+# 4. Flakiness hunt: 30 parallel runs from one pristine snapshot
+dene hammer -n 30 -j 8 -- pytest tests/auth
+
+# 5. Run a GitHub Actions workflow locally, with per-step checkpoints
 dene ci .github/workflows/ci.yml
-#    Every run: step gets a checkpoint snapshot first. On failure:
-#    Step 3 "Run integration tests" failed. [r]ollback & retry | [s]hell in snapshot | [a]bort:
 ```
 
-Machine-readable output for agents/scripts: `dene run --json`,
-`dene hammer --json`, `dene ci --json`. All three emit one JSON object
-on stdout — including runtime errors — with a stable envelope:
-`command` (`"run"`/`"hammer"`/`"ci"`), `schema_version` (currently 1),
-`success` (bool), and `exit_code` (int). Command-specific fields:
-diff lists (`added`/`modified`/`deleted`/`added_dirs`/`deleted_dirs`)
-for `run`/`ci`; run counts and per-failure output for `hammer`; and
-for a failed `ci` step the captured output plus `discarded_changes`
-(what the aborted run would have applied). Exit codes mirror the
-wrapped command (hammer returns 1 when flakiness or a deterministic
-failure is detected, 130 when interrupted; argument-parsing errors
-exit 2 with usage text like any clap binary).
+The `--` separator is recommended but optional (`dene run cargo test`
+works too), and a single quoted shell snippet is executed via `sh -c`:
+`dene run --apply -- "make && make test"`.
 
-## Flags
+## Commands
 
-`dene run`: `--apply/-y`, `--discard`, `--no-cache-bypass`, `--keep-sandbox`, `--timeout <s>`, `--json`
+### `dene run`
 
-`dene hammer`: `-n/--runs` (default 20), `-j/--jobs` (default half the
-logical cores, min 1), `--fail-fast`, `--no-cache-bypass`, `--timeout <s>`, `--json`
+Run one command in an isolated snapshot. On success (exit 0) the
+changed files are summarised and you choose: `y` apply, `n`/Enter
+discard, `d` show the unified diff and ask again. On failure the
+workspace is guaranteed untouched.
 
-`dene ci <file>`: `--job <name>`, `--step` (pause before every step),
-`--discard` (never apply at the end), `--no-cache-bypass`,
-`--timeout <s>` (per step), `--json`
+| Flag | Effect |
+|---|---|
+| `-y`, `--apply` | Apply automatically on success (still discarded on failure) |
+| `--discard` | Never apply (dry-run) |
+| `--no-cache-bypass` | Fully isolate cache dirs too (`target/` is cloned, not symlinked) |
+| `--keep-sandbox` | Keep the sandbox after exit and print its path (debugging) |
+| `--timeout <s>` | Kill the command after N seconds (exit code 137) |
+| `--json` | One JSON report on stdout; never prompts unless `--apply` is also given |
 
-## `.deneignore`
+### `dene hammer`
 
-One path per line (relative to the workspace root, or a bare name with
-`*` globs applying at any depth; a leading `/` anchors at the root).
-Listed paths are shared with the real workspace instead of being
-copied — writes go straight through, and they never show up in diffs.
-Intended for build caches and logs. (Legacy `.snapignore` files are
-still read.)
+Run a test command N times, each time from a fresh clone of one
+pristine base snapshot, with bounded parallelism.
+
+| Flag | Effect |
+|---|---|
+| `-n`, `--runs <N>` | Total runs (default 20) |
+| `-j`, `--jobs <N>` | Parallel workers (default: half the logical cores, min 1) |
+| `--fail-fast` | Stop launching new runs after the first failure |
+| `--no-cache-bypass` | Fully isolate cache dirs per worker |
+| `--timeout <s>` | Kill each run after N seconds |
+| `--json` | JSON report (output included for failing runs only) |
+
+Outcomes are reported as `Deterministic` (all passed),
+`FLAKY DETECTED` (mixed results, with the first failure's output), or
+`Deterministic failure` (all failed).
+
+### `dene ci`
+
+Execute the `run:` steps of a GitHub Actions workflow locally. A
+checkpoint snapshot is taken before every step; a failed step offers
+`[r]ollback & retry`, `[s]hell in snapshot`, or `[a]bort`. When all
+steps succeed, the accumulated changes are applied to the workspace
+(unless `--discard`).
+
+| Flag | Effect |
+|---|---|
+| `--job <name>` | Run only this job (original id or expanded matrix name) |
+| `--step` | Pause before every step: Enter = run, `s` = shell, `a` = abort |
+| `--discard` | Never apply the accumulated changes at the end |
+| `--no-cache-bypass` | Disable cache sharing |
+| `--timeout <s>` | Kill each step attempt after N seconds |
+| `--json` | JSON report; failures abort without prompting |
+
+Supported workflow features: full YAML (serde_yaml) including
+**anchors/aliases**; `env:` at workflow/job/step level (merged
+workflow → job → step, last wins); `defaults.run.{shell,working-directory}`;
+step `working-directory:` and `shell:` (`bash`/`sh`/explicit path);
+`strategy.matrix` with `exclude`/`include`, expanded into one job per
+combination (named e.g. `build (os=ubuntu, node=20)`); and
+`${{ matrix.* }}` / `${{ env.* }}` substitution in names, `run:`
+scripts and env values. Remote `uses:` steps are skipped with a
+warning — your local checkout is used as-is. Other `${{ }}`
+expressions (e.g. `github.*`) are passed through literally.
+
+### Exit codes
+
+| Situation | Code |
+|---|---|
+| Wrapped command succeeds (changes applied or discarded) | 0 |
+| Wrapped command/step fails | the command's own exit code |
+| Executable not found | 127 |
+| Killed by `--timeout` | 137 |
+| Changes could not be written back | 1 |
+| `hammer`: flaky or deterministic failure | 1 |
+| Interrupted (Ctrl+C/SIGINT) | 130 |
+| Usage errors (bad flags, `--runs 0`) | 2 |
+
+## JSON output
+
+All three commands emit exactly one JSON object on stdout in `--json`
+mode — including runtime errors. The envelope is stable across
+commands:
+
+- `command` — `"run"` | `"hammer"` | `"ci"`
+- `schema_version` — currently `1`
+- `success` — bool
+- `exit_code` — int, matching the process exit code
+
+Example (`dene run --json`, pretty-printed with `jq`; on the wire it
+is a single compact line):
+
+```json
+{
+  "command": "run",
+  "schema_version": 1,
+  "success": true,
+  "exit_code": 0,
+  "applied": false,
+  "apply_failures": [],
+  "duration_ms": 8,
+  "sandbox": null,
+  "added": ["added.txt"],
+  "modified": ["src.txt"],
+  "deleted": [],
+  "added_dirs": [],
+  "deleted_dirs": []
+}
+```
+
+Command-specific fields:
+
+- **`run`** — `duration_ms`, `applied`, `apply_failures` (paths that
+  could not be written), `sandbox` (path when `--keep-sandbox`),
+  `error` (when the command could not be started), plus the diff
+  lists above.
+- **`hammer`** — `runs`, `completed`, `passed`, `failed`, `flaky`,
+  `deterministic_failure`, `interrupted`, `avg_duration_ms`, and
+  `results` with per-failure `{run, exit_code, duration_ms, stdout,
+  stderr}` (passing runs' output is omitted to keep reports small).
+- **`ci`** — `steps_run`, `steps_skipped`, the diff lists on success;
+  on failure `failed_step {index, name}`, the captured `stdout`/
+  `stderr` of the failing step, and `discarded_changes` (the diff
+  that was rolled back).
+
+Argument-parsing errors exit 2 with usage text on stderr, like any
+clap binary; everything after argument parsing honours `--json`.
+
+## Configuration
+
+### `.deneignore`
+
+Paths the sandbox should *share* with the real workspace instead of
+cloning — writes go straight through, and they never appear in diffs.
+One pattern per line: a bare name or `*` glob matches at any depth;
+a pattern containing `/` is workspace-relative; a leading `/` anchors
+at the root.
 
 ```
 target
@@ -92,72 +269,132 @@ build
 *.log
 ```
 
+By default these cache locations are already shared: `target/`,
+`node_modules/`, `.next/`, `.nuxt/`, `.venv/`, `venv/`,
+`__pycache__/`, `.pytest_cache/` — plus Cargo's `target` via
+`CARGO_TARGET_DIR` injection for Rust projects. Use
+`--no-cache-bypass` to clone them too. Legacy `.snapignore` files are
+still read.
+
+### Environment variables
+
+| Variable | Effect |
+|---|---|
+| `DENE_NO_OVERLAY=1` | Linux: skip the OverlayFS attempt (copy instead). `SNAP_NO_OVERLAY` is also honored. |
+| `CARGO_TARGET_DIR` | Respected as-is; dene only fills it in when unset (shared `target/` with bypass, sandbox-local without). |
+| `SHELL` | Shell opened by `ci` recovery / `--step` (`s` command). |
+| `TMPDIR` | Sandbox root (`$TMPDIR/dene_workspaces`, mode 0700). Keep it on the same filesystem as your workspace for CoW speed. |
+
 ## How it works
 
-1. **Snapshot.** The workspace is cloned into `$TMPDIR/dene_workspaces`
-   (mode 0700): APFS `clonefile` on macOS, `FICLONE` reflinks on
-   Btrfs/XFS, a rootless `fuse-overlayfs` mount on Linux when
-   available, else a plain copy. Cache directories are symlinked back
-   to the originals instead of being cloned, so snapshots stay
-   millisecond-fast even with a multi-GB `target/`.
-2. **Run.** Your command executes inside the clone with stdio
-   inherited; `hammer` clones per-worker from one pristine base;
-   `ci` checkpoints before every step.
+```
+                ┌─────────────┐
+ workspace ────▶│   sandbox   │── run ──▶ diff ──▶ apply / discard
+  (real tree)   │  (CoW clone)│
+                └─────────────┘
+ hammer:  base snapshot ──▶ N parallel clones, one per run
+ ci:      checkpoint before each step; rollback = sync from checkpoint
+```
+
+1. **Snapshot.** The workspace is cloned into `$TMPDIR/dene_workspaces`:
+   APFS `clonefile` per file on macOS; Linux tries `FICLONE` reflinks,
+   then a rootless `fuse-overlayfs` mount, then a plain copy. Cache
+   dirs (above) are symlinked to the originals instead of cloned; on
+   OverlayFS they are shadowed by a synthetic lower layer of symlinks,
+   so a multi-GB `target/` is never walked. Sandbox roots are mode
+   0700 and always live outside your project.
+2. **Run.** The command executes in the clone with stdio inherited
+   (interactive tools work). `hammer` clones each worker from one
+   pristine base; `ci` keeps checkpoint snapshots between steps.
 3. **Diff & apply.** Added/modified/deleted files *and* directories
-   are computed (length + mode + streamed content hash). Applying
-   writes each file to a sibling temp name and renames it atomically;
-   any file that cannot be written is reported and exits non-zero.
+   are computed (length + mode + streamed content hash; mtime
+   equality is only trusted on filesystems whose timestamp resolution
+   dene probes). Applying writes each file next to its target and
+   renames atomically; failures are reported per path and exit
+   non-zero — success is never claimed for a partial apply.
 4. **Cleanup.** Sandboxes remove themselves on drop — including on
-   panic and Ctrl+C. On Linux overlay snapshots the FUSE mount is
-   unmounted first.
+   panic and Ctrl+C. Overlay mounts are unmounted first.
 
-## Notes & limits
+## Platform support
 
-- Sandboxes are removed on exit — including on panic and
-  Ctrl+C/SIGINT. In `hammer`, Ctrl+C interrupts every worker and
-  exits with code 130.
-- Empty directories are tracked like files: creating or removing one
-  in the sandbox is reflected on apply (and on CI rollback). If the
-  wrapped command cannot be executed at all, `dene run` exits 127
-  (not found) and still emits a JSON report with an `error` field
-  under `--json`.
-- If a change cannot be written back (read-only directory, disk full),
-  dene reports every failed path and exits non-zero instead of
-  claiming success.
-- `.git` is cloned into the sandbox (so git works there) but never
-  diffed or applied back.
-- On filesystems without CoW, dene falls back to a full copy with a
-  one-line warning.
-- `dene ci` parses workflows with serde_yaml (full YAML syntax,
-  including anchors/aliases): `env:` at workflow/job/step level,
-  `defaults.run.{shell,working-directory}`, step
-  `working-directory:`/`shell:`, `strategy.matrix` (axes +
-  `exclude`/`include`) expanded into one job per combination, and
-  `${{ matrix.* }}` / `${{ env.* }}` substitution. `uses:` steps are
-  skipped with a warning; other `${{ }}` expressions pass through
-  literally. With `--json`, step output is captured and only a
-  failing step's output is included in the report, so stdout stays
-  valid JSON. Env layering merges workflow → job → step (last wins),
-  and the shell and `${{ env.* }}` see the same merged values.
-- On Linux, snapshots try reflink (Btrfs/XFS) first, then a rootless
-  OverlayFS mount via `fuse-overlayfs` when available, then a plain
-  copy. Set `DENE_NO_OVERLAY=1` to skip the overlay attempt
-  (`SNAP_NO_OVERLAY` is still honored). Cache paths are shadowed by a
-  synthetic lower layer of symlinks, so a multi-GB `target/` is
-  never walked. Each overlay sandbox runs a helper FUSE process
-  that is unmounted and removed on exit; `--keep-sandbox` leaves
-  the mount active (unmount with `fusermount3 -u <path>`).
-- Isolation is filesystem-only: parallel `hammer` workers share the
-  network, so tests binding the same TCP port can still collide.
-- Special files (FIFOs, sockets, device nodes) are not cloned or
-  applied; hardlinks become independent files in the sandbox.
+| Platform | Mechanism | Notes |
+|---|---|---|
+| macOS (APFS) | `clonefile(2)` per file | Primary development platform |
+| Linux — Btrfs / XFS / bcachefs | `FICLONE` reflink per file | No privileges needed |
+| Linux — other filesystems | OverlayFS via `fuse-overlayfs` if installed, else copy fallback | `DENE_NO_OVERLAY=1` forces copy |
+| Elsewhere | Plain copy | Correct, just slower (one warning line) |
+| Windows | — | Not supported |
+
+Linux prebuilt binaries require glibc ≥ 2.35 (Ubuntu 22.04 era).
+
+## Limitations
+
+- **Filesystem isolation only.** `hammer` workers share the network:
+  tests binding the same TCP port can still collide.
+- **No network/device special files.** FIFOs, sockets and device
+  nodes are not cloned or applied; hardlinks become independent
+  files inside the sandbox.
+- **`.git` is never applied back.** It is cloned so git commands work
+  in the sandbox, but diffs deliberately exclude it.
+- **Cache sharing is write-through.** With the default bypass,
+  commands writing to `target/`/`node_modules/` modify the real cache
+  (that's the point) — use `--no-cache-bypass` for full isolation.
+- **Interactive stdin is shared.** A command that reads stdin (e.g.
+  `cat`) consumes input meant for the `[y/N/d]` prompt; prefer
+  `--apply`/`--discard` in scripts.
+- **Overlay sandboxes run a helper process** (`fuse-overlayfs`) for
+  their lifetime. `--keep-sandbox` leaves the mount active;
+  unmount with `fusermount3 -u <path>`.
+- **Killing dene with SIGKILL** (or losing power) can orphan the
+  in-flight sandbox under `$TMPDIR/dene_workspaces` — same contract
+  as any temp directory; it is safe to delete.
+
+## FAQ
+
+**Does dene replace git?**
+No. dene is an ephemeral execution sandbox; git remains your history.
+Inside the sandbox git works normally, but `.git` changes are never
+applied back — committing in a sandbox has no effect on your repo.
+
+**Do I need Docker?**
+No. dene calls host filesystem primitives directly: your compilers,
+test runners and scripts run natively, with your real caches.
+
+**Why is my snapshot slow with a fallback warning?**
+Your filesystem (or `$TMPDIR`, if it's a different volume) doesn't
+support CoW cloning — `clonefile`/`FICLONE` fail, e.g. with `EXDEV`
+across volumes. Point `TMPDIR` at the same volume as the workspace,
+or use a reflink-capable filesystem.
+
+**Can coding agents use it?**
+Yes — that's a primary use case: `dene run --json --apply -- <cmd>`
+for guarded execution, `dene hammer --json` for flakiness checks,
+`dene ci --json` for local workflow runs. See
+[JSON output](#json-output) for the contract.
+
+**Where do sandboxes live?**
+`$TMPDIR/dene_workspaces/dene-*` (mode 0700), removed on exit.
+`--keep-sandbox` preserves one for debugging and prints its path.
 
 ## Development
+
+Requirements: Rust 1.88+ (edition 2024).
 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+```
+
+Project layout:
+
+```
+src/
+  backend/      snapshot engines: APFS clonefile, Linux reflink/overlay, copy
+  runner/       run / hammer / ci engines
+  diff_engine   tree diffing + atomic apply
+  cache_bypass  shared-cache (symlink) policy + .deneignore handling
+tests/          integration suites for run / hammer / ci
 ```
 
 Dogfood it — run dene's own CI workflow inside dene:
@@ -166,8 +403,19 @@ Dogfood it — run dene's own CI workflow inside dene:
 dene ci --discard .github/workflows/ci.yml
 ```
 
-Releases are cut by tagging: push a `v*` tag and the release workflow
-builds, checksums, and publishes binaries for macOS and Linux.
+Releases: push a `v*` tag; the release workflow builds macOS/Linux
+binaries for four targets, checksums them, and publishes a GitHub
+Release with notes.
+
+## Contributing
+
+Issues and pull requests are welcome. Before opening a PR:
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
+  and `cargo test` pass;
+- new behaviour comes with tests (the suite is the spec for the JSON
+  envelope and exit codes — breaking changes bump `schema_version`);
+- README examples still work verbatim.
 
 ## License
 
