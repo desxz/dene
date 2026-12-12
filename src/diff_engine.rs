@@ -131,7 +131,40 @@ fn file_hash(path: &Path) -> Option<u64> {
     Some(h.finish())
 }
 
-fn same_entry(a: &EntryKind, b: &EntryKind, a_path: &Path, b_path: &Path) -> bool {
+/// Probe the modified tree's filesystem timestamp resolution: write a
+/// probe file, set its mtime 1ns ahead, read it back. On filesystems
+/// with coarse timestamps (FAT, some network/overlay setups) two
+/// different writes can land on the same stored mtime, so mtime
+/// equality must not be trusted there. Probe failure also means
+/// "do not trust" — hashing is always the safe fallback.
+fn mtime_trusted(root: &Path) -> bool {
+    fn probe(root: &Path) -> Option<bool> {
+        let probe = root.join(format!(".dene-probe-{}", std::process::id()));
+        let file = fs::File::create(&probe).ok()?;
+        let base = SystemTime::now();
+        let target = base + std::time::Duration::from_nanos(1);
+        file.set_times(std::fs::FileTimes::new().set_modified(target))
+            .ok()?;
+        drop(file);
+        let read_back = fs::metadata(&probe).ok()?.modified().ok()?;
+        let _ = fs::remove_file(&probe);
+        Some(
+            read_back
+                .duration_since(base)
+                .map(|d| d <= std::time::Duration::from_millis(1))
+                .unwrap_or(false),
+        )
+    }
+    probe(root).unwrap_or(false)
+}
+
+fn same_entry(
+    a: &EntryKind,
+    b: &EntryKind,
+    a_path: &Path,
+    b_path: &Path,
+    trust_mtime: bool,
+) -> bool {
     match (a, b) {
         (EntryKind::Symlink(x), EntryKind::Symlink(y)) => x == y,
         (
@@ -149,7 +182,7 @@ fn same_entry(a: &EntryKind, b: &EntryKind, a_path: &Path, b_path: &Path) -> boo
             if la != lb || oa != ob {
                 return false;
             }
-            if ma == mb {
+            if ma == mb && trust_mtime {
                 return true;
             }
             matches!(
@@ -165,11 +198,12 @@ pub fn compute_diff(base: &Path, modified: &Path, excludes: &[PathBuf]) -> DiffR
     let (base_files, base_dirs) = collect(base, excludes);
     let (mod_files, mod_dirs) = collect(modified, excludes);
     let mut report = DiffReport::default();
+    let trust_mtime = mtime_trusted(modified);
     for (rel, new) in &mod_files {
         match base_files.get(rel) {
             None => report.added.push(rel.clone()),
             Some(old) => {
-                if !same_entry(old, new, &base.join(rel), &modified.join(rel)) {
+                if !same_entry(old, new, &base.join(rel), &modified.join(rel), trust_mtime) {
                     report.modified.push(rel.clone());
                 }
             }
