@@ -91,10 +91,9 @@ pub fn try_mount(
         }
         match child.try_wait()? {
             Some(status) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("fuse-overlayfs exited with {status}"),
-                ));
+                return Err(io::Error::other(format!(
+                    "fuse-overlayfs exited with {status}"
+                )));
             }
             None if Instant::now() >= deadline => {
                 let _ = child.kill();
