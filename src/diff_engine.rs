@@ -141,19 +141,17 @@ fn mtime_trusted(root: &Path) -> bool {
     fn probe(root: &Path) -> Option<bool> {
         let probe = root.join(format!(".dene-probe-{}", std::process::id()));
         let file = fs::File::create(&probe).ok()?;
-        let base = SystemTime::now();
-        let target = base + std::time::Duration::from_nanos(1);
+        // A fixed instant with a deliberately un-round nanosecond
+        // fraction: probe-at-now can land luckily on a coarse tick
+        // boundary and report false confidence. Any granularity above
+        // 1ns perturbs this value, so trust requires an exact read-back.
+        let target = SystemTime::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456_789);
         file.set_times(std::fs::FileTimes::new().set_modified(target))
             .ok()?;
         drop(file);
         let read_back = fs::metadata(&probe).ok()?.modified().ok()?;
         let _ = fs::remove_file(&probe);
-        Some(
-            read_back
-                .duration_since(base)
-                .map(|d| d <= std::time::Duration::from_millis(1))
-                .unwrap_or(false),
-        )
+        Some(read_back == target)
     }
     probe(root).unwrap_or(false)
 }
