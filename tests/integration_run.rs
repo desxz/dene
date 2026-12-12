@@ -1,0 +1,400 @@
+mod common;
+
+use std::fs;
+use std::path::Path;
+
+use common::{
+    Proj, combined, send_sigint, spawn_dene, wait_for_workspaces, wait_timeout, workspace_entries,
+};
+
+fn modify_script() -> &'static str {
+    "printf 'changed\\n' > src.txt; printf 'new\\n' > added.txt"
+}
+
+#[test]
+fn apply_flag_applies_changes() {
+    let p = Proj::new("apply");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(&["run", "--apply", "--", "sh", "-c", modify_script()], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("src.txt").as_deref(), Some("changed\n"));
+    assert_eq!(p.read("added.txt").as_deref(), Some("new\n"));
+    let text = combined(&out);
+    assert!(text.contains("Command succeeded"), "{text}");
+    assert!(text.contains("src.txt"), "{text}");
+    assert!(text.contains("added.txt"), "{text}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = p.tmpdir.join("dene_workspaces");
+        if ws.exists() {
+            let mode = fs::metadata(&ws).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "sandbox root must be private");
+        }
+    }
+}
+
+#[test]
+fn failed_command_discards_and_preserves_exit_code() {
+    let p = Proj::new("fail");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(
+        &[
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "printf 'bad\\n' > src.txt; printf 'x\\n' > added.txt; exit 3",
+        ],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", combined(&out));
+    assert_eq!(p.read("src.txt").as_deref(), Some("hello\n"));
+    assert!(!p.exists("added.txt"));
+    assert!(
+        combined(&out).contains("Workspace untouched"),
+        "{}",
+        combined(&out)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_dir_snapshot_and_failed_apply_exit_nonzero() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Proj::new("readonly");
+    p.write("ro/.keep", "");
+    let ro = p.dir.join("ro");
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+    // The command makes its sandbox copy writable, so only the apply back
+    // to the read-only original directory can fail.
+    let out = p.dene(
+        &[
+            "run",
+            "--apply",
+            "--",
+            "sh",
+            "-c",
+            "chmod 755 ro && printf 'x\\n' > ro/new.txt",
+        ],
+        "",
+    );
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("Failed to apply"), "{text}");
+    assert!(!p.exists("ro/new.txt"));
+}
+
+#[test]
+fn discard_flag_never_applies() {
+    let p = Proj::new("discard");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(&["run", "--discard", "--", "sh", "-c", modify_script()], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("src.txt").as_deref(), Some("hello\n"));
+    assert!(!p.exists("added.txt"));
+}
+
+#[test]
+fn interactive_yes_applies_no_discards() {
+    let p = Proj::new("yes");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(&["run", "--", "sh", "-c", modify_script()], "y\n");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("src.txt").as_deref(), Some("changed\n"));
+
+    let p = Proj::new("no");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(&["run", "--", "sh", "-c", modify_script()], "\n");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("src.txt").as_deref(), Some("hello\n"));
+    assert!(!p.exists("added.txt"));
+}
+
+#[test]
+fn interactive_diff_shows_unified_diff_then_applies() {
+    let p = Proj::new("diff");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(&["run", "--", "sh", "-c", modify_script()], "d\ny\n");
+    assert!(out.status.success(), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("-hello"), "{text}");
+    assert!(text.contains("+changed"), "{text}");
+    assert_eq!(p.read("src.txt").as_deref(), Some("changed\n"));
+}
+
+#[test]
+fn json_output_is_machine_readable() {
+    let p = Proj::new("json");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(&["run", "--json", "--", "sh", "-c", modify_script()], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout must be pure JSON");
+    assert_eq!(v["success"], serde_json::json!(true));
+    assert_eq!(v["exit_code"], serde_json::json!(0));
+    assert_eq!(v["command"], serde_json::json!("run"));
+    assert_eq!(v["schema_version"], serde_json::json!(1));
+    assert_eq!(v["applied"], serde_json::json!(false));
+    assert!(
+        v["modified"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "src.txt")
+    );
+    assert!(
+        v["added"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "added.txt")
+    );
+    assert_eq!(p.read("src.txt").as_deref(), Some("hello\n"));
+}
+
+#[test]
+fn deletions_apply_on_apply() {
+    let p = Proj::new("del");
+    p.write("gone.txt", "x\n").write("keep.txt", "y\n");
+    let out = p.dene(&["run", "--apply", "--", "rm", "gone.txt"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(!p.exists("gone.txt"));
+    assert!(p.exists("keep.txt"));
+}
+
+#[test]
+fn executable_bit_preserved_on_apply() {
+    let p = Proj::new("exec");
+    p.write("script.sh", "echo hi\n");
+    let out = p.dene(
+        &["run", "--apply", "--", "sh", "-c", "chmod +x script.sh"],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(p.dir.join("script.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "executable bit lost: {mode:o}");
+    }
+}
+
+#[test]
+fn cache_bypass_target_shared_and_excluded_from_diff() {
+    let p = Proj::new("cache");
+    p.write("src.txt", "hello\n")
+        .write("target/keep.txt", "k\n");
+    let out = p.dene(
+        &[
+            "run",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "printf 'out\\n' > target/out.txt; printf 'y\\n' > src.txt",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let all: Vec<String> = ["added", "modified", "deleted"]
+        .iter()
+        .flat_map(|k| {
+            v[*k]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(
+        !all.iter().any(|x| x.starts_with("target/")),
+        "diff leaked target: {all:?}"
+    );
+    // target is symlinked back to the real one: the write lands in the original.
+    assert!(
+        p.exists("target/out.txt"),
+        "shared build cache not written through"
+    );
+    // but normal files were not applied (json without --apply discards)
+    assert_eq!(p.read("src.txt").as_deref(), Some("hello\n"));
+}
+
+#[test]
+fn no_cache_bypass_fully_isolates_target() {
+    let p = Proj::new("nocache");
+    p.write("src.txt", "hello\n")
+        .write("target/keep.txt", "k\n");
+    let out = p.dene(
+        &[
+            "run",
+            "--json",
+            "--no-cache-bypass",
+            "--",
+            "sh",
+            "-c",
+            "printf 'out\\n' > target/out.txt",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        v["added"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "target/out.txt")
+    );
+    assert!(!p.exists("target/out.txt"));
+}
+
+#[test]
+fn keep_sandbox_leaves_dir_and_prints_path() {
+    let p = Proj::new("keep");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(
+        &[
+            "run",
+            "--discard",
+            "--keep-sandbox",
+            "--",
+            "sh",
+            "-c",
+            modify_script(),
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let text = combined(&out);
+    let ws_root = p.tmpdir.join("dene_workspaces");
+    let kept: Vec<&Path> = text
+        .split_whitespace()
+        .filter_map(|w| {
+            let trimmed = w.trim_matches(|c: char| {
+                !c.is_alphanumeric() && c != '/' && c != '_' && c != '-' && c != '.'
+            });
+            let path = Path::new(trimmed);
+            path.parent().and_then(|parent| {
+                if parent == ws_root.as_path() {
+                    Some(path)
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+    assert!(!kept.is_empty(), "sandbox path not printed:\n{text}");
+    assert!(
+        kept[0].exists(),
+        "kept sandbox missing: {}",
+        kept[0].display()
+    );
+    let _ = fs::remove_dir_all(kept[0]);
+}
+
+#[test]
+fn empty_dirs_created_and_removed_on_apply() {
+    let p = Proj::new("emptydir");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(
+        &["run", "--apply", "--", "sh", "-c", "mkdir -p newempty/sub"],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(p.dir.join("newempty/sub").is_dir(), "empty dir not applied");
+    assert!(combined(&out).contains("newempty/"), "{}", combined(&out));
+
+    let out = p.dene(&["run", "--apply", "--", "rm", "-rf", "newempty"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(
+        !p.dir.join("newempty").exists(),
+        "deleted dir survived apply"
+    );
+}
+
+#[test]
+fn json_spawn_error_is_json_with_exit_127() {
+    let p = Proj::new("jsonspawn");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(
+        &[
+            "run",
+            "--json",
+            "--",
+            "definitely-not-a-real-binary-snapxyz",
+        ],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(127), "{}", combined(&out));
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout must be pure JSON");
+    assert_eq!(v["success"], serde_json::json!(false));
+    assert_eq!(v["exit_code"], serde_json::json!(127));
+    assert!(v["error"].as_str().is_some_and(|e| !e.is_empty()));
+}
+
+#[test]
+fn timeout_kills_long_command_and_discards() {
+    let p = Proj::new("timeout");
+    p.write("src.txt", "hello\n");
+    let start = std::time::Instant::now();
+    let out = p.dene(&["run", "--timeout", "1", "--", "sleep", "5"], "");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(4),
+        "timeout did not kill the child promptly"
+    );
+    assert_eq!(out.status.code(), Some(137), "{}", combined(&out));
+    assert!(combined(&out).contains("Workspace untouched"));
+    assert_eq!(p.read("src.txt").as_deref(), Some("hello\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_retarget_preserved_on_apply() {
+    let p = Proj::new("symlink");
+    p.write("a.txt", "a\n").write("b.txt", "b\n");
+    std::os::unix::fs::symlink("a.txt", p.dir.join("link")).unwrap();
+    let out = p.dene(
+        &["run", "--apply", "--", "sh", "-c", "ln -sf b.txt link"],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let target = std::fs::read_link(p.dir.join("link")).unwrap();
+    assert_eq!(target, std::path::PathBuf::from("b.txt"));
+}
+
+#[test]
+fn command_without_double_dash_and_single_string_shell_form() {
+    let p = Proj::new("nodash");
+    p.write("src.txt", "hello\n");
+    // no `--` separator
+    let out = p.dene(&["run", "--apply", "touch", "made.txt"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(p.exists("made.txt"));
+    // single quoted shell snippet as one argument
+    let out = p.dene(&["run", "--apply", "--", "printf 'x\\n' > shell.txt"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("shell.txt").as_deref(), Some("x\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_cleans_up_sandbox() {
+    let p = Proj::new("ctrlc");
+    p.write("src.txt", "hello\n");
+    let child = spawn_dene(&p, &["run", "--", "sleep", "30"]);
+    wait_for_workspaces(&p.tmpdir, 1, 10);
+    send_sigint(child.id());
+    let out = wait_timeout(child, 10);
+    assert!(!out.status.success());
+    let leftovers = workspace_entries(&p.tmpdir);
+    assert!(leftovers.is_empty(), "orphaned sandboxes: {leftovers:?}");
+    assert_eq!(p.read("src.txt").as_deref(), Some("hello\n"));
+}

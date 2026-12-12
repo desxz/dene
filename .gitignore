@@ -1,0 +1,5 @@
+/target
+.DS_Store
+/dene-v*/
+dene-v*.tar.gz
+dene-v*.tar.gz.sha256

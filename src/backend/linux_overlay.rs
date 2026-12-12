@@ -1,0 +1,166 @@
+//! Rootless OverlayFS snapshots via fuse-overlayfs (Linux only).
+//!
+//! Best-effort by design: every failure is an `Err` and the caller falls
+//! back to the plain CoW/copy snapshot. Disable with `SNAP_NO_OVERLAY=1`.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Find `name` in `path_var` (PATH-style list), or as a direct path.
+pub fn find_binary_in(name: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let direct = Path::new(name);
+    if direct.is_absolute() {
+        return direct.exists().then(|| direct.to_path_buf());
+    }
+    let dirs = path_var?;
+    std::env::split_paths(dirs)
+        .map(|dir| dir.join(name))
+        .find(|cand| cand.exists())
+}
+
+fn from_path(name: &str) -> Option<PathBuf> {
+    find_binary_in(name, std::env::var_os("PATH").as_deref())
+}
+
+pub fn fuse_overlayfs() -> Option<PathBuf> {
+    from_path("fuse-overlayfs")
+}
+
+fn unmount_binary() -> Option<PathBuf> {
+    ["fusermount3", "fusermount", "umount"]
+        .iter()
+        .find_map(|name| from_path(name))
+}
+
+fn unsupported(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, message.to_string())
+}
+
+fn is_mounted(mountpoint: &Path) -> bool {
+    let needle = mountpoint.display().to_string();
+    fs::read_to_string("/proc/self/mountinfo")
+        .map(|info| info.contains(&needle))
+        .unwrap_or(false)
+}
+
+/// Mount `lower_dirs` (highest priority first) under `mountpoint`.
+/// fuse-overlayfs daemonises itself; success is confirmed via mountinfo.
+/// shortcut: layer paths containing ':' break option parsing; the
+/// sandbox root is our own temp path, so this is not a real case.
+pub fn try_mount(
+    lower_dirs: &[&Path],
+    mountpoint: &Path,
+    upper: &Path,
+    work: &Path,
+) -> io::Result<()> {
+    let bin = fuse_overlayfs().ok_or_else(|| unsupported("fuse-overlayfs not found"))?;
+    if !Path::new("/dev/fuse").exists() {
+        return Err(unsupported("no /dev/fuse"));
+    }
+    if lower_dirs.is_empty() {
+        return Err(unsupported("no lower layers"));
+    }
+    fs::create_dir_all(upper)?;
+    fs::create_dir_all(work)?;
+    fs::create_dir_all(mountpoint)?;
+    let lower = lower_dirs
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(":");
+    let opts = format!(
+        "lowerdir={lower},upperdir={},workdir={}",
+        upper.display(),
+        work.display()
+    );
+    let mut child = Command::new(&bin)
+        .arg("-o")
+        .arg(opts)
+        .arg(mountpoint)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if is_mounted(mountpoint) {
+            return Ok(());
+        }
+        match child.try_wait()? {
+            Some(status) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("fuse-overlayfs exited with {status}"),
+                ));
+            }
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                unmount(mountpoint);
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "fuse-overlayfs mount timed out",
+                ));
+            }
+            None => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+}
+
+pub fn unmount(mountpoint: &Path) {
+    if let Some(bin) = unmount_binary() {
+        let is_umount = bin.file_name().is_some_and(|n| n == "umount");
+        let mut cmd = Command::new(&bin);
+        if !is_umount {
+            cmd.arg("-u");
+        }
+        let _ = cmd.arg(mountpoint).status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fake_tool(dir: &Path, name: &str) -> PathBuf {
+        let p = dir.join(name);
+        fs::write(&p, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[test]
+    fn find_binary_searches_path_and_absolute() {
+        let root = std::env::temp_dir().join(format!("dene-overlay-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        let tool = fake_tool(&root.join("b"), "fuse-overlayfs");
+
+        let path = std::env::join_paths([root.join("a"), root.join("b")]).unwrap();
+        assert_eq!(
+            find_binary_in("fuse-overlayfs", Some(path.as_os_str())),
+            Some(tool.clone())
+        );
+        // Absolute path is used directly.
+        assert_eq!(
+            find_binary_in(tool.to_str().unwrap(), None),
+            Some(tool.clone())
+        );
+        // Missing tool in an empty PATH.
+        let empty = std::env::join_paths([root.join("a")]).unwrap();
+        assert_eq!(
+            find_binary_in("fuse-overlayfs", Some(empty.as_os_str())),
+            None
+        );
+        assert_eq!(
+            find_binary_in("fuse-overlayfs", Some(OsString::new().as_os_str())),
+            None
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}

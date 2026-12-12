@@ -1,0 +1,221 @@
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::backend::{SnapshotHandle, create_snapshot, unique_sandbox_path};
+use crate::cache_bypass::{diff_excludes, snapshot_excludes};
+use crate::cli::RunArgs;
+use crate::diff_engine::{DiffReport, compute_diff, unified_diff};
+use crate::runner::{apply_and_report, command_env, exit_code, report_error, run_inherit};
+use crate::ui;
+
+pub fn run(args: RunArgs) -> i32 {
+    let source = match std::env::current_dir() {
+        Ok(p) => p,
+        Err(e) => return crate::runner::report_error("run", args.json, 1, e),
+    };
+    let source: PathBuf = source.canonicalize().unwrap_or(source);
+    let bypass = !args.no_cache_bypass;
+    let excludes = snapshot_excludes(&source, bypass);
+    let diff_excludes = diff_excludes(&source, bypass);
+
+    let mut handle = match create_snapshot(&source, &unique_sandbox_path(), &excludes) {
+        Ok(h) => h,
+        Err(e) => {
+            return crate::runner::report_error(
+                "run",
+                args.json,
+                1,
+                format!("cannot create sandbox: {e}"),
+            );
+        }
+    };
+    if args.keep_sandbox {
+        handle.keep_sandbox();
+        if !args.json {
+            println!("Sandbox kept at: {}", handle.path().display());
+            #[cfg(target_os = "linux")]
+            if handle.is_overlay() {
+                println!(
+                    "Overlay mount left active; unmount with: fusermount3 -u {}",
+                    handle.path().display()
+                );
+            }
+        }
+    }
+
+    let env = command_env(&source, handle.path(), bypass);
+    let started = Instant::now();
+    let timeout = args.timeout.map(Duration::from_secs);
+    let status = match run_inherit(&args.command, handle.path(), &env, timeout) {
+        Ok(s) => s,
+        Err(e) => {
+            // Conventional codes: 127 when the executable does not exist.
+            let code = if e.kind() == std::io::ErrorKind::NotFound {
+                127
+            } else {
+                1
+            };
+            let message = format!("cannot execute '{}': {e}", args.command[0]);
+            if args.json {
+                let report = compute_diff(&source, handle.path(), &diff_excludes);
+                print_json(
+                    &report,
+                    code,
+                    started.elapsed(),
+                    &handle,
+                    args.keep_sandbox,
+                    ApplyOutcome {
+                        applied: false,
+                        failures: Vec::new(),
+                        error: Some(message),
+                    },
+                );
+                return code;
+            }
+            return report_error("run", false, code, message);
+        }
+    };
+    let code = exit_code(status);
+    let elapsed = started.elapsed();
+    let report = compute_diff(&source, handle.path(), &diff_excludes);
+
+    if code != 0 {
+        if args.json {
+            print_json(
+                &report,
+                code,
+                elapsed,
+                &handle,
+                args.keep_sandbox,
+                ApplyOutcome {
+                    applied: false,
+                    failures: Vec::new(),
+                    error: None,
+                },
+            );
+        } else {
+            println!(
+                "{} Command failed (exit code {code}) after {:.2}s. Workspace untouched.",
+                ui::red("✖"),
+                elapsed.as_secs_f64()
+            );
+        }
+        return code;
+    }
+
+    let apply_requested = args.apply && !args.discard;
+    if args.json {
+        let failures = if apply_requested {
+            apply_and_report(handle.path(), &source, &report)
+        } else {
+            Vec::new()
+        };
+        let complete = failures.is_empty();
+        print_json(
+            &report,
+            0,
+            elapsed,
+            &handle,
+            args.keep_sandbox,
+            ApplyOutcome {
+                applied: apply_requested && complete,
+                failures,
+                error: None,
+            },
+        );
+        return if complete { 0 } else { 1 };
+    }
+
+    println!(
+        "{} Command succeeded ({:.2}s). Changes in isolated snapshot:",
+        ui::green("✔"),
+        elapsed.as_secs_f64()
+    );
+    ui::print_change_list(&report, &source, handle.path());
+
+    if args.discard {
+        println!("Changes discarded (--discard).");
+        return 0;
+    }
+    if args.apply {
+        return finish_apply(&handle, &source, &report);
+    }
+
+    loop {
+        match ui::prompt_line("Apply changes to workspace? [y/N/d]: ") {
+            None => {
+                println!("Changes discarded.");
+                return 0;
+            }
+            Some(answer) => match answer.to_ascii_lowercase().as_str() {
+                "y" | "yes" => return finish_apply(&handle, &source, &report),
+                "d" | "diff" => {
+                    let ud = unified_diff(&source, handle.path(), &report);
+                    if ud.is_empty() {
+                        println!("(no textual diff — changes are binary or empty)");
+                    } else {
+                        print!("{ud}");
+                    }
+                }
+                "" | "n" | "no" => {
+                    println!("Changes discarded.");
+                    return 0;
+                }
+                _ => println!("Please answer y (apply), n (discard), or d (diff)."),
+            },
+        }
+    }
+}
+
+fn finish_apply(handle: &SnapshotHandle, source: &Path, report: &DiffReport) -> i32 {
+    let failures = apply_and_report(handle.path(), source, report);
+    if failures.is_empty() {
+        println!("{} Applied to workspace.", ui::green("✔"));
+        0
+    } else {
+        println!(
+            "{} Command succeeded, but {} change(s) could not be applied. Workspace left partially updated.",
+            ui::red("✖"),
+            failures.len()
+        );
+        1
+    }
+}
+
+struct ApplyOutcome {
+    applied: bool,
+    failures: Vec<String>,
+    error: Option<String>,
+}
+
+fn print_json(
+    report: &DiffReport,
+    code: i32,
+    elapsed: Duration,
+    handle: &SnapshotHandle,
+    keep_sandbox: bool,
+    outcome: ApplyOutcome,
+) {
+    let mut value = serde_json::json!({
+        "command": "run",
+        "schema_version": 1,
+        "success": code == 0 && outcome.failures.is_empty(),
+        "exit_code": code,
+        "duration_ms": elapsed.as_millis(),
+        "applied": outcome.applied,
+        "apply_failures": outcome.failures,
+        "sandbox": if keep_sandbox {
+            serde_json::Value::String(handle.path().to_string_lossy().into_owned())
+        } else {
+            serde_json::Value::Null
+        },
+    });
+    let obj = value.as_object_mut().unwrap();
+    for (k, v) in report.to_json().as_object().unwrap() {
+        obj.insert(k.clone(), v.clone());
+    }
+    if let Some(error) = outcome.error {
+        obj.insert("error".to_string(), serde_json::Value::String(error));
+    }
+    println!("{value}");
+}

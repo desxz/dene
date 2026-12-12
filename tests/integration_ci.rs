@@ -1,0 +1,331 @@
+mod common;
+
+use common::{Proj, combined, wait_timeout};
+use std::io::Write;
+use std::process::{Command, Stdio};
+const BASIC: &str = r#"
+name: CI
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make file
+        run: printf 'hello\n' > made.txt
+      - name: Env check
+        run: test "$FOO" = bar && printf 'foo-ok\n' > foo.txt
+        env:
+          FOO: bar
+"#;
+
+#[test]
+fn ci_skips_uses_runs_steps_and_applies() {
+    let p = Proj::new("ci-basic");
+    p.write("src.txt", "hello\n").write("ci.yml", BASIC);
+    let out = p.dene(&["ci", "ci.yml"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(
+        text.contains("Skipping remote action: actions/checkout@v4"),
+        "{text}"
+    );
+    assert_eq!(p.read("made.txt").as_deref(), Some("hello\n"));
+    assert_eq!(p.read("foo.txt").as_deref(), Some("foo-ok\n"));
+}
+
+const BLOCK: &str = r#"
+jobs:
+  build:
+    env:
+      GREETING: from-job
+    steps:
+      - name: Block scalar
+        run: |
+          printf '%s\n' "$GREETING" > greet.txt
+          printf 'second line\n' >> greet.txt
+"#;
+
+#[test]
+fn ci_block_scalar_and_job_env() {
+    let p = Proj::new("ci-block");
+    p.write("ci.yml", BLOCK);
+    let out = p.dene(&["ci", "ci.yml"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(
+        p.read("greet.txt").as_deref(),
+        Some("from-job\nsecond line\n")
+    );
+}
+
+const FAILING: &str = r#"
+jobs:
+  build:
+    steps:
+      - run: printf 'a\n' > a.txt
+      - name: Boom
+        run: |
+          printf 'b\n' > b.txt
+          exit 7
+"#;
+
+#[test]
+fn ci_abort_discards_everything_and_preserves_exit_code() {
+    let p = Proj::new("ci-abort");
+    p.write("ci.yml", FAILING);
+    let out = p.dene(&["ci", "ci.yml"], "a\n");
+    assert_eq!(out.status.code(), Some(7), "{}", combined(&out));
+    assert!(!p.exists("a.txt"), "aborted ci leaked step 1 changes");
+    assert!(!p.exists("b.txt"));
+}
+
+#[test]
+fn ci_eof_on_prompt_aborts_instead_of_hanging() {
+    let p = Proj::new("ci-eof");
+    p.write("ci.yml", FAILING);
+    let out = p.dene(&["ci", "ci.yml"], "");
+    assert_eq!(out.status.code(), Some(7), "{}", combined(&out));
+    assert!(!p.exists("b.txt"));
+}
+
+#[test]
+fn ci_json_failure_reports_failed_step() {
+    let p = Proj::new("ci-json-fail");
+    p.write("ci.yml", FAILING);
+    let out = p.dene(&["ci", "--json", "ci.yml"], "");
+    assert_eq!(out.status.code(), Some(7), "{}", combined(&out));
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout must be pure JSON");
+    assert_eq!(v["success"], serde_json::json!(false));
+    assert_eq!(v["exit_code"], serde_json::json!(7));
+    assert_eq!(v["failed_step"]["name"], serde_json::json!("Boom"));
+    assert_eq!(v["command"], serde_json::json!("ci"));
+    assert_eq!(v["schema_version"], serde_json::json!(1));
+    assert_eq!(v["applied"], serde_json::json!(false));
+    assert!(
+        v["discarded_changes"]["added"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "a.txt")
+    );
+    assert!(!p.exists("a.txt"), "aborted ci leaked step 1 changes");
+    assert!(!p.exists("b.txt"));
+}
+
+#[test]
+fn ci_json_missing_file_is_json_error() {
+    let p = Proj::new("ci-json-missing");
+    let out = p.dene(&["ci", "--json", "nope.yml"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout must be pure JSON");
+    assert_eq!(v["success"], serde_json::json!(false));
+    assert_eq!(v["command"], serde_json::json!("ci"));
+    assert!(v["error"].as_str().is_some_and(|e| e.contains("nope.yml")));
+}
+
+#[test]
+fn ci_json_success_shape() {
+    let p = Proj::new("ci-json-ok");
+    p.write("ci.yml", BASIC);
+    let out = p.dene(&["ci", "--json", "ci.yml"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout must be pure JSON");
+    assert_eq!(v["command"], serde_json::json!("ci"));
+    assert_eq!(v["schema_version"], serde_json::json!(1));
+    assert_eq!(v["success"], serde_json::json!(true));
+    assert_eq!(v["applied"], serde_json::json!(true));
+    assert!(
+        v["added"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "made.txt")
+    );
+}
+
+const RETRY: &str = r#"
+jobs:
+  build:
+    steps:
+      - run: |
+          printf 'x\n' >> target/count
+          c=$(wc -l < target/count | tr -d ' ')
+          if [ "$c" = "1" ]; then printf 'junk\n' > junk.txt; mkdir junkdir; exit 1; fi
+          if [ -d junkdir ]; then exit 3; fi
+          printf 'ok\n' > final.txt
+"#;
+
+#[test]
+fn ci_rollback_and_retry_recovers() {
+    let p = Proj::new("ci-retry");
+    p.write("target/.keep", "").write("ci.yml", RETRY);
+    let out = p.dene(&["ci", "ci.yml"], "r\n");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("final.txt").as_deref(), Some("ok\n"));
+    assert!(
+        !p.exists("junk.txt"),
+        "rollback did not undo the failed step"
+    );
+    assert!(
+        !p.exists("junkdir"),
+        "rollback left the failed step's directory"
+    );
+}
+
+#[test]
+fn ci_shell_in_snapshot_then_abort() {
+    let p = Proj::new("ci-shell");
+    p.write("ci.yml", FAILING);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_dene"));
+    cmd.args(["ci", "ci.yml"])
+        .current_dir(&p.dir)
+        .env("TMPDIR", &p.tmpdir)
+        .env("SHELL", "/bin/sh")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"s\nprintf 'seen\\n' > shell.txt\nexit\na\n")
+        .unwrap();
+    drop(child.stdin.take());
+    let out = wait_timeout(child, 20);
+    assert_eq!(out.status.code(), Some(7), "{}", combined(&out));
+    assert!(
+        !p.exists("shell.txt"),
+        "abort after shell leaked sandbox changes"
+    );
+    assert!(!p.exists("a.txt"));
+}
+
+const MATRIX: &str = r#"
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [alpha, beta]
+    steps:
+      - run: |
+          mkdir -p sub
+      - working-directory: sub
+        run: printf '%s\n' '${{ matrix.os }}' > where.txt
+"#;
+
+#[test]
+fn ci_matrix_and_working_directory() {
+    let p = Proj::new("ci-matrix");
+    p.write("ci.yml", MATRIX);
+    let out = p.dene(&["ci", "ci.yml"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("build (os=beta)"),
+        "{}",
+        combined(&out)
+    );
+    // Last combo wins in the shared workspace; wd step landed in sub/.
+    assert_eq!(p.read("sub/where.txt").as_deref(), Some("beta\n"));
+}
+
+const ANCHOR: &str = r#"
+shared: &shared-env
+  FOO: from-anchor
+jobs:
+  build:
+    env: *shared-env
+    steps:
+      - name: Anchored run
+        run: &script |
+          printf '%s\n' "$FOO" > anchor.txt
+      - run: *script
+"#;
+
+#[test]
+fn ci_yaml_anchors_are_resolved() {
+    let p = Proj::new("ci-anchor");
+    p.write("ci.yml", ANCHOR);
+    let out = p.dene(&["ci", "ci.yml"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("anchor.txt").as_deref(), Some("from-anchor\n"));
+}
+
+#[test]
+fn ci_json_spawn_error_stays_json() {
+    let p = Proj::new("ci-spawn-err");
+    p.write(
+        "ci.yml",
+        r#"
+jobs:
+  build:
+    steps:
+      - name: Bad working dir
+        working-directory: does-not-exist
+        run: echo hi
+"#,
+    );
+    let out = p.dene(&["ci", "--json", "ci.yml"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout must be pure JSON");
+    assert_eq!(v["success"], serde_json::json!(false));
+    assert_eq!(v["exit_code"], serde_json::json!(1));
+    assert_eq!(
+        v["failed_step"]["name"],
+        serde_json::json!("Bad working dir")
+    );
+    assert!(
+        v["stderr"]
+            .as_str()
+            .is_some_and(|s| s.contains("cannot start step")),
+        "{v}"
+    );
+}
+
+const ENV_LAYERS: &str = r#"
+env:
+  FOO: workflow
+jobs:
+  build:
+    env:
+      FOO: job
+    steps:
+      - run: printf '%s\n' "$FOO" > runtime.txt
+      - env:
+          FOO: step
+        run: printf '%s\n' "$FOO" '${{ env.FOO }}' > subst.txt
+"#;
+
+#[test]
+fn ci_env_last_layer_wins_for_shell_and_expressions() {
+    let p = Proj::new("ci-env-layers");
+    p.write("ci.yml", ENV_LAYERS);
+    let out = p.dene(&["ci", "ci.yml"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("runtime.txt").as_deref(), Some("job\n"));
+    assert_eq!(p.read("subst.txt").as_deref(), Some("step\nstep\n"));
+}
+
+const TWO_JOBS: &str = r#"
+jobs:
+  first:
+    steps:
+      - run: printf '1\n' > first.txt
+  second:
+    steps:
+      - run: printf '2\n' > second.txt
+"#;
+
+#[test]
+fn ci_job_filter_runs_only_that_job() {
+    let p = Proj::new("ci-job");
+    p.write("ci.yml", TWO_JOBS);
+    let out = p.dene(&["ci", "ci.yml", "--job", "second"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(!p.exists("first.txt"));
+    assert_eq!(p.read("second.txt").as_deref(), Some("2\n"));
+}

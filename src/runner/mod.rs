@@ -1,0 +1,342 @@
+pub mod ci_yaml;
+pub mod hammer;
+pub mod single;
+
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Every running child process. The signal handler forwards SIGINT to all
+/// of them; a guard removes the pid when the child is reaped. Working on
+/// the whole list (not one slot) is what lets `hammer` stop all workers.
+static ACTIVE_PIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+struct ChildRegistration(i32);
+
+impl Drop for ChildRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut pids) = ACTIVE_PIDS.lock() {
+            pids.retain(|&pid| pid != self.0);
+        }
+    }
+}
+
+fn register_child(pid: u32) -> ChildRegistration {
+    if let Ok(mut pids) = ACTIVE_PIDS.lock() {
+        pids.push(pid as i32);
+    }
+    ChildRegistration(pid as i32)
+}
+
+/// Called from the signal handler: interrupt every live child.
+/// try_lock, never lock: if the interrupted thread happens to hold the
+/// list lock, waiting here could deadlock inside signal context. The
+/// interrupted flag is still set, and workers re-check it between runs.
+pub fn interrupt_children() {
+    if let Ok(pids) = ACTIVE_PIDS.try_lock() {
+        for &pid in pids.iter() {
+            unsafe {
+                libc::kill(pid, libc::SIGINT);
+            }
+        }
+    }
+}
+
+pub fn exit_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return 128 + sig;
+        }
+    }
+    1
+}
+
+/// Environment for a sandboxed command: share the real build cache.
+/// With bypass on, CARGO_TARGET_DIR points at the original target/;
+/// with bypass off, it points inside the sandbox unless the user set it.
+pub fn command_env(source: &Path, sandbox: &Path, bypass: bool) -> Vec<(OsString, OsString)> {
+    let mut env = Vec::new();
+    if let Some(target) = crate::cache_bypass::cargo_target_dir(source) {
+        let already = std::env::var_os("CARGO_TARGET_DIR").is_some();
+        if !already {
+            let value = if bypass {
+                target
+            } else {
+                sandbox.join("target")
+            };
+            env.push((OsString::from("CARGO_TARGET_DIR"), value.into_os_string()));
+        }
+    }
+    env
+}
+
+/// A single argument that looks like a shell snippet ("make && make test")
+/// is executed via `sh -c`; otherwise argv is executed directly.
+fn resolve_command(command: &[String], cwd: &Path) -> (String, Vec<String>) {
+    if command.len() == 1 {
+        let only = &command[0];
+        let looks_like_shell = only.contains(|c: char| {
+            c == ' ' || c == '\t' || matches!(c, ';' | '|' | '&' | '>' | '<' | '`')
+        });
+        let is_existing_path = cwd.join(only).exists() || Path::new(only).exists();
+        if looks_like_shell && !is_existing_path {
+            return ("/bin/sh".to_string(), vec!["-c".to_string(), only.clone()]);
+        }
+    }
+    (command[0].clone(), command[1..].to_vec())
+}
+
+fn build_command(command: &[String], cwd: &Path, env: &[(OsString, OsString)]) -> Command {
+    let (program, args) = resolve_command(command, cwd);
+    let mut cmd = Command::new(&program);
+    cmd.args(&args).current_dir(cwd).envs(env.iter().cloned());
+    cmd
+}
+
+/// Wait for the child; with a timeout, poll so we can kill it.
+/// Returns (status, timed_out).
+fn wait_child(
+    child: &mut std::process::Child,
+    timeout: Option<Duration>,
+) -> std::io::Result<(ExitStatus, bool)> {
+    let Some(timeout) = timeout else {
+        // No timeout: a real blocking wait, no polling wake-ups.
+        return Ok((child.wait()?, false));
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok((status, false));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            return Ok((child.wait()?, true));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Run inheriting stdin/stdout/stderr (interactive commands work).
+pub fn run_inherit(
+    command: &[String],
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+    timeout: Option<Duration>,
+) -> std::io::Result<ExitStatus> {
+    let mut child = build_command(command, cwd, env).spawn()?;
+    let _registration = register_child(child.id());
+    let (status, _timed_out) = wait_child(&mut child, timeout)?;
+    Ok(status)
+}
+
+pub struct Captured {
+    pub status: ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+/// Keep the tail of each stream: failure diagnostics live at the end,
+/// and a noisy suite cannot exhaust memory.
+pub const CAPTURE_LIMIT: usize = 64 * 1024;
+
+struct CappedReader {
+    buf: Arc<Mutex<Vec<u8>>>,
+    truncated: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+fn spawn_capped_reader(mut pipe: impl Read + Send + 'static) -> CappedReader {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let truncated = Arc::new(AtomicBool::new(false));
+    let thread_buf = buf.clone();
+    let thread_truncated = truncated.clone();
+    let handle = std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut kept = thread_buf.lock().unwrap();
+                    kept.extend_from_slice(&chunk[..n]);
+                    if kept.len() > CAPTURE_LIMIT {
+                        let cut = kept.len() - CAPTURE_LIMIT;
+                        kept.drain(..cut);
+                        thread_truncated.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+    });
+    CappedReader {
+        buf,
+        truncated,
+        handle: Some(handle),
+    }
+}
+
+impl CappedReader {
+    fn render(&self) -> String {
+        let kept = self.buf.lock().unwrap();
+        let mut text = String::from_utf8_lossy(&kept).into_owned();
+        if self.truncated.load(Ordering::SeqCst) {
+            text.insert_str(0, "[... output truncated, showing last 64 KiB ...]\n");
+        }
+        text
+    }
+
+    /// Current contents without waiting for EOF (used after a timeout
+    /// kill, when a grandchild may still be holding the pipe open).
+    fn snapshot(&self) -> String {
+        self.render()
+    }
+
+    fn finish(mut self) -> String {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        self.render()
+    }
+}
+
+/// Run capturing output into bounded memory (hammer mode).
+pub fn run_capture(
+    command: &[String],
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+    timeout: Option<Duration>,
+) -> std::io::Result<Captured> {
+    let mut cmd = build_command(command, cwd, env);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let _registration = register_child(child.id());
+    let out = child.stdout.take().map(spawn_capped_reader);
+    let err = child.stderr.take().map(spawn_capped_reader);
+    let (status, timed_out) = wait_child(&mut child, timeout)?;
+    let (stdout, stderr) = if timed_out {
+        (
+            out.map_or_else(String::new, |r| r.snapshot()),
+            err.map_or_else(String::new, |r| r.snapshot()),
+        )
+    } else {
+        (
+            out.map_or_else(String::new, CappedReader::finish),
+            err.map_or_else(String::new, CappedReader::finish),
+        )
+    };
+    Ok(Captured {
+        status,
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
+/// Run a shell snippet inheriting the terminal (ci steps, dene shells).
+pub fn run_shell_inherit(
+    script: &str,
+    program: &str,
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+    timeout: Option<Duration>,
+) -> std::io::Result<ExitStatus> {
+    run_inherit(
+        &[program.to_string(), "-c".to_string(), script.to_string()],
+        cwd,
+        env,
+        timeout,
+    )
+}
+
+/// Same, but captured: used by `ci --json` so stdout stays pure JSON.
+pub fn run_shell_capture(
+    script: &str,
+    program: &str,
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+    timeout: Option<Duration>,
+) -> std::io::Result<Captured> {
+    run_capture(
+        &[program.to_string(), "-c".to_string(), script.to_string()],
+        cwd,
+        env,
+        timeout,
+    )
+}
+
+/// Apply a diff and report every file that could not be written.
+/// Returns the failure details (path: reason) for machine output.
+pub fn apply_and_report(
+    modified: &Path,
+    target: &Path,
+    report: &crate::diff_engine::DiffReport,
+) -> Vec<String> {
+    let failures = crate::diff_engine::apply_diff(modified, target, report);
+    for (rel, reason) in &failures {
+        eprintln!(
+            "{} Failed to apply {}: {reason}",
+            crate::ui::red("✖"),
+            rel.display()
+        );
+    }
+    failures
+        .into_iter()
+        .map(|(rel, reason)| format!("{}: {reason}", rel.display()))
+        .collect()
+}
+
+/// Early-exit error that still honours the --json contract: agents get
+/// the same envelope, humans get the usual red line on stderr.
+pub fn report_error(command: &str, json: bool, code: i32, message: impl std::fmt::Display) -> i32 {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "command": command,
+                "schema_version": 1,
+                "success": false,
+                "exit_code": code,
+                "error": message.to_string(),
+            })
+        );
+    } else {
+        eprintln!("{} dene: {message}", crate::ui::red("✖"));
+    }
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_output_is_kept_whole() {
+        let text = spawn_capped_reader(std::io::Cursor::new(b"hello\n".to_vec())).finish();
+        assert_eq!(text, "hello\n");
+    }
+
+    #[test]
+    fn huge_output_keeps_the_tail_and_warns() {
+        let mut input = vec![b'x'; CAPTURE_LIMIT];
+        input.extend_from_slice(b"THE-END");
+        let text = spawn_capped_reader(std::io::Cursor::new(input)).finish();
+        assert!(text.starts_with("[... output truncated"), "{text:.60}");
+        assert!(text.ends_with("THE-END"), "{text:?}");
+        assert_eq!(
+            text.len(),
+            "[... output truncated, showing last 64 KiB ...]\n".len() + CAPTURE_LIMIT
+        );
+    }
+}
