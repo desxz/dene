@@ -154,7 +154,7 @@ fn session_start_hook_creates_checkpoint() {
 
 #[cfg(unix)]
 #[test]
-fn checkpoint_replaced_tree_errors_and_drop_removes_link_only() {
+fn checkpoint_replaced_blob_errors_and_drop_removes_link_only() {
     let p = Proj::new("checkpoint-replaced");
     p.write("f.txt", "x\n");
     assert!(
@@ -166,18 +166,27 @@ fn checkpoint_replaced_tree_errors_and_drop_removes_link_only() {
     let victim = p.tmpdir.join("victim");
     fs::create_dir_all(&victim).unwrap();
     fs::write(victim.join("keep.txt"), "keep\n").unwrap();
-    let tree = fs::read_dir(&store)
+    // The checkpoint's only blob is replaced by a symlink into the
+    // victim dir: restore must refuse it, drop must not follow it.
+    let blob = fs::read_dir(store.join("blobs"))
         .unwrap()
         .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .find(|path| path.is_dir() && !path.is_symlink())
-        .expect("checkpoint tree");
-    fs::remove_dir_all(&tree).unwrap();
-    std::os::unix::fs::symlink(&victim, &tree).unwrap();
+        .filter_map(|e| fs::read_dir(e.path()).ok())
+        .flat_map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()))
+        .next()
+        .expect("checkpoint blob");
+    fs::remove_file(&blob).unwrap();
+    std::os::unix::fs::symlink(&victim, &blob).unwrap();
+    // Force the restore to actually place the file from the blob.
+    p.write("f.txt", "changed\n");
 
     let out = p.dene(&["checkpoint", "restore", "base", "--yes"], "");
     assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
-    assert!(combined(&out).contains("replaced"), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("was replaced"),
+        "{}",
+        combined(&out)
+    );
 
     let out = p.dene(&["checkpoint", "drop", "base"], "");
     assert!(out.status.success(), "{}", combined(&out));
@@ -483,32 +492,44 @@ fn undo_duplicate_label_picks_newest_tree() {
             .success()
     );
     // Simulate a concurrent create that produced a second "base"
-    // sidecar with a newer tree (created + id nanos both newer).
+    // checkpoint with newer content (created + id nanos both newer):
+    // copy the sidecar+manifest to a newer id and point its blob at
+    // the newer content.
     let store = p.tmpdir.join("dene_workspaces/checkpoints");
-    let mut entries: Vec<_> = fs::read_dir(&store)
+    let orig_sidecar = fs::read_dir(&store)
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .collect();
-    entries.sort();
-    let orig_tree = entries.iter().find(|x| x.is_dir()).unwrap().clone();
-    let orig_meta = entries
-        .iter()
-        .find(|x| x.extension().is_some_and(|e| e == "json"))
+        .find(|x| {
+            x.extension().is_some_and(|e| e == "json")
+                && !x
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .contains("manifest")
+        })
+        .expect("orig sidecar");
+    let orig_id = orig_sidecar
+        .file_stem()
         .unwrap()
-        .clone();
+        .to_string_lossy()
+        .into_owned();
+    let manifest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(store.join(format!("{orig_id}.manifest.json"))).unwrap(),
+    )
+    .unwrap();
+    let hash = manifest["upserts"][0]["hash"].as_str().unwrap().to_string();
+    let blob = store.join("blobs").join(&hash[..2]).join(&hash);
+    fs::remove_file(&blob).unwrap();
+    fs::write(&blob, "v2-newer\n").unwrap();
     let new_id = "dene-9-9999999999999999999-0";
-    let new_tree = store.join(new_id);
-    let copy = |from: &std::path::Path, to: &std::path::Path| {
-        fs::create_dir_all(to).unwrap();
-        for entry in fs::read_dir(from).unwrap().filter_map(|e| e.ok()) {
-            fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
-        }
-    };
-    copy(&orig_tree, &new_tree);
-    fs::write(new_tree.join("f.txt"), "v2-newer\n").unwrap();
+    fs::copy(
+        store.join(format!("{orig_id}.manifest.json")),
+        store.join(format!("{new_id}.manifest.json")),
+    )
+    .unwrap();
     let mut meta: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&orig_meta).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(&orig_sidecar).unwrap()).unwrap();
     meta["created"] = serde_json::json!(9999999999u64);
     fs::write(
         store.join(format!("{new_id}.json")),

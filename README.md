@@ -383,11 +383,15 @@ dene checkpoint status [LABEL]   # what changed since a checkpoint (default: lat
 dene undo [LABEL] [--yes]        # one word: restore the latest (or named) checkpoint
 ```
 
-Checkpoints live under `$TMPDIR/dene_workspaces/checkpoints/`
-(mode 0700) and are scoped to the workspace they were taken from.
-Shared cache dirs (`target/`, `node_modules/`, …) are not
-snapshotted or restored — they are write-through by design, as
-with `run`. Restore overwrites current workspace changes back to
+Checkpoints are content-addressed under
+`$TMPDIR/dene_workspaces/checkpoints/` (mode 0700), scoped to the
+workspace they were taken from: unique file contents live once in
+a shared blob store, and each checkpoint is a small manifest
+referencing blobs (full checkpoints chain against the previous
+one), so capturing costs O(changed bytes) however large the tree
+is. Shared cache dirs (`target/`, `node_modules/`, …) and `.git`
+are not captured or restored — caches are write-through by
+design, as with `run`. Restore overwrites current workspace changes back to
 the checkpoint state; it asks first unless `--yes` is given. With
 `--hook`, Claude Code and Codex installs also take a checkpoint
 automatically at session start (`session-<id>`), so a whole
@@ -398,9 +402,8 @@ are pruned, manual and session checkpoints never are), so
 `dene undo` rolls back a single turn; `dene checkpoint status`
 shows exactly what changed since any checkpoint. `dene run`
 also retains its pre-run state as an automatically pruned
-`run-…` checkpoint whenever it applies changes (retention is
-skipped for OverlayFS sandbox runs), so a successful-but-
-regretted command can be undone too.
+`run-…` checkpoint whenever it applies changes, so a
+successful-but-regretted command can be undone too.
 
 ### Exit codes
 

@@ -42,7 +42,7 @@ impl DiffReport {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum EntryKind {
+pub(crate) enum EntryKind {
     File {
         len: u64,
         mtime: Option<SystemTime>,
@@ -54,28 +54,27 @@ enum EntryKind {
     },
 }
 
-fn collect(
+pub(crate) fn collect(
     root: &Path,
     excludes: &[PathBuf],
 ) -> (BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>) {
+    let matcher = crate::cache_bypass::ExcludeMatcher::new(excludes);
     let mut out = (BTreeMap::new(), BTreeMap::new());
-    collect_into(root, Path::new(""), excludes, &mut out);
+    collect_into(root, Path::new(""), &matcher, &mut out);
     out
 }
 
 fn collect_into(
     dir: &Path,
     rel_base: &Path,
-    excludes: &[PathBuf],
+    matcher: &crate::cache_bypass::ExcludeMatcher,
     out: &mut (BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>),
 ) {
     let Ok(rd) = fs::read_dir(dir) else { return };
-    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
+    for entry in rd.filter_map(|e| e.ok()) {
         let name = entry.file_name();
         let rel = rel_base.join(&name);
-        if crate::cache_bypass::is_excluded(&rel, excludes) {
+        if matcher.is_excluded(&rel) {
             continue;
         }
         let Ok(ft) = entry.file_type() else { continue };
@@ -96,7 +95,7 @@ fn collect_into(
             #[cfg(not(unix))]
             let dir_mode = 0;
             out.1.insert(rel.clone(), dir_mode);
-            collect_into(&entry.path(), &rel, excludes, out);
+            collect_into(&entry.path(), &rel, matcher, out);
             continue;
         }
         #[cfg(unix)]
@@ -156,7 +155,7 @@ pub(crate) fn file_hash(path: &Path) -> Option<u64> {
 /// different writes can land on the same stored mtime, so mtime
 /// equality must not be trusted there. Probe failure also means
 /// "do not trust" — hashing is always the safe fallback.
-fn mtime_trusted(root: &Path) -> bool {
+pub(crate) fn mtime_trusted(root: &Path) -> bool {
     // Measure with real, back-to-back writes (no metadata calls in
     // between): some filesystems stamp writes from a coarse cached
     // clock (identical tv_nsec for writes microseconds apart) while
@@ -183,7 +182,7 @@ fn mtime_trusted(root: &Path) -> bool {
     probe(root).unwrap_or(false)
 }
 
-fn same_entry(
+pub(crate) fn same_entry(
     a: &EntryKind,
     b: &EntryKind,
     a_path: &Path,
@@ -221,15 +220,43 @@ fn same_entry(
 }
 
 pub fn compute_diff(base: &Path, modified: &Path, excludes: &[PathBuf]) -> DiffReport {
-    let (base_files, base_dirs) = collect(base, excludes);
-    let (mod_files, mod_dirs) = collect(modified, excludes);
-    let mut report = DiffReport::default();
+    // The two sides are independent walks; run them concurrently
+    // (a panicked worker re-collects inline rather than failing).
+    let ((base_files, base_dirs), (mod_files, mod_dirs)) = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| collect(modified, excludes));
+        let base_side = collect(base, excludes);
+        let mod_side = handle.join().expect("collect worker thread panicked");
+        (base_side, mod_side)
+    });
     let trust_mtime = mtime_trusted(modified);
-    for (rel, new) in &mod_files {
+    diff_collected(
+        &(base_files, base_dirs),
+        &(mod_files, mod_dirs),
+        &|rel| base.join(rel),
+        &|rel| modified.join(rel),
+        trust_mtime,
+    )
+}
+
+/// Diff two collected snapshots. `base_path_of`/`mod_path_of` resolve a
+/// relative path to the file to hash on each side (a tree join for
+/// tree snapshots, a blob-store path for manifest checkpoints).
+#[allow(clippy::type_complexity)]
+pub(crate) fn diff_collected(
+    base: &(BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>),
+    modified: &(BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>),
+    base_path_of: &dyn Fn(&Path) -> PathBuf,
+    mod_path_of: &dyn Fn(&Path) -> PathBuf,
+    trust_mtime: bool,
+) -> DiffReport {
+    let (base_files, base_dirs) = base;
+    let (mod_files, mod_dirs) = modified;
+    let mut report = DiffReport::default();
+    for (rel, new) in mod_files {
         match base_files.get(rel) {
             None => report.added.push(rel.clone()),
             Some(old) => {
-                if !same_entry(old, new, &base.join(rel), &modified.join(rel), trust_mtime) {
+                if !same_entry(old, new, &base_path_of(rel), &mod_path_of(rel), trust_mtime) {
                     report.modified.push(rel.clone());
                 }
             }
@@ -242,7 +269,7 @@ pub fn compute_diff(base: &Path, modified: &Path, excludes: &[PathBuf]) -> DiffR
     }
     // Directory changes matter too: a path that only changed type
     // (dir <-> file) or a purely empty directory must round-trip.
-    for (rel, mode) in &mod_dirs {
+    for (rel, mode) in mod_dirs {
         match base_dirs.get(rel) {
             None => report.added_dirs.push(rel.clone()),
             Some(old_mode) if old_mode != mode => report.added_dirs.push(rel.clone()),
@@ -259,13 +286,81 @@ pub fn compute_diff(base: &Path, modified: &Path, excludes: &[PathBuf]) -> DiffR
 
 /// Copy one entry (file or symlink) from `src_root` onto `dst_root`,
 /// atomically via a sibling temp name + rename.
-fn place_entry(src_root: &Path, dst_root: &Path, rel: &Path) -> Result<(), String> {
-    let src = src_root.join(rel);
+fn place_entry(
+    src_root: &Path,
+    dst_root: &Path,
+    rel: &Path,
+    created_dirs: &mut std::collections::HashSet<PathBuf>,
+) -> Result<(), String> {
+    place_entry_from(&src_root.join(rel), dst_root, rel, created_dirs)
+}
+
+/// As `place_entry`, but the source is an explicit path (a blob-store
+/// file) instead of `src_root/rel`.
+pub(crate) fn place_entry_from(
+    src: &Path,
+    dst_root: &Path,
+    rel: &Path,
+    created_dirs: &mut std::collections::HashSet<PathBuf>,
+) -> Result<(), String> {
     let dst = dst_root.join(rel);
+    let parent = prepare_parent(&dst, created_dirs)?;
+    let tmp = tmp_for(&parent, rel);
+    let _ = fs::remove_file(&tmp);
+    let placed = match fs::symlink_metadata(src) {
+        Ok(md) if md.file_type().is_symlink() => fs::read_link(src)
+            .and_then(|target| symlink_entry(&target, &tmp))
+            .map_err(|e| format!("cannot read symlink: {e}")),
+        Ok(md) if is_fifo_md(&md) => {
+            fifo_entry(&tmp, fifo_mode_of(src)).map_err(|e| format!("cannot create fifo: {e}"))
+        }
+        Ok(_) => crate::backend::clone_one_file(src, &tmp).map_err(|e| format!("cannot copy: {e}")),
+        Err(e) => Err(format!("cannot read: {e}")),
+    };
+    if let Err(e) = placed {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    commit_tmp(&tmp, &dst)
+}
+
+/// Place a manifest-carried special entry (symlink target or fifo
+/// mode) with the same atomic tmp+rename discipline. `err_label`
+/// names the creation step ("create symlink" / "create fifo").
+pub(crate) fn place_special_entry(
+    dst_root: &Path,
+    rel: &Path,
+    created_dirs: &mut std::collections::HashSet<PathBuf>,
+    err_label: &str,
+    make: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let dst = dst_root.join(rel);
+    let parent = prepare_parent(&dst, created_dirs)?;
+    let tmp = tmp_for(&parent, rel);
+    let _ = fs::remove_file(&tmp);
+    if let Err(e) = make(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot {err_label}: {e}"));
+    }
+    commit_tmp(&tmp, &dst)
+}
+
+fn prepare_parent(
+    dst: &Path,
+    created_dirs: &mut std::collections::HashSet<PathBuf>,
+) -> Result<PathBuf, String> {
     let parent = dst
         .parent()
         .ok_or_else(|| "destination has no parent directory".to_string())?;
-    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    if !created_dirs.contains(parent) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        created_dirs.insert(parent.to_path_buf());
+    }
+    Ok(parent.to_path_buf())
+}
+
+fn tmp_for(parent: &Path, rel: &Path) -> PathBuf {
     let tmp_name = format!(
         ".dene-tmp-{}-{}",
         std::process::id(),
@@ -273,33 +368,19 @@ fn place_entry(src_root: &Path, dst_root: &Path, rel: &Path) -> Result<(), Strin
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
     );
-    let tmp = parent.join(&tmp_name);
-    let _ = fs::remove_file(&tmp);
-    let placed = match fs::symlink_metadata(&src) {
-        Ok(md) if md.file_type().is_symlink() => fs::read_link(&src)
-            .and_then(|target| symlink_entry(&target, &tmp))
-            .map_err(|e| format!("cannot read symlink: {e}")),
-        Ok(md) if is_fifo_md(&md) => {
-            fifo_entry(&tmp, fifo_mode_of(&src)).map_err(|e| format!("cannot create fifo: {e}"))
-        }
-        Ok(_) => {
-            crate::backend::clone_one_file(&src, &tmp).map_err(|e| format!("cannot copy: {e}"))
-        }
-        Err(e) => Err(format!("cannot read: {e}")),
-    };
-    if let Err(e) = placed {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Ok(md) = fs::symlink_metadata(&dst)
+    parent.join(&tmp_name)
+}
+
+fn commit_tmp(tmp: &Path, dst: &Path) -> Result<(), String> {
+    if let Ok(md) = fs::symlink_metadata(dst)
         && md.is_dir()
         && !md.file_type().is_symlink()
-        && let Err(e) = fs::remove_dir_all(&dst)
+        && let Err(e) = fs::remove_dir_all(dst)
     {
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(tmp);
         return Err(format!("cannot replace directory {}: {e}", dst.display()));
     }
-    rename_into_place(&tmp, &dst)
+    rename_into_place(tmp, dst)
 }
 
 fn rename_into_place(tmp: &Path, dst: &Path) -> Result<(), String> {
@@ -379,8 +460,9 @@ pub fn apply_diff(modified: &Path, target: &Path, report: &DiffReport) -> Vec<(P
             failures.push((rel.clone(), format!("cannot remove directory: {e}")));
         }
     }
+    let mut created_dirs = std::collections::HashSet::new();
     for rel in report.added.iter().chain(&report.modified) {
-        if let Err(e) = place_entry(modified, target, rel) {
+        if let Err(e) = place_entry(modified, target, rel, &mut created_dirs) {
             failures.push((rel.clone(), e));
         }
     }
@@ -407,9 +489,9 @@ pub fn sync_dir(src: &Path, dst: &Path, excludes: &[PathBuf]) -> Vec<(PathBuf, S
 }
 
 /// (added_lines, removed_lines) for a text file; `None` for binary/oversized.
-pub fn line_stats(base_root: &Path, modified_root: &Path, rel: &Path) -> Option<(usize, usize)> {
-    let old = read_text(&base_root.join(rel));
-    let new = read_text(&modified_root.join(rel));
+pub(crate) fn line_stats_paths(base: &Path, modified: &Path) -> Option<(usize, usize)> {
+    let old = read_text(base);
+    let new = read_text(modified);
     if old.is_none() && new.is_none() {
         return None;
     }
@@ -764,11 +846,17 @@ mod tests {
         let (base, modified) = setup("linestats");
         fs::write(base.join("bin.dat"), [0xff, 0xfe, 0x00]).unwrap();
         fs::write(modified.join("bin.dat"), [0xff, 0xfe, 0x01]).unwrap();
-        assert_eq!(line_stats(&base, &modified, Path::new("bin.dat")), None);
+        assert_eq!(
+            line_stats_paths(&base.join("bin.dat"), &modified.join("bin.dat")),
+            None
+        );
 
         let big = vec![b'a'; 1_048_577];
         fs::write(modified.join("big.txt"), &big).unwrap();
-        assert_eq!(line_stats(&base, &modified, Path::new("big.txt")), None);
+        assert_eq!(
+            line_stats_paths(&base.join("big.txt"), &modified.join("big.txt")),
+            None
+        );
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&modified);
     }

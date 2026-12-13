@@ -78,16 +78,10 @@ impl SnapshotHandle {
             let _ = fs::remove_dir_all(work);
             let _ = fs::remove_dir_all(lower);
         }
-        // Never recursive-delete through a replaced root: if the path
-        // is now a symlink, removing the link is all we may do.
-        let is_symlink = fs::symlink_metadata(&self.path)
-            .map(|md| md.file_type().is_symlink())
-            .unwrap_or(false);
-        if is_symlink {
-            let _ = fs::remove_file(&self.path);
-        } else {
-            let _ = fs::remove_dir_all(&self.path);
-        }
+        // Never recursive-delete through a replaced root:
+        // remove_tree_fast unlinks a replaced symlink instead of
+        // recursing through it.
+        remove_tree_fast(&self.path);
     }
 }
 
@@ -148,16 +142,71 @@ pub fn ensure_private_sandbox_root(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Remove a tree fast: collect entries once, unlink files with up
+/// to 8 scoped threads, then rmdir deepest-first. A symlink root is
+/// unlinked, never recursed through; a missing path is ignored.
+pub(crate) fn remove_tree_fast(path: &Path) {
+    match fs::symlink_metadata(path) {
+        Ok(md) if md.is_dir() => remove_dir_fast(path),
+        Ok(_) => {
+            let _ = fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
+fn remove_dir_fast(path: &Path) {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    collect_delete_entries(path, &mut files, &mut dirs);
+    let workers = (files.len().div_ceil(1024)).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            let next = &next;
+            let files = &files;
+            handles.push(scope.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= files.len() {
+                        break;
+                    }
+                    let _ = fs::remove_file(&files[i]);
+                }
+            }));
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+    dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for dir in &dirs {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+fn collect_delete_entries(dir: &Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
+    dirs.push(dir.to_path_buf());
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            collect_delete_entries(&path, files, dirs);
+        } else {
+            files.push(path);
+        }
+    }
+}
+
 /// Remove a tree we created, but never through a planted symlink:
 /// a symlink at `path` is left in place for the caller to reject.
 fn remove_tree_if_real_dir(path: &Path) {
-    let _ = fs::symlink_metadata(path).map(|md| {
-        if md.is_dir() && !md.file_type().is_symlink() {
-            fs::remove_dir_all(path)
-        } else {
-            Ok(())
-        }
-    });
+    let real =
+        fs::symlink_metadata(path).is_ok_and(|md| md.is_dir() && !md.file_type().is_symlink());
+    if real {
+        remove_tree_fast(path);
+    }
 }
 
 /// Create a FIFO at `path` with `mode` (unix only).
@@ -181,17 +230,6 @@ pub fn create_snapshot(
     target: &Path,
     excludes: &[PathBuf],
 ) -> Result<SnapshotHandle> {
-    create_snapshot_inner(source, target, excludes, true)
-}
-
-/// Like `create_snapshot`, but never an OverlayFS mount: the result
-/// is a detached tree that stays valid after this process exits
-/// (used for checkpoints, which must outlive the creating command).
-pub fn create_snapshot_detached(
-    source: &Path,
-    target: &Path,
-    excludes: &[PathBuf],
-) -> Result<SnapshotHandle> {
     create_snapshot_inner(source, target, excludes, false)
 }
 
@@ -200,7 +238,7 @@ fn create_snapshot_inner(
     source: &Path,
     target: &Path,
     excludes: &[PathBuf],
-    allow_overlay: bool,
+    legacy_only: bool,
 ) -> Result<SnapshotHandle> {
     let parent = target
         .parent()
@@ -208,40 +246,54 @@ fn create_snapshot_inner(
     ensure_private_sandbox_root(parent)?;
 
     #[cfg(target_os = "linux")]
-    if allow_overlay
-        && std::env::var_os("DENE_NO_OVERLAY").is_none()
+    if std::env::var_os("DENE_NO_OVERLAY").is_none()
         && std::env::var_os("SNAP_NO_OVERLAY").is_none()
         && let Ok(handle) = try_overlay_snapshot(source, target, excludes)
     {
         return Ok(handle);
     }
-    let copy = (|| -> io::Result<()> {
-        match fs::create_dir(target) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                // Only an empty real directory may be reused (tests and
-                // pre-created mountpoints); never a symlink or a tree.
-                let md = fs::symlink_metadata(target)?;
-                let empty = fs::read_dir(target).is_ok_and(|mut rd| rd.next().is_none());
-                if md.file_type().is_symlink() || !md.is_dir() || !empty {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!("sandbox target {} already exists", target.display()),
-                    ));
-                }
-            }
-            Err(e) => return Err(e),
+    if let Err(e) = prepare_target_dir(target) {
+        return Err(e.into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Fast path: one kernel tree clone (plus small fixups) instead
+        // of a syscall per file. Any failure falls through to the
+        // legacy per-entry copy, which reproduces the original
+        // error semantics on unreadable/cross-volume trees.
+        let fast = if legacy_only {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "legacy copy forced",
+            ))
+        } else {
+            plan_snapshot(source, target, excludes)
+                .and_then(|plan| execute_plan(source, target, &plan))
+        };
+        if fast.is_ok() {
+            return Ok(SnapshotHandle {
+                path: target.to_path_buf(),
+                keep: false,
+                overlay_aux: None,
+            });
         }
-        copy_tree(
-            source,
-            source,
-            target,
-            Path::new(""),
-            excludes,
-            target,
-            &mut std::collections::HashMap::new(),
-        )
-    })();
+        remove_tree_fast(target);
+        // If recreation fails, the legacy copy below surfaces the
+        // underlying error itself.
+        let _ = prepare_target_dir(target);
+    }
+    let skip_below = skip_below_for(source, target);
+    let matcher = crate::cache_bypass::ExcludeMatcher::new(excludes);
+    let copy = copy_tree(
+        source,
+        source,
+        target,
+        Path::new(""),
+        &matcher,
+        target,
+        &mut std::collections::HashMap::new(),
+        skip_below.as_deref(),
+    );
     if let Err(e) = copy {
         remove_tree_if_real_dir(target);
         return Err(e.into());
@@ -253,21 +305,267 @@ fn create_snapshot_inner(
     })
 }
 
+/// Create the sandbox target directory, or accept a pre-existing
+/// empty real directory. Symlinks, files and non-empty trees are
+/// refused (never write through a planted link).
+fn prepare_target_dir(target: &Path) -> io::Result<()> {
+    match fs::create_dir(target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let md = fs::symlink_metadata(target)?;
+            let empty = fs::read_dir(target).is_ok_and(|mut rd| rd.next().is_none());
+            if md.file_type().is_symlink() || !md.is_dir() || !empty {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("sandbox target {} already exists", target.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Subtree to skip while cloning: the snapshot target's parent when
+/// it sits inside the source (the checkpoint store under $TMPDIR
+/// inside the workspace). Without this, cloning would recursively
+/// include previous snapshots/checkpoints. None when the parent is
+/// the source itself (the exact-target skip covers that case).
+fn skip_below_for(source: &Path, target: &Path) -> Option<PathBuf> {
+    let parent = target.parent()?;
+    if parent == source {
+        None
+    } else {
+        Some(parent.to_path_buf())
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct SnapshotPlan {
+    excluded: std::collections::HashSet<PathBuf>,
+    descend: std::collections::HashSet<PathBuf>,
+    skip: std::collections::HashSet<PathBuf>,
+    escaping: Vec<PathBuf>,
+    hardlink_groups: Vec<Vec<PathBuf>>,
+}
+
+#[cfg(target_os = "macos")]
+fn mark_descend(plan: &mut SnapshotPlan, rel: &Path) {
+    for ancestor in rel.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        plan.descend.insert(ancestor.to_path_buf());
+    }
+}
+
+/// Scan the source once for everything a whole-subtree kernel clone
+/// would get wrong: excluded entries (symlinked, never cloned),
+/// entries to skip (the target/store inside the source, sockets and
+/// devices), symlinks escaping the root (neutralized after cloning),
+/// and hardlink groups (relinked after cloning, since clonefile
+/// copies each name as its own inode).
+#[cfg(target_os = "macos")]
+fn plan_snapshot(source: &Path, target: &Path, excludes: &[PathBuf]) -> io::Result<SnapshotPlan> {
+    let source_abs = fs::canonicalize(source)?;
+    let mut plan = SnapshotPlan {
+        excluded: std::collections::HashSet::new(),
+        descend: std::collections::HashSet::new(),
+        skip: std::collections::HashSet::new(),
+        escaping: Vec::new(),
+        hardlink_groups: Vec::new(),
+    };
+    let target_abs = absolute_of(target);
+    let skip_dir_abs = target.parent().map(absolute_of);
+    let mut skip_groups: std::collections::HashMap<(u64, u64), Vec<PathBuf>> =
+        std::collections::HashMap::new();
+    let matcher = crate::cache_bypass::ExcludeMatcher::new(excludes);
+    plan_walk(
+        &source_abs,
+        &source_abs,
+        Path::new(""),
+        &matcher,
+        &mut plan,
+        &mut skip_groups,
+    )?;
+    if let Ok(rel) = target_abs.strip_prefix(&source_abs)
+        && !rel.as_os_str().is_empty()
+    {
+        plan.skip.insert(rel.to_path_buf());
+        mark_descend(&mut plan, rel);
+    }
+    if let Some(dir) = &skip_dir_abs
+        && let Ok(rel) = dir.strip_prefix(&source_abs)
+        && !rel.as_os_str().is_empty()
+    {
+        plan.skip.insert(rel.to_path_buf());
+        mark_descend(&mut plan, rel);
+    }
+    plan.hardlink_groups = skip_groups
+        .into_values()
+        .filter(|group| group.len() > 1)
+        .collect();
+    Ok(plan)
+}
+
+#[cfg(target_os = "macos")]
+fn absolute_of(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or(path);
+    let parent_abs = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    match path.file_name() {
+        Some(name) => parent_abs.join(name),
+        None => parent_abs,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn plan_walk(
+    src_dir: &Path,
+    src_root: &Path,
+    rel_base: &Path,
+    matcher: &crate::cache_bypass::ExcludeMatcher,
+    plan: &mut SnapshotPlan,
+    groups: &mut std::collections::HashMap<(u64, u64), Vec<PathBuf>>,
+) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    for entry in fs::read_dir(src_dir)?.filter_map(|e| e.ok()) {
+        let name = entry.file_name();
+        let rel = rel_base.join(&name);
+        let src = entry.path();
+        if matcher.is_excluded(&rel) {
+            plan.excluded.insert(rel.clone());
+            mark_descend(plan, &rel);
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            let link = fs::read_link(&src)?;
+            let allowed = std::env::var_os("DENE_ALLOW_EXTERNAL_SYMLINKS").is_some();
+            if !allowed && symlink_escapes(src_dir, &link, src_root) {
+                plan.escaping.push(rel);
+            }
+            continue;
+        }
+        if ft.is_dir() {
+            plan_walk(&src, src_root, &rel, matcher, plan, groups)?;
+            continue;
+        }
+        if ft.is_fifo() {
+            continue;
+        }
+        if !ft.is_file() {
+            plan.skip.insert(rel.clone());
+            mark_descend(plan, &rel);
+            continue;
+        }
+        if let Ok(md) = entry.metadata()
+            && md.nlink() > 1
+        {
+            groups.entry((md.dev(), md.ino())).or_default().push(rel);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn execute_plan(source: &Path, target: &Path, plan: &SnapshotPlan) -> io::Result<()> {
+    exec_contents(source, source, target, Path::new(""), plan)?;
+    // Whole-subtree clones copied escaping symlinks verbatim;
+    // neutralize them now (per-entry copies get the same fix).
+    let blocked = target.join(".dene-blocked-symlink-target");
+    for rel in &plan.escaping {
+        let dst = target.join(rel);
+        let _ = fs::remove_file(&dst);
+        warn_blocked_symlink_once();
+        std::os::unix::fs::symlink(&blocked, &dst)?;
+    }
+    // clonefile gives every hardlink name its own inode; relink each
+    // group onto its first name so in-sandbox edits stay shared.
+    for group in &plan.hardlink_groups {
+        let anchor = target.join(&group[0]);
+        for rel in &group[1..] {
+            let dst = target.join(rel);
+            let _ = fs::remove_file(&dst);
+            fs::hard_link(&anchor, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn exec_contents(
+    src_dir: &Path,
+    src_root: &Path,
+    dst_dir: &Path,
+    rel_base: &Path,
+    plan: &SnapshotPlan,
+) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    for entry in fs::read_dir(src_dir)?.filter_map(|e| e.ok()) {
+        let name = entry.file_name();
+        let rel = rel_base.join(&name);
+        let src = entry.path();
+        let dst = dst_dir.join(&name);
+        if plan.skip.contains(&rel) {
+            continue;
+        }
+        if plan.excluded.contains(&rel) {
+            let _ = std::os::unix::fs::symlink(src_root.join(&rel), &dst);
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            if plan.descend.contains(&rel) {
+                fs::create_dir(&dst)?;
+                exec_contents(&src, src_root, &dst, &rel, plan)?;
+                let _ = entry
+                    .metadata()
+                    .map(|md| fs::set_permissions(&dst, md.permissions()));
+            } else {
+                macos_apfs::clone_file(&src, &dst)?;
+            }
+            continue;
+        }
+        if ft.is_symlink() {
+            let link = fs::read_link(&src)?;
+            std::os::unix::fs::symlink(&link, &dst)?;
+            continue;
+        }
+        if ft.is_fifo() {
+            make_fifo(&dst, 0o666)?;
+            let _ = entry
+                .metadata()
+                .map(|md| fs::set_permissions(&dst, md.permissions()));
+            continue;
+        }
+        clone_one_file(&src, &dst)?;
+        let _ = entry
+            .metadata()
+            .map(|md| fs::set_permissions(&dst, md.permissions()));
+    }
+    Ok(())
+}
+
 /// Relative paths of excluded entries (first match wins; excluded
 /// directories are not descended into).
 #[cfg(any(target_os = "linux", test))]
-fn collect_excluded(dir: &Path, rel_base: &Path, excludes: &[PathBuf], out: &mut Vec<PathBuf>) {
+fn collect_excluded(
+    dir: &Path,
+    rel_base: &Path,
+    matcher: &crate::cache_bypass::ExcludeMatcher,
+    out: &mut Vec<PathBuf>,
+) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let rel = rel_base.join(entry.file_name());
-        if crate::cache_bypass::is_excluded(&rel, excludes) {
+        if matcher.is_excluded(&rel) {
             out.push(rel);
             continue;
         }
         if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-            collect_excluded(&entry.path(), &rel, excludes, out);
+            collect_excluded(&entry.path(), &rel, matcher, out);
         }
     }
 }
@@ -278,8 +576,9 @@ fn collect_excluded(dir: &Path, rel_base: &Path, excludes: &[PathBuf], out: &mut
 /// shared without walking them — no whiteout per file.
 #[cfg(any(target_os = "linux", test))]
 fn build_excluded_links(source: &Path, links_root: &Path, excludes: &[PathBuf]) -> io::Result<()> {
+    let matcher = crate::cache_bypass::ExcludeMatcher::new(excludes);
     let mut excluded = Vec::new();
-    collect_excluded(source, Path::new(""), excludes, &mut excluded);
+    collect_excluded(source, Path::new(""), &matcher, &mut excluded);
     for rel in excluded {
         let link = links_root.join(&rel);
         let parent = link.parent().unwrap_or(links_root);
@@ -418,28 +717,28 @@ fn has_escaping_symlink(dir: &Path, root: &Path) -> bool {
     false
 }
 
-#[allow(unused_variables, unused_mut)]
+#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
 fn copy_tree(
     src_root: &Path,
     src_dir: &Path,
     dst_dir: &Path,
     rel_base: &Path,
-    excludes: &[PathBuf],
+    matcher: &crate::cache_bypass::ExcludeMatcher,
     sandbox_root: &Path,
     links: &mut std::collections::HashMap<(u64, u64), PathBuf>,
+    skip_below: Option<&Path>,
 ) -> io::Result<()> {
-    let mut entries: Vec<_> = fs::read_dir(src_dir)?.filter_map(|e| e.ok()).collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
+    for entry in fs::read_dir(src_dir)?.filter_map(|e| e.ok()) {
         let name = entry.file_name();
         let rel = rel_base.join(&name);
         let src = entry.path();
         let dst = dst_dir.join(&name);
-        // Never clone the sandbox into itself.
-        if src == sandbox_root {
+        // Never clone the sandbox (or its parent store subtree)
+        // into itself.
+        if src == sandbox_root || skip_below.is_some_and(|below| src == below) {
             continue;
         }
-        if crate::cache_bypass::is_excluded(&rel, excludes) {
+        if matcher.is_excluded(&rel) {
             // Cache dirs (target/, node_modules/, ...) are shared by symlink.
             let target = src_root.join(&rel);
             #[cfg(unix)]
@@ -474,7 +773,16 @@ fn copy_tree(
         }
         if ft.is_dir() {
             fs::create_dir(&dst)?;
-            copy_tree(src_root, &src, &dst, &rel, excludes, sandbox_root, links)?;
+            copy_tree(
+                src_root,
+                &src,
+                &dst,
+                &rel,
+                matcher,
+                sandbox_root,
+                links,
+                skip_below,
+            )?;
             // Apply directory permissions AFTER the children are in place:
             // a read-only source dir must still receive its cloned contents.
             let _ = entry
@@ -499,12 +807,13 @@ fn copy_tree(
         // Preserve hardlinks: files sharing an inode in the source
         // share one in the sandbox too, or in-sandbox edits would
         // silently diverge between the linked names.
+        let md = entry.metadata().ok();
         #[allow(unused_mut)]
         let mut linked = false;
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
         #[cfg(unix)]
-        if let Some(md) = entry.metadata().ok().filter(|md| md.nlink() > 1) {
+        if let Some(md) = md.as_ref().filter(|md| md.nlink() > 1) {
             let key = (md.dev(), md.ino());
             if let Some(first) = links.get(&key).cloned() {
                 fs::hard_link(&first, &dst)?;
@@ -516,8 +825,8 @@ fn copy_tree(
         if !linked {
             clone_one_file(&src, &dst)?;
         }
-        let _ = entry
-            .metadata()
+        let _ = md
+            .as_ref()
             .map(|md| fs::set_permissions(&dst, md.permissions()));
     }
     Ok(())
@@ -592,7 +901,12 @@ mod tests {
         fs::write(root.join("target/debug/app"), "bin").unwrap();
 
         let mut out = Vec::new();
-        collect_excluded(&root, Path::new(""), &[PathBuf::from("target")], &mut out);
+        collect_excluded(
+            &root,
+            Path::new(""),
+            &crate::cache_bypass::ExcludeMatcher::new(&[PathBuf::from("target")]),
+            &mut out,
+        );
         assert_eq!(out, vec![PathBuf::from("target")]);
         let _ = fs::remove_dir_all(&root);
     }
@@ -920,5 +1234,203 @@ mod tests {
         let nul = PathBuf::from(raw);
         assert!(make_fifo(&nul, 0o666).is_err(), "NUL in path errors");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_tree_fast_removes_files_dirs_and_trees() {
+        let root = std::env::temp_dir().join(format!("dene-rmfast-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join("a/b/f.txt"), "x").unwrap();
+        fs::write(root.join("top.txt"), "y").unwrap();
+        remove_tree_fast(&root);
+        assert!(!root.exists());
+
+        // Plain file and missing path are handled.
+        let file = root
+            .parent()
+            .unwrap()
+            .join(format!("dene-rmfast-file-{}.txt", std::process::id()));
+        fs::write(&file, "z").unwrap();
+        remove_tree_fast(&file);
+        assert!(!file.exists());
+        remove_tree_fast(&root.join("missing"));
+        remove_tree_if_real_dir(&root.join("missing"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fast_snapshot_excludes_deep_and_blocks_escaping() {
+        let root = std::env::temp_dir().join(format!("dene-fastplan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        fs::create_dir_all(src.join("a/cache")).unwrap();
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("a/cache/blob"), "cached").unwrap();
+        fs::write(src.join("a/mod.txt"), "data").unwrap();
+        fs::write(root.join("outside.txt"), "out").unwrap();
+        std::os::unix::fs::symlink("../../outside.txt", src.join("sub/escape")).unwrap();
+        std::os::unix::fs::symlink("a/mod.txt", src.join("inside-link")).unwrap();
+
+        let dst = root.join("dst");
+        let _handle = create_snapshot(&src, &dst, &[PathBuf::from("a/cache")]).unwrap();
+        // Excluded deep dir is a symlink to the real one.
+        let md = fs::symlink_metadata(dst.join("a/cache")).unwrap();
+        assert!(md.file_type().is_symlink());
+        assert_eq!(
+            fs::read_to_string(dst.join("a/cache/blob")).unwrap(),
+            "cached"
+        );
+        // Escaping symlink neutralized; inside symlink preserved.
+        let target = fs::read_link(dst.join("sub/escape")).unwrap();
+        assert!(
+            target.ends_with(".dene-blocked-symlink-target"),
+            "{target:?}"
+        );
+        assert_eq!(
+            fs::read_link(dst.join("inside-link")).unwrap(),
+            Path::new("a/mod.txt")
+        );
+        assert_eq!(fs::read_to_string(dst.join("a/mod.txt")).unwrap(), "data");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(all(target_os = "macos", unix))]
+    #[test]
+    fn fast_snapshot_failure_falls_back_and_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        (!running_as_root()).then(|| {
+            let root = std::env::temp_dir().join(format!("dene-fastfail-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let src = root.join("src");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("ok.txt"), "x").unwrap();
+            fs::write(src.join("locked.txt"), "y").unwrap();
+            fs::set_permissions(src.join("locked.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+            let dst = root.join("dst");
+            let result = create_snapshot(&src, &dst, &[]);
+            fs::set_permissions(src.join("locked.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(result.is_err(), "unreadable file must fail the snapshot");
+            assert!(!dst.exists(), "partial sandbox removed");
+            let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn copy_tree_skips_store_subtree_below_target_parent() {
+        let root = std::env::temp_dir().join(format!("dene-skipbelow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("ws");
+        let store = src.join("store");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(src.join("real.txt"), "r").unwrap();
+        fs::write(store.join("precious.txt"), "p").unwrap();
+        let dst = store.join("id1");
+        fs::create_dir_all(&dst).unwrap();
+        copy_tree(
+            &src,
+            &src,
+            &dst,
+            Path::new(""),
+            &crate::cache_bypass::ExcludeMatcher::new(&[]),
+            &dst,
+            &mut std::collections::HashMap::new(),
+            Some(&store),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(dst.join("real.txt")).unwrap(), "r");
+        assert!(!dst.join("store").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn legacy_copy_path_via_toggle_and_store_inside_source() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let root = std::env::temp_dir().join(format!("dene-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        fs::create_dir_all(src.join("cache")).unwrap();
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("cache/blob"), "cached").unwrap();
+        fs::write(src.join("sub/a.txt"), "one").unwrap();
+        fs::hard_link(src.join("sub/a.txt"), src.join("sub/b.txt")).unwrap();
+        std::os::unix::fs::symlink("../../outside.txt", src.join("sub/escape")).unwrap();
+        std::os::unix::fs::symlink("a.txt", src.join("sub/inside")).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(src.join("sock")).unwrap();
+        let pipe_status = std::process::Command::new("mkfifo")
+            .arg(src.join("pipe"))
+            .status()
+            .unwrap();
+        assert!(pipe_status.success());
+
+        let dst = root.join("dst");
+        let _handle = create_snapshot_inner(&src, &dst, &[PathBuf::from("cache")], true).unwrap();
+        assert!(
+            fs::symlink_metadata(dst.join("cache"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(dst.join("cache/blob")).unwrap(),
+            "cached"
+        );
+        let blocked = fs::read_link(dst.join("sub/escape")).unwrap();
+        assert!(
+            blocked.ends_with(".dene-blocked-symlink-target"),
+            "{blocked:?}"
+        );
+        assert_eq!(
+            fs::read_link(dst.join("sub/inside")).unwrap(),
+            Path::new("a.txt")
+        );
+        assert!(!dst.join("sock").exists(), "sockets are not cloned");
+        assert!(
+            fs::symlink_metadata(dst.join("pipe"))
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+        let ma = fs::metadata(dst.join("sub/a.txt")).unwrap();
+        let mb = fs::metadata(dst.join("sub/b.txt")).unwrap();
+        assert_eq!(
+            (ma.dev(), ma.ino()),
+            (mb.dev(), mb.ino()),
+            "hardlinks preserved"
+        );
+
+        // Target inside the source with the toggle on: legacy path
+        // skips itself via the exact-target check (skip_below None).
+        let inner = src.join("child");
+        let _inner = create_snapshot_inner(&src, &inner, &[], true).unwrap();
+        assert_eq!(fs::read_to_string(inner.join("sub/a.txt")).unwrap(), "one");
+        assert!(!inner.join("child").exists());
+        drop(_inner);
+        drop(_handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fast_snapshot_skips_store_inside_source() {
+        let root = std::env::temp_dir().join(format!("dene-storein-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("ws");
+        let store = src.join("store");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(src.join("real.txt"), "r").unwrap();
+        fs::write(store.join("precious.txt"), "p").unwrap();
+        let _handle = create_snapshot(&src, &store.join("id1"), &[]).unwrap();
+        assert_eq!(fs::read_to_string(store.join("id1/real.txt")).unwrap(), "r");
+        assert!(!store.join("id1/store").exists(), "store subtree skipped");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn absolute_of_root_is_root() {
+        assert_eq!(absolute_of(Path::new("/")), Path::new("/"));
     }
 }

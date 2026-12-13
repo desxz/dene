@@ -6,6 +6,7 @@ mod cli;
 mod diff_engine;
 mod mcp;
 mod runner;
+mod sha256;
 mod ui;
 
 use clap::Parser;

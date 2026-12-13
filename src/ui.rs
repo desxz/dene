@@ -63,8 +63,18 @@ pub fn prompt_line(prompt: &str) -> Option<String> {
 }
 
 /// One compact change line: "  M  src/main.rs (+18, -4)" / "  A  new.rs (+45)" / "  D  old.rs (-3)".
+#[cfg(test)]
 pub fn change_line(status: &str, rel: &Path, base: &Path, modified: &Path) -> String {
-    let stats = crate::diff_engine::line_stats(base, modified, rel);
+    change_line_with(status, rel, &|r| base.join(r), &|r| modified.join(r))
+}
+
+pub(crate) fn change_line_with(
+    status: &str,
+    rel: &Path,
+    base_of: &dyn Fn(&Path) -> std::path::PathBuf,
+    mod_of: &dyn Fn(&Path) -> std::path::PathBuf,
+) -> String {
+    let stats = crate::diff_engine::line_stats_paths(&base_of(rel), &mod_of(rel));
     let suffix = match (status, stats) {
         (_, None) => " (binary)".to_string(),
         ("A", Some((a, _))) => format!(" (+{a})"),
@@ -76,18 +86,28 @@ pub fn change_line(status: &str, rel: &Path, base: &Path, modified: &Path) -> St
 
 /// Print the change list shared by `run` and `ci` summaries.
 pub fn print_change_list(report: &crate::diff_engine::DiffReport, base: &Path, modified: &Path) {
+    print_change_list_with(report, &|r| base.join(r), &|r| modified.join(r));
+}
+
+/// As `print_change_list`, but each side resolves a relative path to
+/// its file (blob-store paths for manifest checkpoints).
+pub(crate) fn print_change_list_with(
+    report: &crate::diff_engine::DiffReport,
+    base_of: &dyn Fn(&Path) -> std::path::PathBuf,
+    mod_of: &dyn Fn(&Path) -> std::path::PathBuf,
+) {
     if report.is_empty() {
         println!("  (no changes)");
         return;
     }
     for rel in &report.modified {
-        println!("{}", change_line("M", rel, base, modified));
+        println!("{}", change_line_with("M", rel, base_of, mod_of));
     }
     for rel in &report.added {
-        println!("{}", change_line("A", rel, base, modified));
+        println!("{}", change_line_with("A", rel, base_of, mod_of));
     }
     for rel in &report.deleted {
-        println!("{}", change_line("D", rel, base, modified));
+        println!("{}", change_line_with("D", rel, base_of, mod_of));
     }
     for rel in &report.added_dirs {
         println!("  A  {}/", rel.display());

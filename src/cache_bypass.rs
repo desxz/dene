@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -75,26 +76,68 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     rest.ends_with(parts[parts.len() - 1])
 }
 
-/// A pattern with no `/` matches any path component (directory or file
-/// name at any depth, `*` allowed); a pattern containing `/` matches a
-/// workspace-relative path prefix. A leading `/` anchors at the root.
-pub fn is_excluded(rel: &Path, excludes: &[PathBuf]) -> bool {
-    let rel_str = rel.to_string_lossy();
-    excludes.iter().any(|pat| {
-        let pat_str = pat.to_string_lossy();
-        if !pat_str.contains('/') {
-            rel.components().any(
-                |c| matches!(c, Component::Normal(n) if glob_match(&pat_str, &n.to_string_lossy())),
-            )
-        } else {
-            // A leading '/' anchors the pattern at the workspace root;
-            // without it, slash patterns are already root-relative prefixes.
-            let pat_clean = pat_str.strip_prefix('/').unwrap_or(&pat_str);
-            rel_str == pat_clean
-                || rel_str.starts_with(&format!("{pat_clean}/"))
-                || glob_match(pat_clean, &rel_str)
+/// Precompiled exclude patterns. A pattern with no `/` matches any
+/// path component (directory or file name at any depth, `*` allowed);
+/// a pattern containing `/` matches a workspace-relative path prefix;
+/// a leading `/` anchors it at the root. Building this once per walk keeps
+/// per-entry matching allocation-free for the common literal-name
+/// patterns (built-in cache names, `.git`): one hash lookup per path
+/// component instead of a lossy string conversion per pattern.
+pub(crate) struct ExcludeMatcher {
+    literals: HashSet<String>,
+    globs: Vec<String>,
+    paths: Vec<String>,
+}
+
+impl ExcludeMatcher {
+    pub(crate) fn new(excludes: &[PathBuf]) -> Self {
+        let mut matcher = ExcludeMatcher {
+            literals: HashSet::new(),
+            globs: Vec::new(),
+            paths: Vec::new(),
+        };
+        for pat in excludes {
+            let pat_str = pat.to_string_lossy();
+            if pat_str.contains('/') {
+                matcher
+                    .paths
+                    .push(pat_str.strip_prefix('/').unwrap_or(&pat_str).to_string());
+            } else if pat_str.contains('*') {
+                matcher.globs.push(pat_str.into_owned());
+            } else {
+                matcher.literals.insert(pat_str.into_owned());
+            }
         }
-    })
+        matcher
+    }
+
+    pub(crate) fn is_excluded(&self, rel: &Path) -> bool {
+        if !self.literals.is_empty()
+            && rel.components().any(|c| {
+                matches!(c, Component::Normal(n) if n.to_str().is_some_and(|s| self.literals.contains(s)))
+            })
+        {
+            return true;
+        }
+        if !self.globs.is_empty()
+            && self.globs.iter().any(|pat| {
+                rel.components().any(
+                    |c| matches!(c, Component::Normal(n) if glob_match(pat, &n.to_string_lossy())),
+                )
+            })
+        {
+            return true;
+        }
+        if !self.paths.is_empty() {
+            let rel_str = rel.to_string_lossy();
+            return self.paths.iter().any(|pat_clean| {
+                rel_str == *pat_clean
+                    || rel_str.starts_with(&format!("{pat_clean}/"))
+                    || glob_match(pat_clean, &rel_str)
+            });
+        }
+        false
+    }
 }
 
 /// For Rust projects the real build dir is shared via CARGO_TARGET_DIR.
@@ -121,11 +164,11 @@ mod tests {
     #[test]
     fn bare_name_matches_at_any_depth() {
         let ex = excludes_for(Path::new("/nonexistent"));
-        assert!(is_excluded(Path::new("target"), &ex));
-        assert!(is_excluded(Path::new("crates/a/target/debug"), &ex));
-        assert!(is_excluded(Path::new("a/node_modules/x/index.js"), &ex));
-        assert!(!is_excluded(Path::new("src/target.rs"), &ex));
-        assert!(!is_excluded(Path::new("src/main.rs"), &ex));
+        assert!(ExcludeMatcher::new(&ex).is_excluded(Path::new("target")));
+        assert!(ExcludeMatcher::new(&ex).is_excluded(Path::new("crates/a/target/debug")));
+        assert!(ExcludeMatcher::new(&ex).is_excluded(Path::new("a/node_modules/x/index.js")));
+        assert!(!ExcludeMatcher::new(&ex).is_excluded(Path::new("src/target.rs")));
+        assert!(!ExcludeMatcher::new(&ex).is_excluded(Path::new("src/main.rs")));
     }
 
     #[test]
@@ -135,10 +178,10 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(".deneignore"), "*.log\nbuild-*\n./local\n").unwrap();
         let ex = excludes_for(&dir);
-        assert!(is_excluded(Path::new("logs/app.log"), &ex));
-        assert!(is_excluded(Path::new("build-debug/out.bin"), &ex));
-        assert!(is_excluded(Path::new("local/x"), &ex));
-        assert!(!is_excluded(Path::new("src/app.rs"), &ex));
+        assert!(ExcludeMatcher::new(&ex).is_excluded(Path::new("logs/app.log")));
+        assert!(ExcludeMatcher::new(&ex).is_excluded(Path::new("build-debug/out.bin")));
+        assert!(ExcludeMatcher::new(&ex).is_excluded(Path::new("local/x")));
+        assert!(!ExcludeMatcher::new(&ex).is_excluded(Path::new("src/app.rs")));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -149,8 +192,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(".snapignore"), "/rootonly\n").unwrap();
         let ex = excludes_for(&dir);
-        assert!(is_excluded(Path::new("rootonly/x"), &ex));
-        assert!(!is_excluded(Path::new("sub/rootonly/x"), &ex));
+        assert!(ExcludeMatcher::new(&ex).is_excluded(Path::new("rootonly/x")));
+        assert!(!ExcludeMatcher::new(&ex).is_excluded(Path::new("sub/rootonly/x")));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -165,9 +208,9 @@ mod tests {
         )
         .unwrap();
         let ex = excludes_for(&dir);
-        assert!(is_excluded(Path::new("build/out.bin"), &ex));
-        assert!(is_excluded(Path::new("special/deep/x"), &ex));
-        assert!(!is_excluded(Path::new("builder/x"), &ex));
+        assert!(ExcludeMatcher::new(&ex).is_excluded(Path::new("build/out.bin")));
+        assert!(ExcludeMatcher::new(&ex).is_excluded(Path::new("special/deep/x")));
+        assert!(!ExcludeMatcher::new(&ex).is_excluded(Path::new("builder/x")));
         let _ = fs::remove_dir_all(&dir);
     }
 }
