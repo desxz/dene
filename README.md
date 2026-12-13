@@ -37,7 +37,8 @@ Step 3 "Run integration tests" failed. [r]ollback & retry | [s]hell in snapshot 
 - **Millisecond snapshots** on CoW filesystems (APFS `clonefile`,
   Linux reflink/`FICLONE`, rootless OverlayFS), plain-copy fallback
   everywhere else.
-- **One binary**, no daemon, no Docker — your host tools run directly.
+- **One binary** (Linux can use an optional `fuse-overlayfs` helper),
+  no daemon, no Docker — your host tools run directly.
 - **Agent-friendly**: one stable JSON contract across all commands
   (see [JSON output](#json-output)).
 - **Cache-aware**: `target/`, `node_modules/`, `.venv/` and friends are

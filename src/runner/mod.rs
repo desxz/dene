@@ -19,22 +19,19 @@ static ACTIVE_PIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
 struct ChildRegistration(i32);
 
+/// Lock the active-pid list; a poisoned lock is recovered, never fatal.
+fn lock_active() -> std::sync::MutexGuard<'static, Vec<i32>> {
+    ACTIVE_PIDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Drop for ChildRegistration {
     fn drop(&mut self) {
-        // The lock is only ever held for push/retain (no panicking
-        // user code), so poisoning is not a realistic path.
-        ACTIVE_PIDS
-            .lock()
-            .expect("ACTIVE_PIDS mutex poisoned")
-            .retain(|&pid| pid != self.0);
+        lock_active().retain(|&pid| pid != self.0);
     }
 }
 
 fn register_child(pid: u32) -> ChildRegistration {
-    ACTIVE_PIDS
-        .lock()
-        .expect("ACTIVE_PIDS mutex poisoned")
-        .push(pid as i32);
+    lock_active().push(pid as i32);
     // The signal may have arrived before this child was spawned
     // (e.g. during a slow snapshot): interrupt it immediately.
     if crate::INTERRUPTED.load(Ordering::SeqCst) {
