@@ -12,6 +12,10 @@
   <img src="assets/dene-banner.jpg" alt="dene — try it safely" width="860">
 </p>
 
+<p align="center">
+  <img src="docs/demo/demo.gif" alt="dene 演示：agent 弄乱工作区，dene checkpoint status 展示损坏，dene undo 恢复一切" width="860">
+</p>
+
 > 本中文翻译可能略滞后于英文版；如有出入，以英文版为准。
 
 **放心尝试。** 在工作区的毫秒级写时复制（CoW）快照中运行任意命令、测试套件或本地 CI 步骤。成功后审查差异并应用——或者直接丢弃。命令失败时，你的真实工作区不会有任何改动。用并行快照反复运行同一组测试，提前揪出不稳定（flaky）测试。
@@ -39,6 +43,9 @@ $ dene checkpoint status base
   A  junk.log (+1)
   D  app.conf (-1)
 $ dene undo base --yes
+  M  src.txt (+0, -0)
+  A  app.conf (+0)
+  D  junk.log (binary)
 ✔ dene: workspace restored from checkpoint base
 ```
 
@@ -194,6 +201,24 @@ dene init --claude --uninstall
   最近一轮的编辑（整会话可用 `dene checkpoint restore session-<id>`）。
   其他 agent 可用 `dene checkpoint create`
   手动拍摄（见[命令](#dene-checkpoint)）。
+
+任何 MCP 客户端都无需钩子即可使用 dene——Claude Code、Cursor、VS Code
+Copilot、Codex 等都支持 MCP。运行 `dene mcp` 并注册 stdio 服务器：
+
+```json
+// .mcp.json（Claude Code）/ .cursor/mcp.json（Cursor）/ .vscode/mcp.json（VS Code）
+{
+  "mcpServers": {
+    "dene": { "command": "dene", "args": ["mcp"] }
+  }
+}
+```
+
+工具：`run_in_snapshot`（`command`，可选 `apply` / `timeout_seconds`）
+在快照内运行 shell 片段——成功应用、失败丢弃、保留退出码；
+`checkpoint`（create/list/status/restore/drop；restore 需
+`confirm: true`）。请求在服务器工作区目录中串行执行，
+stdout 只输出协议消息。
 
 OpenCode 插件是极薄的 TypeScript 垫片（同时注册 1.x
 `tool.execute.before` 与 2.x `execute.before` 入口）。所有决策保留在

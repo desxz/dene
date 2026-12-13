@@ -12,6 +12,10 @@
   <img src="assets/dene-banner.jpg" alt="dene — try it safely" width="860">
 </p>
 
+<p align="center">
+  <img src="docs/demo/demo.gif" alt="dene demo: an agent breaks the tree, dene checkpoint status shows the damage, dene undo restores it" width="860">
+</p>
+
 **Try it safely.** Run any command, test suite, or local CI step inside
 a millisecond Copy-on-Write (CoW) snapshot of your workspace. Review
 the diff and apply it — or throw it away. If the command fails, your
@@ -41,6 +45,9 @@ $ dene checkpoint status base
   A  junk.log (+1)
   D  app.conf (-1)
 $ dene undo base --yes
+  M  src.txt (+0, -0)
+  A  app.conf (+0)
+  D  junk.log (binary)
 ✔ dene: workspace restored from checkpoint base
 ```
 
@@ -228,6 +235,27 @@ Hook behavior (all five agents):
   whole session via `dene checkpoint restore session-<id>`).
   `dene checkpoint create` works manually for other
   agents (see [Commands](#dene-checkpoint)).
+
+Any MCP client can use dene without hooks — Claude Code, Cursor,
+VS Code Copilot, Codex and friends all speak MCP. Run
+`dene mcp` and register the stdio server:
+
+```json
+// .mcp.json (Claude Code) / .cursor/mcp.json (Cursor) / .vscode/mcp.json (VS Code)
+{
+  "mcpServers": {
+    "dene": { "command": "dene", "args": ["mcp"] }
+  }
+}
+```
+
+Tools: `run_in_snapshot` (`command`, optional `apply` /
+`timeout_seconds`) runs a shell snippet inside a snapshot —
+applied on success, discarded on failure, exit code preserved —
+and `checkpoint` (create/list/status/restore/drop; restore
+requires `confirm: true`). Requests run sequentially in the
+server's workspace directory; the server prints protocol
+messages only to stdout.
 
 The OpenCode plugin is a thin TypeScript shim (both the 1.x
 `tool.execute.before` and 2.x `execute.before` entrypoints); all
