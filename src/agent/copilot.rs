@@ -244,11 +244,7 @@ mod tests {
             codex_home: None,
             copilot_home: copilot_home.map(|s| s.to_os_string()),
         };
-        let custom = if cfg!(windows) {
-            "C:\\custom"
-        } else {
-            "/custom"
-        };
+        let custom = ["/c", "C:\\c"][cfg!(windows) as usize];
         assert_eq!(
             hook_path(&ctx(Some(std::ffi::OsStr::new(custom)))).unwrap(),
             PathBuf::from(custom).join("hooks/dene.json")

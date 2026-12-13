@@ -518,22 +518,14 @@ mod tests {
         assert!(Agent::Copilot.instructions_path(&cn).is_err());
         assert!(Agent::OpenCode.instructions_path(&cn).is_err());
         let mut with_codex_home = ctx(true, None, None);
-        let codex_custom = if cfg!(windows) {
-            "C:\\custom-codex"
-        } else {
-            "/custom-codex"
-        };
+        let codex_custom = ["/cc", "C:\\cc"][cfg!(windows) as usize];
         with_codex_home.codex_home = Some(std::ffi::OsString::from(codex_custom));
         assert_eq!(
             Agent::Codex.instructions_path(&with_codex_home).unwrap(),
             PathBuf::from(codex_custom).join("AGENTS.md")
         );
         let mut with_copilot_home = ctx(true, None, None);
-        let copilot_custom = if cfg!(windows) {
-            "C:\\custom-copilot"
-        } else {
-            "/custom-copilot"
-        };
+        let copilot_custom = ["/cp", "C:\\cp"][cfg!(windows) as usize];
         with_copilot_home.copilot_home = Some(std::ffi::OsString::from(copilot_custom));
         assert_eq!(
             Agent::Copilot
