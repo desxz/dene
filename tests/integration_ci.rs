@@ -837,3 +837,34 @@ jobs:
         })
     );
 }
+
+#[test]
+fn ci_runner_os_condition_uses_matrix_axis() {
+    let p = Proj::new("ci-runner-os");
+    p.write(
+        "ci.yml",
+        r#"
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - run: |
+          if [ "$DENE_MATRIX_OS" = "x" ]; then :; fi
+          printf 'ran\n' >> oslog.txt
+        env:
+          DENE_MATRIX_OS: x
+      - if: runner.os == 'macOS'
+        run: printf 'mac\n' > mac.txt
+      - if: runner.os == 'Linux'
+        run: printf 'linux\n' > linux.txt
+"#,
+    );
+    let out = p.dene(&["ci", "ci.yml"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    // On any host, the macOS combo writes mac.txt and the Ubuntu
+    // combo writes linux.txt: runner.os follows the matrix, not the host.
+    assert_eq!(p.read("mac.txt").as_deref(), Some("mac\n"));
+    assert_eq!(p.read("linux.txt").as_deref(), Some("linux\n"));
+}

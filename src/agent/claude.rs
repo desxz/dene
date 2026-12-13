@@ -2,30 +2,27 @@
 //! settings.json (exec form, backed up, idempotent, replaced —
 //! never duplicated — when the binary path changes).
 
-use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::agent::instructions::read_existing;
+use crate::agent::files;
 use crate::runner::report_error;
 use crate::ui;
 
-fn hook_entry(command: &str) -> Value {
-    serde_json::json!({
-        "matcher": "Bash",
-        "hooks": [{
-            "type": "command",
-            "command": command,
-            "args": ["hook", "claude"],
-        }],
-    })
+pub(crate) fn settings_path(
+    global: bool,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if global {
+        let home = home.ok_or("HOME is not set; cannot resolve ~/.claude/settings.json")?;
+        Ok(home.join(".claude/settings.json"))
+    } else {
+        Ok(cwd.join(".claude/settings.json"))
+    }
 }
 
-/// Does this PreToolUse group contain a dene hook registration?
-/// Matching is by argv (`hook claude`) only, never by binary path:
-/// reinstalling from a different dene location must replace the old
-/// registration instead of duplicating or stranding it.
 fn entry_matches(entry: &Value) -> bool {
     let Some(hooks) = entry.get("hooks").and_then(|h| h.as_array()) else {
         return false;
@@ -47,10 +44,7 @@ fn entry_matches_exact(entry: &Value, exe: &Path) -> bool {
 }
 
 pub(crate) fn settings_hook_present(root: &Value) -> bool {
-    root.get("hooks")
-        .and_then(|h| h.get("PreToolUse"))
-        .and_then(|a| a.as_array())
-        .is_some_and(|arr| arr.iter().any(entry_matches))
+    files::group_has(root, "PreToolUse", &entry_matches)
 }
 
 fn settings_hook_present_exact(root: &Value, exe: &Path) -> bool {
@@ -60,92 +54,46 @@ fn settings_hook_present_exact(root: &Value, exe: &Path) -> bool {
         .is_some_and(|arr| arr.iter().any(|entry| entry_matches_exact(entry, exe)))
 }
 
-fn parse_settings(content: &str) -> Result<Value, String> {
-    if content.trim().is_empty() {
-        return Ok(serde_json::json!({}));
-    }
-    let value: Value = serde_json::from_str(content)
-        .map_err(|e| format!("settings.json is not valid JSON: {e}"))?;
-    if value.as_object().is_none() {
-        return Err("settings.json is not a JSON object".to_string());
-    }
-    Ok(value)
+fn hook_entry(command: &str) -> Value {
+    serde_json::json!({
+        "matcher": "Bash",
+        "hooks": [{
+            "type": "command",
+            "command": command,
+            "args": ["hook", "claude"],
+        }],
+    })
 }
 
-fn merge_hook_settings(content: &str, exe: &Path, global: bool) -> Result<String, String> {
-    let mut root = parse_settings(content)?;
+pub(crate) fn merge_hook_settings(
+    content: &str,
+    exe: &Path,
+    global: bool,
+) -> Result<String, String> {
+    let root = files::parse_root(content, "settings.json")?;
     if settings_hook_present_exact(&root, exe) {
         return Ok(content.to_string());
     }
-    let obj = root.as_object_mut().expect("checked by parse_settings");
-    let hooks = obj.entry("hooks").or_insert_with(|| serde_json::json!({}));
-    let hooks_obj = hooks
-        .as_object_mut()
-        .ok_or("settings.json hooks is not an object")?;
-    let pre = hooks_obj
-        .entry("PreToolUse")
-        .or_insert_with(|| serde_json::json!([]));
-    let arr = pre
-        .as_array_mut()
-        .ok_or("settings.json hooks.PreToolUse is not an array")?;
-    // Replace any previous dene registration (possibly from a
-    // different binary path) instead of duplicating it.
-    arr.retain(|entry| !entry_matches(entry));
     let command = if global {
         exe.display().to_string()
     } else {
         "dene".to_string()
     };
-    arr.push(hook_entry(&command));
-    Ok(serde_json::to_string_pretty(&root).unwrap() + "\n")
+    files::merge_group_entry(
+        content,
+        "PreToolUse",
+        hook_entry(&command),
+        &entry_matches,
+        "settings.json",
+    )
 }
 
-fn remove_hook_settings(content: &str) -> Result<String, String> {
-    let mut root = parse_settings(content)?;
-    if !settings_hook_present(&root) {
-        return Ok(content.to_string());
-    }
-    let mut hooks = root
-        .get("hooks")
-        .and_then(|h| h.as_object())
-        .cloned()
-        .unwrap_or_default();
-    let pre_empty = hooks
-        .get_mut("PreToolUse")
-        .and_then(|a| a.as_array_mut())
-        .map(|arr| {
-            arr.retain(|entry| !entry_matches(entry));
-            arr.retain(|entry| {
-                entry
-                    .get("hooks")
-                    .and_then(|h| h.as_array())
-                    .is_some_and(|h| !h.is_empty())
-            });
-            arr.is_empty()
-        })
-        .unwrap_or(false);
-    if pre_empty {
-        hooks.remove("PreToolUse");
-    }
-    let obj = root.as_object_mut().expect("checked by parse_settings");
-    if hooks.is_empty() {
-        obj.remove("hooks");
-    } else {
-        obj.insert("hooks".to_string(), Value::Object(hooks));
-    }
-    Ok(serde_json::to_string_pretty(&root).unwrap() + "\n")
-}
-
-fn write_settings(path: &Path, old: &str, new: &str) -> Result<(), String> {
-    let backup = path.with_file_name("settings.json.bak");
-    let _ = path.exists().then(|| fs::write(&backup, old));
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    fs::write(path, new).map_err(|e| format!("cannot write {}: {e}", path.display()))
+pub(crate) fn remove_hook_settings(content: &str) -> Result<String, String> {
+    files::remove_group_entry(content, "PreToolUse", &entry_matches, "settings.json")
 }
 
 pub(crate) fn install_hook(spath: &Path, global: bool) -> i32 {
-    let (existing, _existed) = match read_existing(spath) {
+    let (existing, _existed) = match files::read_existing(spath) {
         Ok(v) => v,
         Err(m) => return report_error("init", false, 1, m),
     };
@@ -161,7 +109,7 @@ pub(crate) fn install_hook(spath: &Path, global: bool) -> i32 {
         );
         return 0;
     }
-    match write_settings(spath, &existing, &merged) {
+    match files::write_json_file(spath, &existing, &merged) {
         Ok(()) => {
             println!(
                 "{} dene: Claude hook registered in {}",
@@ -175,7 +123,7 @@ pub(crate) fn install_hook(spath: &Path, global: bool) -> i32 {
 }
 
 pub(crate) fn remove_hook(spath: &Path) {
-    let Ok((existing, existed)) = read_existing(spath) else {
+    let Ok((existing, existed)) = files::read_existing(spath) else {
         return;
     };
     if !existed {
@@ -185,13 +133,20 @@ pub(crate) fn remove_hook(spath: &Path) {
         return;
     };
     (cleaned != existing).then(|| {
-        let _ = write_settings(spath, &existing, &cleaned);
+        let _ = files::write_json_file(spath, &existing, &cleaned);
         println!(
             "{} dene: Claude hook removed from {}",
             ui::green("✔"),
             spath.display()
         );
     });
+}
+
+pub(crate) fn hook_present_in_file(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|c| files::parse_root(&c, "settings.json").ok())
+        .is_some_and(|root| settings_hook_present(&root))
 }
 
 #[cfg(test)]

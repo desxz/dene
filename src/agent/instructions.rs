@@ -2,9 +2,6 @@
 //! CLAUDE.md / AGENTS.md / muse-instructions / Cursor rules,
 //! plus the small file helpers the installers share.
 
-use std::fs;
-use std::path::Path;
-
 use crate::agent::Agent;
 
 pub(crate) const MARKER_START: &str = "<!-- dene:agent -->";
@@ -67,20 +64,6 @@ pub(crate) fn remove_snippet(content: &str) -> String {
 pub(crate) fn is_effectively_empty(agent: Agent, content: &str) -> bool {
     let trimmed = content.trim();
     trimmed.is_empty() || (agent == Agent::Cursor && trimmed == CURSOR_FRONTMATTER.trim())
-}
-
-pub(crate) fn read_existing(path: &Path) -> Result<(String, bool), String> {
-    match fs::read_to_string(path) {
-        Ok(content) => Ok((content, true)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((String::new(), false)),
-        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
-    }
-}
-
-pub(crate) fn write_instructions(path: &Path, content: &str) -> Result<(), String> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    fs::write(path, content).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 #[cfg(test)]

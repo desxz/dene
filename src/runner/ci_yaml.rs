@@ -383,6 +383,26 @@ fn shell_program(shell: Option<&str>) -> String {
     }
 }
 
+/// Effective `runner.os` for a job: when the matrix carries an
+/// `os` axis, the combo's label wins (a macOS host emulating an
+/// Ubuntu combo should evaluate conditions as Ubuntu would);
+/// otherwise the host OS.
+fn runner_os_for_matrix(matrix: &[(String, String)]) -> Option<&'static str> {
+    let os = matrix
+        .iter()
+        .find(|(k, _)| k == "os")
+        .map(|(_, v)| v.to_ascii_lowercase())?;
+    if os.contains("macos") {
+        Some("macOS")
+    } else if os.contains("ubuntu") || os.contains("linux") {
+        Some("Linux")
+    } else if os.contains("windows") {
+        Some("Windows")
+    } else {
+        None
+    }
+}
+
 fn runner_os_name() -> &'static str {
     // GitHub `runner.os` labels for the platforms dene can run on.
     const NAMES: &[(&str, &str)] = &[
@@ -491,7 +511,8 @@ pub fn run(args: CiArgs) -> i32 {
             let Some(script) = &step.run else { continue };
             if let Some(cond) = &step.condition {
                 let merged_for_cond = merge_env(&[&wf.env, &job.env, &step.env]);
-                if !eval_condition(cond, &job.matrix, &merged_for_cond, runner_os_name()) {
+                let effective_os = runner_os_for_matrix(&job.matrix).unwrap_or_else(runner_os_name);
+                if !eval_condition(cond, &job.matrix, &merged_for_cond, effective_os) {
                     (!args.json).then(|| {
                         println!(
                             "{} Skipping step {} \"{title}\" (if: {cond})",
@@ -1185,6 +1206,16 @@ jobs:
         assert!(ev("matrix.cross == true"));
         assert!(!ev("matrix.missing == 'x'"));
         assert!(!ev("matrix.missing == false"));
+    }
+
+    #[test]
+    fn runner_os_mapping_from_matrix() {
+        let m = |v: &str| vec![("os".to_string(), v.to_string())];
+        assert_eq!(runner_os_for_matrix(&m("macos-latest")), Some("macOS"));
+        assert_eq!(runner_os_for_matrix(&m("ubuntu-24.04")), Some("Linux"));
+        assert_eq!(runner_os_for_matrix(&m("windows-2022")), Some("Windows"));
+        assert_eq!(runner_os_for_matrix(&m("plan9")), None);
+        assert_eq!(runner_os_for_matrix(&[]), None);
     }
 
     #[test]

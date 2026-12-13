@@ -180,7 +180,11 @@ fn shell_single_quote(s: &str) -> String {
 
 /// Transform one PreToolUse hook input. Returns the hook output JSON
 /// when the command should be rewritten, None to pass through.
-fn hook_transform(input: &serde_json::Value, dene_path: &str) -> Option<serde_json::Value> {
+fn hook_transform(
+    input: &serde_json::Value,
+    dene_path: &str,
+    permission_decision: &str,
+) -> Option<serde_json::Value> {
     if input.get("tool_name").and_then(|v| v.as_str()) != Some("Bash") {
         return None;
     }
@@ -195,7 +199,7 @@ fn hook_transform(input: &serde_json::Value, dene_path: &str) -> Option<serde_js
     Some(serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "permissionDecision": "ask",
+            "permissionDecision": permission_decision,
             "permissionDecisionReason": "dene: running in a CoW snapshot; failures roll back",
             "updatedInput": updated,
         }
@@ -209,6 +213,84 @@ fn rewritten_command(command: &str, dene_path: &str) -> Option<String> {
             dene_path,
             shell_single_quote(command)
         )
+    })
+}
+
+/// Extract the command string from a Claude/Codex-style tool_input
+/// object (snake_case payloads).
+fn command_of(tool_input: &serde_json::Value) -> Option<String> {
+    tool_input.get("command")?.as_str().map(str::to_string)
+}
+
+/// Copilot hook (both payload shapes):
+/// - PascalCase `PreToolUse`: snake_case `tool_name`/`tool_input`
+///   (object or JSON string) -> Claude-shaped `hookSpecificOutput`.
+/// - camelCase `preToolUse`: `toolName`/`toolArgs` (object or JSON
+///   string) -> flat `{permissionDecision, modifiedArgs}`.
+///
+/// Anything unrecognized passes through (None).
+fn copilot_transform(input: &serde_json::Value, dene_path: &str) -> Option<serde_json::Value> {
+    if let Some(tool_name) = input.get("tool_name").and_then(|v| v.as_str()) {
+        if tool_name != "Bash" {
+            return None;
+        }
+        let tool_input = parse_maybe_json(input.get("tool_input")?)?;
+        let command = command_of(&tool_input)?;
+        return rewritten_command(&command, dene_path).map(|rewritten| {
+            let mut updated = tool_input.clone();
+            updated["command"] = serde_json::Value::String(rewritten);
+            serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "ask",
+                    "permissionDecisionReason": "dene: running in a CoW snapshot; failures roll back",
+                    "updatedInput": updated,
+                }
+            })
+        });
+    }
+    let tool_name = input.get("toolName")?.as_str()?;
+    if tool_name != "bash" && tool_name != "run_in_terminal" {
+        return None;
+    }
+    let tool_args = parse_maybe_json(input.get("toolArgs")?)?;
+    let command = command_of(&tool_args)?;
+    rewritten_command(&command, dene_path).map(|rewritten| {
+        let mut updated = tool_args.clone();
+        updated["command"] = serde_json::Value::String(rewritten);
+        serde_json::json!({
+            "permissionDecision": "ask",
+            "permissionDecisionReason": "dene: running in a CoW snapshot; failures roll back",
+            "modifiedArgs": updated,
+        })
+    })
+}
+
+/// toolArgs/tool_input may be a JSON object or a JSON-encoded string.
+fn parse_maybe_json(value: &serde_json::Value) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::String(s) => serde_json::from_str(s).ok(),
+        other => Some(other.clone()),
+    }
+}
+
+/// Cursor preToolUse hook: snake_case input like Claude's, flat
+/// output. Cursor accepts `ask` on preToolUse but does not enforce
+/// it, so we answer `allow` with the rewritten input (Cursor still
+/// applies its own permission flow to the rewritten command).
+fn cursor_transform(input: &serde_json::Value, dene_path: &str) -> Option<serde_json::Value> {
+    if input.get("tool_name").and_then(|v| v.as_str()) != Some("Shell") {
+        return None;
+    }
+    let tool_input = input.get("tool_input")?;
+    let command = command_of(tool_input)?;
+    rewritten_command(&command, dene_path).map(|rewritten| {
+        let mut updated = tool_input.clone();
+        updated["command"] = serde_json::Value::String(rewritten);
+        serde_json::json!({
+            "permission": "allow",
+            "updated_input": updated,
+        })
     })
 }
 
@@ -228,9 +310,19 @@ pub fn run(args: crate::cli::HookArgs) -> i32 {
         return 0;
     }
     let input = io::read_to_string(io::stdin()).unwrap_or_default();
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&input)
-        && let Some(out) = hook_transform(&value, &exe)
-    {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&input) else {
+        return 0;
+    };
+    // Codex does not support permissionDecision "ask" (it marks the
+    // hook failed and continues); its only rewrite path is allow +
+    // updatedInput, so Codex gets "allow" while Claude gets "ask".
+    let transformed = match args.agent.as_str() {
+        "copilot" => copilot_transform(&value, &exe),
+        "cursor" => cursor_transform(&value, &exe),
+        "codex" => hook_transform(&value, &exe, "allow"),
+        _ => hook_transform(&value, &exe, "ask"),
+    };
+    if let Some(out) = transformed {
         println!("{out}");
     }
     0
@@ -306,7 +398,7 @@ mod tests {
             "tool_name": "Bash",
             "tool_input": {"command": "cargo test", "description": "run tests", "timeout": 120000}
         });
-        let out = hook_transform(&input, "/usr/local/bin/dene").expect("should rewrite");
+        let out = hook_transform(&input, "/usr/local/bin/dene", "ask").expect("should rewrite");
         let updated = &out["hookSpecificOutput"]["updatedInput"];
         assert_eq!(updated["description"], "run tests");
         assert_eq!(updated["timeout"], 120000);
@@ -321,7 +413,7 @@ mod tests {
     fn transform_quotes_single_quotes_in_command() {
         let input =
             json!({"tool_name": "Bash", "tool_input": {"command": "cargo test -- --grep 'auth'"}});
-        let out = hook_transform(&input, "dene").unwrap();
+        let out = hook_transform(&input, "dene", "ask").unwrap();
         let cmd = out["hookSpecificOutput"]["updatedInput"]["command"]
             .as_str()
             .unwrap();
@@ -332,29 +424,105 @@ mod tests {
     }
 
     #[test]
+    fn copilot_and_cursor_transforms() {
+        // PascalCase (VS Code style, snake_case payload).
+        let pascal = json!({"tool_name": "Bash", "tool_input": {"command": "cargo test"}});
+        let out = copilot_transform(&pascal, "dene").unwrap();
+        assert_eq!(
+            out["hookSpecificOutput"]["updatedInput"]["command"],
+            "DENE_QUIET=1 dene run --apply -- sh -c 'cargo test'"
+        );
+        // tool_input as JSON string.
+        let pascal_str =
+            json!({"tool_name": "Bash", "tool_input": "{\"command\": \"cargo test\"}"});
+        assert!(copilot_transform(&pascal_str, "dene").is_some());
+        // camelCase with toolArgs object.
+        let camel =
+            json!({"toolName": "bash", "toolArgs": {"command": "cargo test", "description": "d"}});
+        let out = copilot_transform(&camel, "dene").unwrap();
+        assert_eq!(out["modifiedArgs"]["description"], "d");
+        assert!(
+            out["modifiedArgs"]["command"]
+                .as_str()
+                .unwrap()
+                .contains("run --apply")
+        );
+        // camelCase with toolArgs JSON string + run_in_terminal.
+        let camel_str =
+            json!({"toolName": "run_in_terminal", "toolArgs": "{\"command\": \"cargo test\"}"});
+        assert!(copilot_transform(&camel_str, "dene").is_some());
+        // Non-bash tools pass through in both shapes.
+        assert!(
+            copilot_transform(
+                &json!({"tool_name": "Read", "tool_input": {"command": "cargo test"}}),
+                "dene"
+            )
+            .is_none()
+        );
+        assert!(
+            copilot_transform(
+                &json!({"toolName": "view", "toolArgs": {"command": "cargo test"}}),
+                "dene"
+            )
+            .is_none()
+        );
+        assert!(
+            copilot_transform(&json!({"toolName": "bash", "toolArgs": "not json"}), "dene")
+                .is_none()
+        );
+        assert!(copilot_transform(&json!({}), "dene").is_none());
+
+        // Cursor: Shell only, flat output.
+        let cur = json!({"tool_name": "Shell", "tool_input": {"command": "cargo test", "working_directory": "/w"}});
+        let out = cursor_transform(&cur, "dene").unwrap();
+        assert_eq!(out["permission"], "allow");
+        assert_eq!(out["updated_input"]["working_directory"], "/w");
+        assert!(
+            cursor_transform(
+                &json!({"tool_name": "Read", "tool_input": {"command": "cargo test"}}),
+                "dene"
+            )
+            .is_none()
+        );
+        assert!(
+            cursor_transform(&json!({"tool_name": "Shell", "tool_input": {}}), "dene").is_none()
+        );
+    }
+
+    #[test]
     fn transform_passes_non_bash_and_malformed() {
         assert!(
             hook_transform(
                 &json!({"tool_name": "Read", "tool_input": {"file_path": "x"}}),
-                "dene"
+                "dene",
+                "ask"
             )
             .is_none()
         );
         assert!(
             hook_transform(
                 &json!({"tool_name": "Bash", "tool_input": {"command": "ls"}}),
-                "dene"
+                "dene",
+                "ask"
             )
             .is_none()
         );
-        assert!(hook_transform(&json!({"tool_name": "Bash", "tool_input": {}}), "dene").is_none());
+        assert!(
+            hook_transform(
+                &json!({"tool_name": "Bash", "tool_input": {}}),
+                "dene",
+                "ask"
+            )
+            .is_none()
+        );
         assert!(
             hook_transform(
                 &json!({"tool_name": "Bash", "tool_input": {"command": 42}}),
-                "dene"
+                "dene",
+                "ask"
             )
             .is_none()
         );
-        assert!(hook_transform(&json!({}), "dene").is_none());
+        assert!(hook_transform(&json!({}), "dene", "ask").is_none());
     }
 }

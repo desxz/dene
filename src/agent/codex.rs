@@ -1,0 +1,197 @@
+//! Codex integration: instructions (AGENTS.md via `instructions`)
+//! plus a PreToolUse hook in `.codex/hooks.json` /
+//! `$CODEX_HOME/hooks.json` speaking the same stdin/stdout shape as
+//! Claude Code (`dene hook codex`).
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::agent::Ctx;
+use crate::agent::files;
+use crate::runner::report_error;
+use crate::ui;
+
+pub(crate) fn home_dir(ctx: &Ctx) -> Option<PathBuf> {
+    if let Some(x) = ctx.codex_home.as_ref().filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(x);
+        if p.is_absolute() {
+            return Some(p);
+        }
+    }
+    ctx.home.as_ref().map(|h| h.join(".codex"))
+}
+
+pub(crate) fn hooks_path(ctx: &Ctx) -> Result<PathBuf, String> {
+    if ctx.global {
+        let base = home_dir(ctx)
+            .ok_or("HOME is not set and CODEX_HOME is not set; cannot resolve ~/.codex")?;
+        Ok(base.join("hooks.json"))
+    } else {
+        Ok(ctx.cwd.join(".codex/hooks.json"))
+    }
+}
+
+fn is_ours(entry: &Value) -> bool {
+    let Some(hooks) = entry.get("hooks").and_then(|h| h.as_array()) else {
+        return false;
+    };
+    hooks.iter().any(|h| {
+        h.get("command")
+            .and_then(|c| c.as_str())
+            .is_some_and(|c| c.ends_with(" hook codex"))
+    })
+}
+
+fn entry(command: &str) -> Value {
+    serde_json::json!({
+        "matcher": "Bash",
+        "hooks": [{
+            "type": "command",
+            "command": command,
+        }],
+    })
+}
+
+/// Refuse to write through a symlinked `.codex` directory or
+/// hooks.json (project scope): registering a hook through a link
+/// would run commands from a directory the user never named.
+fn symlinked_component(path: &Path) -> bool {
+    let parent_symlink = path
+        .parent()
+        .and_then(|p| std::fs::symlink_metadata(p).ok())
+        .is_some_and(|md| md.file_type().is_symlink());
+    let file_symlink = std::fs::symlink_metadata(path)
+        .map(|md| md.file_type().is_symlink())
+        .unwrap_or(false);
+    parent_symlink || file_symlink
+}
+
+pub(crate) fn install_hook(path: &Path, command: &str) -> i32 {
+    if symlinked_component(path) {
+        return report_error(
+            "init",
+            false,
+            1,
+            format!(
+                "refusing to register a hook through a symlinked {}",
+                path.display()
+            ),
+        );
+    }
+    let (existing, _existed) = match files::read_existing(path) {
+        Ok(v) => v,
+        Err(m) => return report_error("init", false, 1, m),
+    };
+    let present = files::parse_root(&existing, "hooks.json")
+        .map(|root| files::group_has(&root, "PreToolUse", &is_ours))
+        .unwrap_or(false);
+    if present {
+        println!("dene: Codex hook already registered in {}", path.display());
+        return 0;
+    }
+    let merged = match files::merge_group_entry(
+        &existing,
+        "PreToolUse",
+        entry(command),
+        &is_ours,
+        "hooks.json",
+    ) {
+        Ok(m) => m,
+        Err(m) => return report_error("init", false, 1, m),
+    };
+    match files::write_json_file(path, &existing, &merged) {
+        Ok(()) => {
+            println!(
+                "{} dene: Codex hook registered in {}",
+                ui::green("✔"),
+                path.display()
+            );
+            0
+        }
+        Err(m) => report_error("init", false, 1, m),
+    }
+}
+
+pub(crate) fn remove_hook(path: &Path) {
+    if symlinked_component(path) {
+        println!(
+            "dene: {} resolves through a symlink; leaving the Codex hook registration in place",
+            path.display()
+        );
+        return;
+    }
+    let Ok((existing, existed)) = files::read_existing(path) else {
+        return;
+    };
+    if !existed {
+        return;
+    }
+    let Ok(cleaned) = files::remove_group_entry(&existing, "PreToolUse", &is_ours, "hooks.json")
+    else {
+        return;
+    };
+    if cleaned != existing {
+        let _ = files::write_json_file(path, &existing, &cleaned);
+        println!(
+            "{} dene: Codex hook removed from {}",
+            ui::green("✔"),
+            path.display()
+        );
+    }
+}
+
+pub(crate) fn hook_present(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|c| files::parse_root(&c, "hooks.json").ok())
+        .is_some_and(|root| files::group_has(&root, "PreToolUse", &is_ours))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_ours_requires_hook_array() {
+        assert!(!is_ours(&serde_json::json!({})));
+        assert!(!is_ours(&serde_json::json!({"matcher": "Bash"})));
+        assert!(is_ours(
+            &serde_json::json!({"hooks": [{"command": "/x/dene hook codex"}]})
+        ));
+    }
+
+    #[test]
+    fn codex_home_resolution() {
+        let home = Path::new("/home/u");
+        let ctx = |codex_home: Option<&std::ffi::OsStr>| Ctx {
+            cwd: PathBuf::from("/work/proj"),
+            global: true,
+            home: Some(home.to_path_buf()),
+            xdg: None,
+            codex_home: codex_home.map(|s| s.to_os_string()),
+            copilot_home: None,
+        };
+        assert_eq!(
+            hooks_path(&ctx(Some(std::ffi::OsStr::new("/custom")))).unwrap(),
+            Path::new("/custom/hooks.json")
+        );
+        assert_eq!(
+            hooks_path(&ctx(Some(std::ffi::OsStr::new("relative")))).unwrap(),
+            Path::new("/home/u/.codex/hooks.json")
+        );
+        assert_eq!(
+            hooks_path(&ctx(None)).unwrap(),
+            Path::new("/home/u/.codex/hooks.json")
+        );
+        let mut no_home = ctx(None);
+        no_home.home = None;
+        assert!(hooks_path(&no_home).is_err());
+        let mut proj = ctx(None);
+        proj.global = false;
+        assert_eq!(
+            hooks_path(&proj).unwrap(),
+            Path::new("/work/proj/.codex/hooks.json")
+        );
+    }
+}
