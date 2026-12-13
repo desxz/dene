@@ -54,6 +54,8 @@ Step 3 "Run integration tests" failed. [r]ollback & retry | [s]hell in snapshot 
   - [`dene hammer`](#dene-hammer)
   - [`dene ci`](#dene-ci)
   - [Exit codes](#exit-codes)
+  - [`dene init`](#agent-integration)
+  - [`dene hook`](#agent-integration)
 - [JSON output](#json-output)
 - [Configuration](#configuration)
 - [Agent integration](#agent-integration)
@@ -97,6 +99,9 @@ sudo cp dene-v0.1.0-aarch64-apple-darwin/dene /usr/local/bin/
 # verify the download (Linux: sha256sum -c ...)
 shasum -a 256 -c dene-v0.1.0-aarch64-apple-darwin.tar.gz.sha256
 ```
+
+Using an AI coding agent? Run `dene init --claude` after installing
+to wire dene into Claude Code — see [Agent integration](#agent-integration).
 
 Or build from source:
 
@@ -214,8 +219,8 @@ expressions (e.g. `github.*`) are passed through literally.
 
 ## JSON output
 
-All three commands emit exactly one JSON object on stdout in `--json`
-mode — including runtime errors. The envelope is stable across
+`run`, `hammer` and `ci` emit exactly one JSON object on stdout in
+`--json` mode — including runtime errors. The envelope is stable across
 commands:
 
 - `command` — `"run"` | `"hammer"` | `"ci"`
@@ -292,6 +297,8 @@ still read.
 | `DENE_NO_OVERLAY=1` | Linux: skip the OverlayFS attempt (copy instead). `SNAP_NO_OVERLAY` is also honored. |
 | `DENE_ALLOW_EXTERNAL_SYMLINKS=1` | Keep workspace symlinks that point outside the tree verbatim in sandboxes (see Limitations). |
 | `CARGO_TARGET_DIR` | Respected as-is; dene only fills it in when unset (shared `target/` with bypass, sandbox-local without). |
+| `DENE_QUIET=1` | Suppress dene's own summary lines (used by the Claude hook so agents see only the command's output). |
+| `DENE_NO_HOOK=1` | Per-command hook opt-out: prefix a command with it and the Claude hook leaves it unwrapped. |
 | `SHELL` | Shell opened by `ci` recovery / `--step` (`s` command). |
 | `TMPDIR` | Sandbox root (`$TMPDIR/dene_workspaces`, mode 0700). Keep it on the same filesystem as your workspace for CoW speed. |
 
@@ -452,17 +459,21 @@ CI enforces **100% line coverage** on the macOS build (the coverage
 badge above links to that job): the suite must keep every line of the
 host-platform code covered, including error paths — new branches need
 tests. Linux-specific modules are compiled and exercised by the
-Ubuntu job but are outside the 100% gate.
+Ubuntu job but are outside the 100% gate. CI also runs an MSRV
+(1.88) test job and `cargo deny check` for licenses/advisories.
 
 Project layout:
 
 ```
 src/
+  agent/        dene init + Claude Code hook (agent integrations)
   backend/      snapshot engines: APFS clonefile, Linux reflink/overlay, copy
-  runner/       run / hammer / ci engines
+  runner/       run / hammer / ci engines (ci split into parse / condition / engine)
   diff_engine   tree diffing + atomic apply
   cache_bypass  shared-cache (symlink) policy + .deneignore handling
-tests/          integration suites for run / hammer / ci
+  ui            prompts and summaries
+tests/          integration suites for run / hammer / ci / init
+plugins/        Claude Code marketplace plugin (hook delegate)
 ```
 
 Dogfood it — run dene's own CI workflow inside dene:
@@ -484,6 +495,8 @@ Issues and pull requests are welcome. Before opening a PR:
 - new behaviour comes with tests (the suite is the spec for the JSON
   envelope and exit codes — breaking changes bump `schema_version`);
 - README examples still work verbatim.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full checklist.
 
 ## License
 

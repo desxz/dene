@@ -711,6 +711,83 @@ jobs:
 
 #[cfg(unix)]
 #[test]
+fn ci_rollback_refused_when_workspace_replaced() {
+    // A step that replaces the sandbox root with a symlink and then
+    // fails must not trick rollback into syncing checkpoint<->victim:
+    // the outside directory stays bit-for-bit untouched and no retry
+    // executes outside the sandbox.
+    let p = Proj::new("ci-rswap");
+    let victim = p.tmpdir.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("keep.txt"), "KEEP ME\n").unwrap();
+    p.write(
+        "ci.yml",
+        &format!(
+            r#"
+jobs:
+  build:
+    steps:
+      - name: Swap
+        run: |
+          d=$PWD; cd /; rm -rf "$d"; ln -s "{victim}" "$d"; exit 9
+"#,
+            victim = victim.display()
+        ),
+    );
+    let out = p.dene(&["ci", "ci.yml"], "r\n");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("sandbox integrity"),
+        "{}",
+        combined(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(victim.join("keep.txt")).unwrap(),
+        "KEEP ME\n"
+    );
+    let names: Vec<String> = std::fs::read_dir(&victim)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["keep.txt".to_string()]);
+}
+
+#[cfg(unix)]
+#[test]
+fn ci_shell_refused_when_workspace_replaced() {
+    let p = Proj::new("ci-sswap");
+    let victim = p.tmpdir.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("keep.txt"), "KEEP ME\n").unwrap();
+    p.write(
+        "ci.yml",
+        &format!(
+            r#"
+jobs:
+  build:
+    steps:
+      - name: Swap
+        run: |
+          d=$PWD; cd /; rm -rf "$d"; ln -s "{victim}" "$d"; exit 9
+"#,
+            victim = victim.display()
+        ),
+    );
+    let out = p.dene(&["ci", "ci.yml"], "s\na\n");
+    assert_eq!(out.status.code(), Some(9), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("sandbox integrity"),
+        "{}",
+        combined(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(victim.join("keep.txt")).unwrap(),
+        "KEEP ME\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn ci_workspace_replaced_in_last_step_is_refused() {
     let p = Proj::new("ci-ws-swap-last");
     p.write(

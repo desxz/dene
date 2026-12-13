@@ -31,8 +31,8 @@ pub fn yellow(text: &str) -> String {
 /// processes (e.g. a shell opened from the ci recovery menu).
 #[cfg(unix)]
 pub fn prompt_line(prompt: &str) -> Option<String> {
-    print!("{prompt}");
-    let _ = std::io::stdout().flush();
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
     let mut buf: Vec<u8> = Vec::new();
     loop {
         let mut byte = [0u8; 1];
@@ -53,8 +53,8 @@ pub fn prompt_line(prompt: &str) -> Option<String> {
 
 #[cfg(not(unix))]
 pub fn prompt_line(prompt: &str) -> Option<String> {
-    print!("{prompt}");
-    let _ = std::io::stdout().flush();
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
     let mut buf = String::new();
     match std::io::stdin().read_line(&mut buf) {
         Ok(0) | Err(_) => None,

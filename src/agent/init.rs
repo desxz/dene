@@ -149,35 +149,53 @@ fn is_effectively_empty(agent: Agent, content: &str) -> bool {
     trimmed.is_empty() || (agent == Agent::Cursor && trimmed == CURSOR_FRONTMATTER.trim())
 }
 
-fn hook_entry(exe: &Path) -> Value {
+fn hook_entry(command: &str) -> Value {
     serde_json::json!({
         "matcher": "Bash",
         "hooks": [{
             "type": "command",
-            "command": exe.display().to_string(),
+            "command": command,
             "args": ["hook", "claude"],
         }],
     })
 }
 
-fn entry_matches(entry: &Value, exe: Option<&Path>) -> bool {
+/// Does this PreToolUse group contain a dene hook registration?
+/// Matching is by argv (`hook claude`) only, never by binary path:
+/// reinstalling from a different dene location must replace the old
+/// registration instead of duplicating or stranding it.
+fn entry_matches(entry: &Value) -> bool {
     let Some(hooks) = entry.get("hooks").and_then(|h| h.as_array()) else {
         return false;
     };
+    hooks
+        .iter()
+        .any(|h| h.get("args") == Some(&serde_json::json!(["hook", "claude"])))
+}
+
+fn entry_matches_exact(entry: &Value, exe: &Path) -> bool {
+    let Some(hooks) = entry.get("hooks").and_then(|h| h.as_array()) else {
+        return false;
+    };
+    let exe_str = exe.display().to_string();
     hooks.iter().any(|h| {
-        let args_ok = h.get("args") == Some(&serde_json::json!(["hook", "claude"]));
-        let cmd_ok = exe.is_none_or(|exe| {
-            h.get("command").and_then(|c| c.as_str()) == Some(exe.display().to_string().as_str())
-        });
-        args_ok && cmd_ok
+        h.get("args") == Some(&serde_json::json!(["hook", "claude"]))
+            && h.get("command").and_then(|c| c.as_str()) == Some(exe_str.as_str())
     })
 }
 
-fn settings_hook_present(root: &Value, exe: Option<&Path>) -> bool {
+fn settings_hook_present(root: &Value) -> bool {
     root.get("hooks")
         .and_then(|h| h.get("PreToolUse"))
         .and_then(|a| a.as_array())
-        .is_some_and(|arr| arr.iter().any(|entry| entry_matches(entry, exe)))
+        .is_some_and(|arr| arr.iter().any(entry_matches))
+}
+
+fn settings_hook_present_exact(root: &Value, exe: &Path) -> bool {
+    root.get("hooks")
+        .and_then(|h| h.get("PreToolUse"))
+        .and_then(|a| a.as_array())
+        .is_some_and(|arr| arr.iter().any(|entry| entry_matches_exact(entry, exe)))
 }
 
 fn parse_settings(content: &str) -> Result<Value, String> {
@@ -192,9 +210,9 @@ fn parse_settings(content: &str) -> Result<Value, String> {
     Ok(value)
 }
 
-fn merge_hook_settings(content: &str, exe: &Path) -> Result<String, String> {
+fn merge_hook_settings(content: &str, exe: &Path, global: bool) -> Result<String, String> {
     let mut root = parse_settings(content)?;
-    if settings_hook_present(&root, Some(exe)) {
+    if settings_hook_present_exact(&root, exe) {
         return Ok(content.to_string());
     }
     let obj = root.as_object_mut().expect("checked by parse_settings");
@@ -208,13 +226,21 @@ fn merge_hook_settings(content: &str, exe: &Path) -> Result<String, String> {
     let arr = pre
         .as_array_mut()
         .ok_or("settings.json hooks.PreToolUse is not an array")?;
-    arr.push(hook_entry(exe));
+    // Replace any previous dene registration (possibly from a
+    // different binary path) instead of duplicating it.
+    arr.retain(|entry| !entry_matches(entry));
+    let command = if global {
+        exe.display().to_string()
+    } else {
+        "dene".to_string()
+    };
+    arr.push(hook_entry(&command));
     Ok(serde_json::to_string_pretty(&root).unwrap() + "\n")
 }
 
-fn remove_hook_settings(content: &str, exe: &Path) -> Result<String, String> {
+fn remove_hook_settings(content: &str) -> Result<String, String> {
     let mut root = parse_settings(content)?;
-    if !settings_hook_present(&root, Some(exe)) {
+    if !settings_hook_present(&root) {
         return Ok(content.to_string());
     }
     let mut hooks = root
@@ -226,7 +252,7 @@ fn remove_hook_settings(content: &str, exe: &Path) -> Result<String, String> {
         .get_mut("PreToolUse")
         .and_then(|a| a.as_array_mut())
         .map(|arr| {
-            arr.retain(|entry| !entry_matches(entry, Some(exe)));
+            arr.retain(|entry| !entry_matches(entry));
             arr.retain(|entry| {
                 entry
                     .get("hooks")
@@ -291,7 +317,7 @@ fn show_one(agent: Agent, global: bool, cwd: &Path, home: Option<&Path>) {
                     .ok()
                     .and_then(|sp| fs::read_to_string(&sp).ok())
                     .and_then(|c| serde_json::from_str::<Value>(&c).ok())
-                    .is_some_and(|v| settings_hook_present(&v, None));
+                    .is_some_and(|v| settings_hook_present(&v));
                 println!(
                     "  hook: {}",
                     if hook { "installed" } else { "not installed" }
@@ -378,18 +404,21 @@ fn install_or_remove(agent: Agent, args: &InitArgs, cwd: &Path, home: Option<&Pa
         );
     }
     if agent == Agent::Claude && args.hook {
-        return install_claude_hook(spath.as_deref().expect("resolved above for --hook"));
+        return install_claude_hook(
+            spath.as_deref().expect("resolved above for --hook"),
+            args.global,
+        );
     }
     0
 }
 
-fn install_claude_hook(spath: &Path) -> i32 {
+fn install_claude_hook(spath: &Path, global: bool) -> i32 {
     let (existing, _existed) = match read_existing(spath) {
         Ok(v) => v,
         Err(m) => return report_error("init", false, 1, m),
     };
     let exe = std::env::current_exe().unwrap_or_default();
-    let merged = match merge_hook_settings(&existing, &exe) {
+    let merged = match merge_hook_settings(&existing, &exe, global) {
         Ok(m) => m,
         Err(m) => return report_error("init", false, 1, m),
     };
@@ -420,8 +449,7 @@ fn remove_claude_hook(spath: &Path) {
     if !existed {
         return;
     }
-    let exe = std::env::current_exe().unwrap_or_default();
-    let Ok(cleaned) = remove_hook_settings(&existing, &exe) else {
+    let Ok(cleaned) = remove_hook_settings(&existing) else {
         return;
     };
     (cleaned != existing).then(|| {
@@ -530,34 +558,33 @@ mod tests {
     #[test]
     fn merge_and_remove_hook_settings() {
         let exe = Path::new("/usr/local/bin/dene");
-        let merged = merge_hook_settings("", exe).unwrap();
+        let merged = merge_hook_settings("", exe, true).unwrap();
         assert!(settings_hook_present(
-            &serde_json::from_str::<Value>(&merged).unwrap(),
-            Some(exe)
+            &serde_json::from_str::<Value>(&merged).unwrap()
         ));
         // Idempotent: merging again returns the input unchanged.
-        assert_eq!(merge_hook_settings(&merged, exe).unwrap(), merged);
+        assert_eq!(merge_hook_settings(&merged, exe, true).unwrap(), merged);
         // Existing settings preserved.
         let existing = r#"{"model": "opus", "hooks": {"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "echo stop"}]}]}}"#;
-        let merged2 = merge_hook_settings(existing, exe).unwrap();
+        let merged2 = merge_hook_settings(existing, exe, true).unwrap();
         let v: Value = serde_json::from_str(&merged2).unwrap();
         assert_eq!(v["model"], "opus");
         assert!(v["hooks"]["Stop"].as_array().is_some());
         // Removal restores the pre-hook shape minus our entry.
-        let removed = remove_hook_settings(&merged2, exe).unwrap();
+        let removed = remove_hook_settings(&merged2).unwrap();
         let rv: Value = serde_json::from_str(&removed).unwrap();
-        assert!(!settings_hook_present(&rv, Some(exe)));
+        assert!(!settings_hook_present(&rv));
         assert_eq!(rv["model"], "opus");
         assert!(rv["hooks"]["Stop"].as_array().is_some());
         // Removing when absent is a no-op.
-        assert_eq!(remove_hook_settings(existing, exe).unwrap(), existing);
+        assert_eq!(remove_hook_settings(existing).unwrap(), existing);
         // Entries without a hooks array are preserved, ours appended.
-        let bare = merge_hook_settings(r#"{"hooks": {"PreToolUse": [{}]}}"#, exe).unwrap();
+        let bare = merge_hook_settings(r#"{"hooks": {"PreToolUse": [{}]}}"#, exe, true).unwrap();
         let bv: Value = serde_json::from_str(&bare).unwrap();
         assert_eq!(bv["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
         // Removal keeps sibling entries (second retain pass evaluates).
         let sibling = r#"{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "/usr/local/bin/dene", "args": ["hook", "claude"]}]}, {"matcher": "Bash", "hooks": [{"type": "command", "command": "other"}]}]}}"#;
-        let cleaned = remove_hook_settings(sibling, exe).unwrap();
+        let cleaned = remove_hook_settings(sibling).unwrap();
         let cv: Value = serde_json::from_str(&cleaned).unwrap();
         let arr = cv["hooks"]["PreToolUse"].as_array().unwrap().clone();
         assert_eq!(arr.len(), 1);
@@ -565,13 +592,31 @@ mod tests {
     }
 
     #[test]
+    fn merge_replaces_stale_registration_and_scopes_command() {
+        let exe_a = Path::new("/opt/a/dene");
+        let exe_b = Path::new("/opt/b/dene");
+        let first = merge_hook_settings("", exe_a, true).unwrap();
+        let second = merge_hook_settings(&first, exe_b, true).unwrap();
+        let v: Value = serde_json::from_str(&second).unwrap();
+        let arr = v["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(arr.len(), 1, "stale registration replaced, not duplicated");
+        assert_eq!(arr[0]["hooks"][0]["command"], "/opt/b/dene");
+        // Same exe again: byte-identical (idempotent).
+        assert_eq!(merge_hook_settings(&second, exe_b, true).unwrap(), second);
+        // Project scope installs a PATH-relative command (portable in repos).
+        let proj = merge_hook_settings("", exe_a, false).unwrap();
+        let pv: Value = serde_json::from_str(&proj).unwrap();
+        assert_eq!(pv["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "dene");
+    }
+
+    #[test]
     fn merge_hook_settings_rejects_bad_shapes() {
         let exe = Path::new("/usr/local/bin/dene");
-        assert!(merge_hook_settings("not json", exe).is_err());
-        assert!(merge_hook_settings("[1,2]", exe).is_err());
-        assert!(merge_hook_settings(r#"{"hooks": 42}"#, exe).is_err());
-        assert!(merge_hook_settings(r#"{"hooks": {"PreToolUse": 42}}"#, exe).is_err());
-        assert!(remove_hook_settings("not json", exe).is_err());
+        assert!(merge_hook_settings("not json", exe, true).is_err());
+        assert!(merge_hook_settings("[1,2]", exe, true).is_err());
+        assert!(merge_hook_settings(r#"{"hooks": 42}"#, exe, true).is_err());
+        assert!(merge_hook_settings(r#"{"hooks": {"PreToolUse": 42}}"#, exe, true).is_err());
+        assert!(remove_hook_settings("not json").is_err());
     }
 
     #[test]

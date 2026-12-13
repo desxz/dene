@@ -2,6 +2,7 @@ use crate::backend::{create_snapshot, unique_sandbox_path};
 use crate::cache_bypass::{diff_excludes, snapshot_excludes};
 use crate::cli::CiArgs;
 use crate::diff_engine::{DiffReport, compute_diff, sync_dir};
+use crate::runner::ci_condition::eval_condition;
 use crate::runner::{
     apply_and_report, command_env, current_workspace, exit_code, report_error, run_inherit,
     run_shell_capture, run_shell_inherit,
@@ -14,7 +15,7 @@ use crate::ui;
 // workflow/job/step level, defaults.run, strategy.matrix expansion,
 // and ${{ matrix.* }} / ${{ env.* }} substitution.
 
-use serde_yaml::{Mapping, Value};
+use serde_yaml_ng::{Mapping, Value};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Clone)]
@@ -255,7 +256,7 @@ fn substitute_exprs(text: &str, vars: &[(String, String)], context: &str) -> Str
 }
 
 pub fn parse_workflow(text: &str) -> Workflow {
-    let root: Value = match serde_yaml::from_str(text) {
+    let root: Value = match serde_yaml_ng::from_str(text) {
         Ok(v) => v,
         Err(e) => {
             return Workflow {
@@ -311,130 +312,6 @@ pub fn parse_workflow(text: &str) -> Workflow {
     }
     wf
 }
-
-/// Evaluate a step `if:` condition against local runner state.
-/// Supports the forms workflows actually use: `true/false`,
-/// `always()`, comparisons (`==`/`!=`) over `matrix.*`, `runner.os`
-/// and `env.*` operands (quoted or bare), combined with `&&`/`||`/`!`,
-/// optionally wrapped in `${{ }}`. Unknown functions/atoms evaluate
-/// to true (run the step) — the pre-condition behaviour.
-fn eval_condition(
-    expr: &str,
-    matrix: &[(String, String)],
-    env: &[(String, String)],
-    runner_os: &str,
-) -> bool {
-    let inner = expr.trim();
-    let inner = inner
-        .strip_prefix("${{")
-        .and_then(|s| s.strip_suffix("}}"))
-        .map(str::trim)
-        .unwrap_or(inner);
-    eval_or(inner, matrix, env, runner_os)
-}
-
-fn lookup_operand(
-    token: &str,
-    matrix: &[(String, String)],
-    env: &[(String, String)],
-    runner_os: &str,
-) -> Option<String> {
-    let token = token.trim();
-    if let Some(v) = token.strip_prefix("matrix.") {
-        return matrix
-            .iter()
-            .find(|(k, _)| k == v)
-            .map(|(_, val)| val.clone());
-    }
-    if let Some(v) = token.strip_prefix("env.") {
-        return env.iter().find(|(k, _)| k == v).map(|(_, val)| val.clone());
-    }
-    if token == "runner.os" {
-        return Some(runner_os.to_string());
-    }
-    None
-}
-
-fn operand_value(
-    token: &str,
-    matrix: &[(String, String)],
-    env: &[(String, String)],
-    runner_os: &str,
-) -> Option<String> {
-    let token = token.trim();
-    if let Some(rest) = token.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        return Some(rest.to_string());
-    }
-    if let Some(v) = lookup_operand(token, matrix, env, runner_os) {
-        return Some(v);
-    }
-    match token {
-        "true" => Some("true".to_string()),
-        "false" => Some("false".to_string()),
-        _ => None,
-    }
-}
-
-fn truthy(value: Option<String>) -> bool {
-    match value {
-        None => false,
-        Some(v) => {
-            let v = v.trim().to_ascii_lowercase();
-            !(v.is_empty() || v == "false" || v == "0")
-        }
-    }
-}
-
-fn eval_or(
-    expr: &str,
-    matrix: &[(String, String)],
-    env: &[(String, String)],
-    runner_os: &str,
-) -> bool {
-    expr.split("||")
-        .any(|part| eval_and(part, matrix, env, runner_os))
-}
-
-fn eval_and(
-    expr: &str,
-    matrix: &[(String, String)],
-    env: &[(String, String)],
-    runner_os: &str,
-) -> bool {
-    expr.split("&&")
-        .all(|part| eval_unary(part, matrix, env, runner_os))
-}
-
-fn eval_unary(
-    expr: &str,
-    matrix: &[(String, String)],
-    env: &[(String, String)],
-    runner_os: &str,
-) -> bool {
-    let expr = expr.trim();
-    if let Some(rest) = expr.strip_prefix('!') {
-        return !eval_unary(rest, matrix, env, runner_os);
-    }
-    if let Some((lhs, rhs)) = expr.split_once("==") {
-        return operand_value(lhs, matrix, env, runner_os)
-            == operand_value(rhs, matrix, env, runner_os)
-            && operand_value(lhs, matrix, env, runner_os).is_some();
-    }
-    if let Some((lhs, rhs)) = expr.split_once("!=") {
-        return operand_value(lhs, matrix, env, runner_os)
-            != operand_value(rhs, matrix, env, runner_os);
-    }
-    match expr {
-        "true" => true,
-        "false" => false,
-        "always()" | "success()" => true,
-        "failure()" => false,
-        _ if expr.ends_with(')') && expr.contains('(') => true,
-        _ => truthy(lookup_operand(expr, matrix, env, runner_os)),
-    }
-}
-
-// ---------- engine ----------
 
 /// Merge env layers (workflow -> job -> step): first-seen order, last
 /// layer wins. The shell env and `${{ env.X }}` substitution must agree.
@@ -763,7 +640,13 @@ pub fn run(args: CiArgs) -> i32 {
                         None => break 'a',
                         Some(answer) => match answer.to_ascii_lowercase().as_str() {
                             "r" | "rollback" | "retry" => break 'r',
-                            "s" | "shell" => spawn_shell(ws.path(), &envs),
+                            "s" | "shell" => match ws.verify_intact() {
+                                Ok(()) => spawn_shell(shell_cwd, &envs),
+                                Err(e) => eprintln!(
+                                    "{} dene: sandbox integrity check failed: {e}",
+                                    ui::red("✖")
+                                ),
+                            },
                             "a" | "abort" => break 'a',
                             _ => println!("Please answer r, s, or a."),
                         },
@@ -771,6 +654,18 @@ pub fn run(args: CiArgs) -> i32 {
                 };
                 match decision {
                     'r' => {
+                        // Never sync through a replaced root: if either
+                        // tree was swapped for a symlink, rollback would
+                        // delete/copy files outside the sandbox.
+                        if let Err(e) = ws.verify_intact().and_then(|()| checkpoint.verify_intact())
+                        {
+                            return report_error(
+                                "ci",
+                                args.json,
+                                1,
+                                format!("sandbox integrity check failed: {e}"),
+                            );
+                        }
                         let failures = sync_dir(checkpoint.path(), ws.path(), &diff_excludes);
                         for (rel, reason) in &failures {
                             eprintln!(
@@ -1114,7 +1009,7 @@ jobs:
         assert_eq!(scalar(&Value::Null), None);
         assert_eq!(scalar(&Value::Bool(true)).as_deref(), Some("true"));
         assert_eq!(scalar(&Value::Number(42.into())).as_deref(), Some("42"));
-        assert_eq!(scalar(&Value::Mapping(serde_yaml::Mapping::new())), None);
+        assert_eq!(scalar(&Value::Mapping(serde_yaml_ng::Mapping::new())), None);
         assert_eq!(scalar(&Value::Sequence(vec![])), None);
     }
 

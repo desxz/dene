@@ -1,7 +1,6 @@
+pub mod ci_condition;
 pub mod ci_yaml;
 pub mod hammer;
-pub mod hook;
-pub mod init;
 pub mod single;
 
 use std::ffi::OsString;
@@ -187,7 +186,7 @@ fn spawn_capped_reader(mut pipe: impl Read + Send + 'static) -> CappedReader {
             match pipe.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let mut kept = thread_buf.lock().unwrap();
+                    let mut kept = thread_buf.lock().unwrap_or_else(|e| e.into_inner());
                     kept.extend_from_slice(&chunk[..n]);
                     if kept.len() > CAPTURE_LIMIT {
                         let cut = kept.len() - CAPTURE_LIMIT;
@@ -207,7 +206,7 @@ fn spawn_capped_reader(mut pipe: impl Read + Send + 'static) -> CappedReader {
 
 impl CappedReader {
     fn render(&self) -> String {
-        let kept = self.buf.lock().unwrap();
+        let kept = self.buf.lock().unwrap_or_else(|e| e.into_inner());
         let mut text = String::from_utf8_lossy(&kept).into_owned();
         if self.truncated.load(Ordering::SeqCst) {
             text.insert_str(0, "[... output truncated, showing last 64 KiB ...]\n");

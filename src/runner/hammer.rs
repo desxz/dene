@@ -25,6 +25,10 @@ struct RunResult {
     stderr: String,
 }
 
+fn lock_results(m: &Mutex<Vec<RunResult>>) -> std::sync::MutexGuard<'_, Vec<RunResult>> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn run(args: HammerArgs) -> i32 {
     if args.runs == 0 {
         return report_error("hammer", args.json, 2, "--runs must be at least 1");
@@ -89,7 +93,7 @@ pub fn run(args: HammerArgs) -> i32 {
                             Ok(h) => h,
                             Err(e) => {
                                 any_failed.store(true, Ordering::SeqCst);
-                                results.lock().unwrap().push(RunResult {
+                                lock_results(results).push(RunResult {
                                     run: run_no,
                                     exit_code: 1,
                                     duration_ms: 0,
@@ -125,7 +129,7 @@ pub fn run(args: HammerArgs) -> i32 {
                     if code != 0 {
                         any_failed.store(true, Ordering::SeqCst);
                     }
-                    results.lock().unwrap().push(RunResult {
+                    lock_results(results).push(RunResult {
                         run: run_no,
                         exit_code: code,
                         duration_ms: started.elapsed().as_millis(),
@@ -137,7 +141,7 @@ pub fn run(args: HammerArgs) -> i32 {
         }
     });
 
-    let mut results = results.into_inner().unwrap();
+    let mut results = results.into_inner().unwrap_or_else(|e| e.into_inner());
     results.sort_by_key(|r| r.run);
     let completed = results.len();
     let passed = results.iter().filter(|r| r.exit_code == 0).count();

@@ -430,3 +430,29 @@ fn init_uninstall_readonly_snippet_file_errors() {
         combined(&out)
     );
 }
+
+#[test]
+fn init_global_hook_uses_absolute_binary_path() {
+    let p = Proj::new("init-global-hook");
+    let home = p.tmpdir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let home_s = home.to_str().unwrap().to_string();
+    let out = dene_env(
+        &p,
+        &["init", "--claude", "--global", "--hook"],
+        &[("HOME", &home_s)],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let settings: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    let cmd = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(
+        cmd.starts_with('/'),
+        "global scope uses absolute path: {cmd}"
+    );
+    assert!(cmd.ends_with("dene"), "{cmd}");
+}

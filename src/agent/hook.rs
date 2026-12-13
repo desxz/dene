@@ -45,6 +45,18 @@ const WRAP_VERBS: &[&str] = &[
     "black",
     "isort",
     "clang-format",
+    "npx",
+    "uv",
+    "poetry",
+    "pip",
+    "pip3",
+    "cmake",
+    "ninja",
+    "gradlew",
+    "xcodebuild",
+    "dotnet",
+    "swift",
+    "bazel",
 ];
 
 const PASS_VERBS: &[&str] = &[
@@ -65,9 +77,28 @@ fn segment_verbs(command: &str) -> Vec<String> {
         .flat_map(|s| s.split(';'))
         .flat_map(|s| s.split('|'))
     {
+        let mut skip_next = false;
+        let mut in_stdbuf = false;
         for token in part.split_whitespace() {
+            if skip_next {
+                skip_next = false;
+                continue; // timeout's duration argument
+            }
             if token.contains('=') && !token.starts_with('-') {
                 continue; // VAR=value assignment prefix
+            }
+            match token {
+                "env" | "time" | "nohup" | "command" => continue,
+                "timeout" => {
+                    skip_next = true;
+                    continue;
+                }
+                "stdbuf" => {
+                    in_stdbuf = true;
+                    continue;
+                }
+                _ if in_stdbuf && token.starts_with('-') => continue,
+                _ => {}
             }
             let base = token.rsplit('/').next().unwrap_or(token);
             verbs.push(
@@ -168,7 +199,7 @@ fn hook_transform(input: &serde_json::Value, dene_path: &str) -> Option<serde_js
     Some(serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "permissionDecision": "allow",
+            "permissionDecision": "ask",
             "permissionDecisionReason": "dene: running in a CoW snapshot; failures roll back",
             "updatedInput": updated,
         }
@@ -213,6 +244,16 @@ mod tests {
         assert!(decision("gofmt -w main.go"));
         assert!(decision("python3 scripts/gen.py"));
         assert!(decision("ls && cargo test"));
+        assert!(decision("env FOO=1 cargo test"));
+        assert!(decision("timeout 30 cargo test"));
+        assert!(decision("time make"));
+        assert!(decision("nohup cargo build"));
+        assert!(decision("stdbuf -oL cargo build"));
+        assert!(decision("npx tsc --noEmit"));
+        assert!(decision("uv run pytest"));
+        assert!(decision("./gradlew build"));
+        assert!(decision("xcodebuild build"));
+        assert!(!decision("env | grep FOO"));
         assert!(decision("printf 'x\\n' > out.txt"));
         assert!(decision("echo hi >> log.txt"));
         assert!(decision("make 2>build.log"));
@@ -256,7 +297,7 @@ mod tests {
             updated["command"],
             "DENE_QUIET=1 /usr/local/bin/dene run --apply -- sh -c 'cargo test'"
         );
-        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "allow");
+        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "ask");
     }
 
     #[test]
