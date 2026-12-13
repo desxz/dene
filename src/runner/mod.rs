@@ -36,6 +36,13 @@ fn register_child(pid: u32) -> ChildRegistration {
         .lock()
         .expect("ACTIVE_PIDS mutex poisoned")
         .push(pid as i32);
+    // The signal may have arrived before this child was spawned
+    // (e.g. during a slow snapshot): interrupt it immediately.
+    if crate::INTERRUPTED.load(Ordering::SeqCst) {
+        unsafe {
+            libc::kill(pid as i32, libc::SIGINT);
+        }
+    }
     ChildRegistration(pid as i32)
 }
 
@@ -331,6 +338,31 @@ pub fn report_error(command: &str, json: bool, code: i32, message: impl std::fmt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn register_child_kills_when_already_interrupted() {
+        crate::INTERRUPTED.store(true, Ordering::SeqCst);
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let _registration = register_child(child.id());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        crate::INTERRUPTED.store(false, Ordering::SeqCst);
+        let _ = child.wait();
+        assert!(
+            exited,
+            "pre-interrupted child must be killed at registration"
+        );
+    }
 
     #[test]
     fn command_env_matrix() {
