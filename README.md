@@ -12,9 +12,6 @@
   <img src="assets/dene-banner.jpg" alt="dene — try it safely" width="860">
 </p>
 
-<p align="center">
-  <img src="docs/demo/demo.gif" alt="dene demo: an agent breaks the tree, dene checkpoint status shows the damage, dene undo restores it" width="860">
-</p>
 
 **Try it safely.** Run any command, test suite, or local CI step inside
 a millisecond Copy-on-Write (CoW) snapshot of your workspace. Review
@@ -132,6 +129,14 @@ cargo build --release   # binary at target/release/dene
 Linux binaries are built on Ubuntu 22.04 and need a glibc of that era
 or newer.
 
+Package managers:
+
+```sh
+brew install desxz/tap/dene   # macOS/Linux
+scoop bucket add dene https://github.com/desxz/scoop-bucket  # Windows (PowerShell)
+scoop install dene
+```
+
 Using an AI coding agent? Run `dene init --claude` (or `--opencode`)
 after installing — see [Agent integration](#agent-integration).
 
@@ -161,6 +166,12 @@ dene undo --yes
 The `--` separator is recommended but optional (`dene run cargo test`
 works too), and a single quoted shell snippet is executed via `sh -c`:
 `dene run --apply -- "make && make test"`.
+
+Your agent mangling the tree itself? Same idea, one command to undo:
+
+<p align="center">
+  <img src="docs/demo/demo.gif" alt="dene demo: an agent breaks the tree, dene checkpoint status shows the damage, dene undo restores it" width="860">
+</p>
 
 ## Agent integration
 

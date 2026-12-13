@@ -12,9 +12,6 @@
   <img src="assets/dene-banner.jpg" alt="dene — try it safely" width="860">
 </p>
 
-<p align="center">
-  <img src="docs/demo/demo.gif" alt="dene 演示：agent 弄乱工作区，dene checkpoint status 展示损坏，dene undo 恢复一切" width="860">
-</p>
 
 > 本中文翻译可能略滞后于英文版；如有出入，以英文版为准。
 
@@ -144,6 +141,12 @@ dene undo --yes
 
 `--` 分隔符推荐但非必需（`dene run cargo test` 也可以），单个带引号的
 shell 片段会通过 `sh -c` 执行：`dene run --apply -- "make && make test"`。
+
+agent 把工作区本身弄乱了？同样的思路，一条命令撤销：
+
+<p align="center">
+  <img src="docs/demo/demo.gif" alt="dene 演示：agent 弄乱工作区，dene checkpoint status 展示损坏，dene undo 恢复一切" width="860">
+</p>
 
 ## Agent 集成
 
@@ -506,6 +509,14 @@ OpenCode 2.x（`setup` + `execute.before`）与 1.x
 | Windows | 普通复制 | shell 片段需要 `PATH` 上有 `sh`；agent 钩子面向 POSIX shell |
 
 Linux 预编译二进制需 glibc ≥ 2.35（Ubuntu 22.04 时代）。
+
+包管理器：
+
+```sh
+brew install desxz/tap/dene   # macOS/Linux
+scoop bucket add dene https://github.com/desxz/scoop-bucket  # Windows (PowerShell)
+scoop install dene
+```
 
 ## 限制
 
