@@ -33,7 +33,7 @@ pub fn run(args: RunArgs) -> i32 {
         if !args.json {
             println!("Sandbox kept at: {}", handle.path().display());
             #[cfg(target_os = "linux")]
-            if _handle.is_overlay() {
+            if handle.is_overlay() {
                 println!(
                     "Overlay mount left active; unmount with: fusermount3 -u {}",
                     handle.path().display()
