@@ -404,9 +404,10 @@ mod tests {
     #[test]
     fn opencode_paths_and_version_helpers() {
         let home = Path::new("/home/u");
+        let xdg = if cfg!(windows) { "C:\\xdg" } else { "/xdg" };
         assert_eq!(
-            config_dir(Some(home), Some(std::ffi::OsStr::new("/xdg"))).unwrap(),
-            Path::new("/xdg/opencode")
+            config_dir(Some(home), Some(std::ffi::OsStr::new(xdg))).unwrap(),
+            PathBuf::from(xdg).join("opencode")
         );
         assert_eq!(
             config_dir(Some(home), Some(std::ffi::OsStr::new("relative"))).unwrap(),

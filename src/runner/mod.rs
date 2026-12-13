@@ -458,7 +458,10 @@ mod tests {
         unsafe { std::env::remove_var("CARGO_TARGET_DIR") };
         assert!(command_env(&root.join("plain"), &sandbox, true).is_empty());
         let bypassed = command_env(&root.join("rustproj"), &sandbox, true);
-        assert_eq!(bypassed[0].1, root.join("rustproj/target").into_os_string());
+        assert_eq!(
+            bypassed[0].1,
+            root.join("rustproj").join("target").into_os_string()
+        );
         let isolated = command_env(&root.join("rustproj"), &sandbox, false);
         assert_eq!(isolated[0].1, sandbox.join("target").into_os_string());
 

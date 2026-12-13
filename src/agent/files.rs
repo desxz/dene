@@ -221,6 +221,7 @@ mod tests {
         );
         fs::write(root.join("f.txt"), "x").unwrap();
         assert!(read_existing(&root.join("f.txt")).unwrap().1);
+        #[cfg(unix)]
         assert!(read_existing(&root.join("f.txt/sub")).is_err());
         let _ = fs::remove_dir_all(&root);
     }

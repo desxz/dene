@@ -470,7 +470,8 @@ mod tests {
     #[test]
     fn instructions_paths_per_agent_and_scope() {
         let home = Path::new("/home/u");
-        let xdg = std::ffi::OsStr::new("/xdg");
+        let xdg_s = if cfg!(windows) { "C:\\xdg" } else { "/xdg" };
+        let xdg = std::ffi::OsStr::new(xdg_s);
         let cc = ctx(false, Some(home), None);
         assert_eq!(
             Agent::Claude.instructions_path(&cc).unwrap(),
@@ -509,7 +510,7 @@ mod tests {
         let cx = ctx(true, Some(home), Some(xdg));
         assert_eq!(
             Agent::OpenCode.instructions_path(&cx).unwrap(),
-            Path::new("/xdg/opencode/AGENTS.md")
+            PathBuf::from(xdg_s).join("opencode/AGENTS.md")
         );
         let cn = ctx(true, None, None);
         assert!(Agent::Claude.instructions_path(&cn).is_err());
@@ -517,18 +518,28 @@ mod tests {
         assert!(Agent::Copilot.instructions_path(&cn).is_err());
         assert!(Agent::OpenCode.instructions_path(&cn).is_err());
         let mut with_codex_home = ctx(true, None, None);
-        with_codex_home.codex_home = Some(std::ffi::OsString::from("/custom-codex"));
+        let codex_custom = if cfg!(windows) {
+            "C:\\custom-codex"
+        } else {
+            "/custom-codex"
+        };
+        with_codex_home.codex_home = Some(std::ffi::OsString::from(codex_custom));
         assert_eq!(
             Agent::Codex.instructions_path(&with_codex_home).unwrap(),
-            Path::new("/custom-codex/AGENTS.md")
+            PathBuf::from(codex_custom).join("AGENTS.md")
         );
         let mut with_copilot_home = ctx(true, None, None);
-        with_copilot_home.copilot_home = Some(std::ffi::OsString::from("/custom-copilot"));
+        let copilot_custom = if cfg!(windows) {
+            "C:\\custom-copilot"
+        } else {
+            "/custom-copilot"
+        };
+        with_copilot_home.copilot_home = Some(std::ffi::OsString::from(copilot_custom));
         assert_eq!(
             Agent::Copilot
                 .instructions_path(&with_copilot_home)
                 .unwrap(),
-            Path::new("/custom-copilot/copilot-instructions.md")
+            PathBuf::from(copilot_custom).join("copilot-instructions.md")
         );
     }
 }
