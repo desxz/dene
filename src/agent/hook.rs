@@ -298,12 +298,20 @@ fn cursor_transform(input: &serde_json::Value, dene_path: &str) -> Option<serde_
     })
 }
 
-/// Checkpoint label for a hook session id: filesystem-safe,
-/// truncated, and stable across resume so re-firing is a duplicate
-/// the checkpoint store rejects (and the hook ignores).
-fn session_label(session_id: &str) -> String {
-    let cleaned: String = session_id
-        .chars()
+/// Workspace for hook-triggered checkpoints: the payload's
+/// `cwd` when present, else the process working directory.
+fn hook_workspace(value: &serde_json::Value) -> std::path::PathBuf {
+    value
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(crate::runner::current_workspace)
+}
+
+/// Keep only label-safe characters (others become '-'),
+/// truncated to `max` chars.
+fn sanitize_id(s: &str, max: usize) -> String {
+    s.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                 c
@@ -311,13 +319,35 @@ fn session_label(session_id: &str) -> String {
                 '-'
             }
         })
-        .take(48)
-        .collect();
+        .take(max)
+        .collect()
+}
+
+/// Checkpoint label for a hook session id: filesystem-safe,
+/// truncated, and stable across resume so re-firing is a duplicate
+/// the checkpoint store rejects (and the hook ignores).
+fn session_label(session_id: &str) -> String {
+    let cleaned = sanitize_id(session_id, 48);
     if cleaned.is_empty() {
         "session".to_string()
     } else {
         format!("session-{cleaned}")
     }
+}
+
+fn turn_prefix(session_id: &str) -> String {
+    format!("turn-{}-", sanitize_id(session_id, 32))
+}
+
+/// Per-turn checkpoint label: session prefix + creation nanos,
+/// so same-session turns order deterministically and pruning
+/// can scope by prefix.
+fn turn_label(session_id: &str) -> String {
+    format!(
+        "{}{}",
+        turn_prefix(session_id),
+        crate::checkpoint::now_nanos()
+    )
 }
 
 fn env_is_one(name: &str) -> bool {
@@ -377,12 +407,24 @@ pub fn run(args: crate::cli::HookArgs) -> i32 {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let label = session_label(session_id);
-        let workspace = value
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(crate::runner::current_workspace);
+        let workspace = hook_workspace(&value);
         let _ = crate::checkpoint::create_for(&workspace, &label);
+        return 0;
+    }
+    // UserPromptSubmit (Claude/Codex): checkpoint before each turn
+    // so `dene undo` rolls back one turn of agent edits. Keeps the
+    // newest 20 per session; the rest is pruned best-effort.
+    if matches!(args.agent.as_str(), "claude" | "codex")
+        && value.get("hook_event_name").and_then(|v| v.as_str()) == Some("UserPromptSubmit")
+    {
+        let session_id = value
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let workspace = hook_workspace(&value);
+        if crate::checkpoint::create_for(&workspace, &turn_label(session_id)).is_ok() {
+            crate::checkpoint::prune_turns_for(&workspace, &turn_prefix(session_id), 20);
+        }
         return 0;
     }
     // Codex does not support permissionDecision "ask" (it marks the
@@ -476,6 +518,22 @@ mod tests {
         assert!(!decision("ansible all -m shell -a id"));
         assert!(!decision("dd if=/dev/zero of=/dev/sda bs=1M"));
         assert!(!decision("install -m 644 a /usr/local/bin/a"));
+    }
+
+    #[test]
+    fn turn_label_shape() {
+        let label = turn_label("sess/1");
+        assert!(label.starts_with("turn-sess-1-"), "{label}");
+        let nanos: u128 = label.rsplit('-').next().unwrap().parse().unwrap();
+        assert!(nanos > 0, "{label}");
+        assert!(
+            turn_label("").starts_with("turn--"),
+            "empty session still labels"
+        );
+        assert!(
+            turn_prefix("a b").starts_with("turn-a-b"),
+            "prefix sanitizes"
+        );
     }
 
     #[test]

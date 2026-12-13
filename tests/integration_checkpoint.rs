@@ -385,3 +385,52 @@ fn checkpoint_status_direction_and_clean() {
         combined(&out)
     );
 }
+
+#[test]
+fn user_prompt_submit_creates_turn_checkpoint_and_prunes() {
+    let p = Proj::new("turn-checkpoints");
+    p.write("f.txt", "x\n");
+    let payload = |sid: &str| {
+        format!(
+            r#"{{"hook_event_name": "UserPromptSubmit", "session_id": "{sid}", "cwd": "{}"}}"#,
+            p.dir.display()
+        )
+    };
+    for agent in ["claude", "codex"] {
+        let out = p.dene(&["hook", agent], &payload("sess1"));
+        assert!(out.status.success(), "{}", combined(&out));
+        assert!(
+            out.stdout.is_empty(),
+            "hook stdout stays clean: {}",
+            combined(&out)
+        );
+    }
+    let out = p.dene(&["checkpoint", "list"], "");
+    let text = combined(&out);
+    assert!(text.contains("turn-sess1-"), "{text}");
+
+    // 25 more turns: retention caps turn checkpoints at 20.
+    for _ in 0..25 {
+        let out = p.dene(&["hook", "claude"], &payload("sess1"));
+        assert!(out.status.success(), "{}", combined(&out));
+    }
+    let out = p.dene(&["checkpoint", "list"], "");
+    let text = combined(&out);
+    let turns = text
+        .lines()
+        .filter(|l| l.starts_with("turn-sess1-"))
+        .count();
+    assert!(
+        turns <= 20,
+        "turn checkpoints pruned to 20, got {turns}: {text}"
+    );
+    assert!(turns > 0, "{text}");
+
+    // No cwd field: falls back to process cwd, still silent success.
+    let out = p.dene(
+        &["hook", "claude"],
+        r#"{"hook_event_name": "UserPromptSubmit", "session_id": "nocwd"}"#,
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(out.stdout.is_empty(), "{}", combined(&out));
+}
