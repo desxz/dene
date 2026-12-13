@@ -32,6 +32,14 @@ $ dene ci .github/workflows/ci.yml
 ▶ Step 3 "Run integration tests"
 Step 3 "Run integration tests" failed. [r]ollback & retry | [s]hell in snapshot | [a]bort: r
 ↻ Rolled back to checkpoint; retrying step 3 (attempt 2).
+
+$ # ……而当你的编程 agent 把工作区本身弄乱时：
+$ dene checkpoint status base
+  M  src.txt (+1, -1)
+  A  junk.log (+1)
+  D  app.conf (-1)
+$ dene undo base --yes
+✔ dene: workspace restored from checkpoint base
 ```
 
 - **毫秒级快照**：在支持 CoW 的文件系统上（APFS `clonefile`、Linux reflink/`FICLONE`、无 root 的 OverlayFS），其他文件系统则回退到普通复制。
@@ -176,8 +184,9 @@ dene init --claude --uninstall
 
 - agent 的*文件编辑工具*（`Edit`/`Write`/`apply_patch`）从不经过 shell，
   `run` 包装无法保护它们。Claude Code 与 Codex 的 `--hook` 安装因此还会在
-  会话开始时对整个工作区拍检查点：`dene checkpoint restore session-<id>`
-  可回滚 agent 整个会话的编辑。其他 agent 可用 `dene checkpoint create`
+  会话开始时和每轮对话前对整个工作区拍检查点：`dene undo` 回滚 agent
+  最近一轮的编辑（整会话可用 `dene checkpoint restore session-<id>`）。
+  其他 agent 可用 `dene checkpoint create`
   手动拍摄（见[命令](#dene-checkpoint)）。
 
 OpenCode 插件是极薄的 TypeScript 垫片（同时注册 1.x
@@ -278,6 +287,8 @@ dene checkpoint create [LABEL]   # 现在拍快照（省略时自动生成标签
 dene checkpoint list             # 本工作区的检查点
 dene checkpoint restore LABEL    # 回滚工作区（会询问；--yes 跳过）
 dene checkpoint drop LABEL       # 删除快照
+dene checkpoint status [LABEL]   # 检查点以来改了什么（默认：最新）
+dene undo [LABEL] [--yes]        # 一词还原：最新（或具名）检查点
 ```
 
 检查点位于 `$TMPDIR/dene_workspaces/checkpoints/`（模式 0700），
@@ -285,7 +296,9 @@ dene checkpoint drop LABEL       # 删除快照
 不快照也不还原——与 `run` 一致它们是直写共享的。还原会把当前变更覆盖
 回检查点状态；除非 `--yes`，先询问。加 `--hook` 时，Claude Code 与 Codex
 安装会在会话开始自动拍检查点（`session-<id>`），整个 agent 会话的编辑
-可用一次 restore 回滚。
+可用一次 restore 回滚。同一钩子还会在每轮对话前拍检查点
+（`turn-<session>-…`，每会话保留最新 20 个），所以 `dene undo` 可回滚
+单轮；`dene checkpoint status` 则精确展示检查点以来的全部变化。
 
 ### 退出码
 

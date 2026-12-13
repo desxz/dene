@@ -34,6 +34,14 @@ $ dene ci .github/workflows/ci.yml
 ▶ Step 3 "Run integration tests"
 Step 3 "Run integration tests" failed. [r]ollback & retry | [s]hell in snapshot | [a]bort: r
 ↻ Rolled back to checkpoint; retrying step 3 (attempt 2).
+
+$ # ...and when your coding agent mangles the workspace itself:
+$ dene checkpoint status base
+  M  src.txt (+1, -1)
+  A  junk.log (+1)
+  D  app.conf (-1)
+$ dene undo base --yes
+✔ dene: workspace restored from checkpoint base
 ```
 
 - **Millisecond snapshots** on CoW filesystems (APFS `clonefile`,
@@ -208,9 +216,10 @@ Hook behavior (all five agents):
 - Agent *file-edit tools* (`Edit`/`Write`/`apply_patch`) never pass
   through a shell, so `run` wrapping cannot protect them. Claude
   Code and Codex `--hook` installs therefore also checkpoint the
-  whole workspace at session start: `dene checkpoint restore
-  session-<id>` rolls back everything the agent edited during the
-  session. `dene checkpoint create` works manually for other
+  whole workspace at session start and before every turn:
+  `dene undo` rolls back the agent's most recent turn (or the
+  whole session via `dene checkpoint restore session-<id>`).
+  `dene checkpoint create` works manually for other
   agents (see [Commands](#dene-checkpoint)).
 
 The OpenCode plugin is a thin TypeScript shim (both the 1.x
@@ -323,6 +332,8 @@ dene checkpoint create [LABEL]   # snapshot now (generated label if omitted)
 dene checkpoint list             # this workspace's checkpoints
 dene checkpoint restore LABEL    # roll the workspace back (asks; --yes skips)
 dene checkpoint drop LABEL       # delete the snapshot
+dene checkpoint status [LABEL]   # what changed since a checkpoint (default: latest)
+dene undo [LABEL] [--yes]        # one word: restore the latest (or named) checkpoint
 ```
 
 Checkpoints live under `$TMPDIR/dene_workspaces/checkpoints/`
@@ -333,7 +344,11 @@ with `run`. Restore overwrites current workspace changes back to
 the checkpoint state; it asks first unless `--yes` is given. With
 `--hook`, Claude Code and Codex installs also take a checkpoint
 automatically at session start (`session-<id>`), so a whole
-agent session's edits can be rolled back with one restore.
+agent session's edits can be rolled back with one restore. The
+same hooks also checkpoint before every turn (`turn-<session>-…`,
+newest 20 kept per session), so `dene undo` rolls back a single
+turn; `dene checkpoint status` shows exactly what changed since
+any checkpoint.
 
 ### Exit codes
 
