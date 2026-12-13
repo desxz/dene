@@ -344,46 +344,55 @@ fn call_checkpoint(args: &Value, ctx: &Ctx) -> Result<Value, RpcError> {
     // Schema validation first (RPC errors), store second:
     // malformed calls must fail the same way whether or not
     // the store happens to be reachable right now.
-    let action = args
+    let action_str = args
         .get("action")
         .and_then(|v| v.as_str())
         .ok_or_else(|| (-32602, "checkpoint requires string \"action\"".to_string()))?;
     let label_arg = opt_label(args)?;
     let confirm = opt_confirm(args)?;
-    match action {
-        "create" | "list" | "status" => {}
-        "restore" | "drop" => {
-            if label_arg.is_none() {
-                return Err((
-                    -32602,
-                    format!("checkpoint {action} requires a non-empty \"label\""),
-                ));
-            }
-        }
+    enum Action {
+        Create,
+        List,
+        Status,
+        Restore,
+        Drop,
+    }
+    let action = match action_str {
+        "create" => Action::Create,
+        "list" => Action::List,
+        "status" => Action::Status,
+        "restore" => Action::Restore,
+        "drop" => Action::Drop,
         other => {
             return Err((-32602, format!("unknown checkpoint action: {other}")));
         }
+    };
+    if matches!(action, Action::Restore | Action::Drop) && label_arg.is_none() {
+        return Err((
+            -32602,
+            format!("checkpoint {action_str} requires a non-empty \"label\""),
+        ));
     }
     let root = match crate::checkpoint::ensure_store() {
         Ok(root) => root,
         Err(m) => return Ok(store_err(m)),
     };
     match action {
-        "create" => {
+        Action::Create => {
             let meta = crate::checkpoint::create_default(workspace, label_arg.as_deref());
             Ok(match meta {
                 Ok(meta) => tool_result(json!({ "created": true, "label": meta.label }), false),
                 Err(m) => store_err(m),
             })
         }
-        "list" => {
+        Action::List => {
             let checkpoints: Vec<Value> = crate::checkpoint::list_for(&root, workspace)
                 .iter()
                 .map(|m| json!({ "label": m.label, "created": m.created }))
                 .collect();
             Ok(tool_result(json!({ "checkpoints": checkpoints }), false))
         }
-        "status" => {
+        Action::Status => {
             let label = crate::checkpoint::resolve_label(&root, workspace, label_arg.as_deref());
             Ok(match label {
                 Ok(label) => match crate::checkpoint::status_at(&root, workspace, &label) {
@@ -393,7 +402,7 @@ fn call_checkpoint(args: &Value, ctx: &Ctx) -> Result<Value, RpcError> {
                 Err(m) => store_err(m),
             })
         }
-        "restore" => {
+        Action::Restore => {
             let label = label_arg.clone().unwrap_or_default();
             if !confirm {
                 return Ok(store_err("restore requires confirm: true".to_string()));
@@ -405,14 +414,13 @@ fn call_checkpoint(args: &Value, ctx: &Ctx) -> Result<Value, RpcError> {
                 },
             )
         }
-        "drop" => {
+        Action::Drop => {
             let label = label_arg.clone().unwrap_or_default();
             Ok(match crate::checkpoint::drop_at(&root, workspace, &label) {
                 Ok(()) => tool_result(json!({ "dropped": true, "label": label }), false),
                 Err(m) => store_err(m),
             })
         }
-        other => Err((-32602, format!("unknown checkpoint action: {other}"))),
     }
 }
 
