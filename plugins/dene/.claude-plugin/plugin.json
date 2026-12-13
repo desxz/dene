@@ -1,0 +1,12 @@
+{
+  "name": "dene",
+  "version": "0.1.0",
+  "description": "Runs file-mutating Bash commands inside a dene Copy-on-Write snapshot so failures roll back cleanly",
+  "author": {
+    "name": "Murat Gun"
+  },
+  "homepage": "https://github.com/desxz/dene",
+  "repository": "https://github.com/desxz/dene",
+  "license": "MIT",
+  "keywords": ["snapshot", "rollback", "ci", "testing"]
+}

@@ -25,6 +25,10 @@ pub enum Commands {
     Hammer(HammerArgs),
     /// Run a GitHub Actions workflow's run: steps with checkpoints
     Ci(CiArgs),
+    /// Install dene into an AI coding agent (Claude Code, Codex, ...)
+    Init(InitArgs),
+    /// Agent hook entry point (invoked by Claude Code settings, not by hand)
+    Hook(HookArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -99,4 +103,38 @@ pub struct CiArgs {
     /// Emit a JSON report; failures abort without prompting
     #[arg(long = "json")]
     pub json: bool,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct InitArgs {
+    /// Claude Code: CLAUDE.md instructions (+ ~/.claude when --global)
+    #[arg(long = "claude")]
+    pub claude: bool,
+    /// OpenAI Codex: AGENTS.md instructions
+    #[arg(long = "codex")]
+    pub codex: bool,
+    /// GitHub Copilot: .github/muse-instructions.md (project only)
+    #[arg(long = "copilot")]
+    pub copilot: bool,
+    /// Cursor: .cursor/rules/dene.mdc (project only)
+    #[arg(long = "cursor")]
+    pub cursor: bool,
+    /// Install at user level (~/.claude, ~/.codex) instead of the project
+    #[arg(short = 'g', long = "global")]
+    pub global: bool,
+    /// Claude Code only: also register the PreToolUse Bash hook in settings.json
+    #[arg(long = "hook")]
+    pub hook: bool,
+    /// Remove a previous install (instructions block and, for Claude, the hook)
+    #[arg(long = "uninstall")]
+    pub uninstall: bool,
+    /// Print install status for the selected agents and exit
+    #[arg(long = "show")]
+    pub show: bool,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct HookArgs {
+    /// Agent name whose hook protocol to serve (currently: claude)
+    pub agent: String,
 }

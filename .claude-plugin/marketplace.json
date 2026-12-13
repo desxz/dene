@@ -1,0 +1,15 @@
+{
+  "name": "dene",
+  "description": "Plugins for dene, the CoW snapshot command runner",
+  "owner": {
+    "name": "Murat Gun"
+  },
+  "plugins": [
+    {
+      "name": "dene",
+      "source": "./plugins/dene",
+      "description": "Run mutating Bash commands inside a dene CoW snapshot (PreToolUse hook: rollback on failure)",
+      "version": "0.1.0"
+    }
+  ]
+}

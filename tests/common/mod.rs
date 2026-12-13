@@ -56,6 +56,26 @@ impl Proj {
     }
 }
 
+pub fn dene_env(p: &Proj, args: &[&str], envs: &[(&str, &str)], stdin: &str) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_dene"));
+    cmd.args(args)
+        .current_dir(&p.dir)
+        .env("TMPDIR", &p.tmpdir)
+        .envs(envs.iter().map(|(k, v)| (*k, *v)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    drop(child.stdin.take());
+    wait_timeout(child, 30)
+}
+
 pub fn combined(out: &Output) -> String {
     format!(
         "{}{}",

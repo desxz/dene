@@ -1,5 +1,7 @@
 pub mod ci_yaml;
 pub mod hammer;
+pub mod hook;
+pub mod init;
 pub mod single;
 
 use std::ffi::OsString;

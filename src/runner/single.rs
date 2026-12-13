@@ -76,6 +76,9 @@ pub fn run(args: RunArgs) -> i32 {
     };
     let code = exit_code(status);
     let elapsed = started.elapsed();
+    // Hook mode: the agent is reading this output as tool context, so
+    // keep it to the command's own output plus one failure line.
+    let quiet = std::env::var_os("DENE_QUIET").is_some() && !args.json;
     if let Err(e) = handle.verify_intact() {
         return report_error(
             "run",
@@ -100,6 +103,8 @@ pub fn run(args: RunArgs) -> i32 {
                     error: None,
                 },
             );
+        } else if quiet {
+            eprintln!("dene: command failed (exit code {code}); workspace untouched");
         } else {
             println!(
                 "{} Command failed (exit code {code}) after {:.2}s. Workspace untouched.",
@@ -131,6 +136,14 @@ pub fn run(args: RunArgs) -> i32 {
             },
         );
         return if complete { 0 } else { 1 };
+    }
+
+    if quiet {
+        if args.apply && !args.discard {
+            let failures = apply_and_report(handle.path(), &source, &report);
+            return if failures.is_empty() { 0 } else { 1 };
+        }
+        return 0;
     }
 
     println!(

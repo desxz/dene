@@ -56,6 +56,7 @@ Step 3 "Run integration tests" failed. [r]ollback & retry | [s]hell in snapshot 
   - [Exit codes](#exit-codes)
 - [JSON output](#json-output)
 - [Configuration](#configuration)
+- [Agent integration](#agent-integration)
 - [How it works](#how-it-works)
 - [Platform support](#platform-support)
 - [Limitations](#limitations)
@@ -293,6 +294,46 @@ still read.
 | `CARGO_TARGET_DIR` | Respected as-is; dene only fills it in when unset (shared `target/` with bypass, sandbox-local without). |
 | `SHELL` | Shell opened by `ci` recovery / `--step` (`s` command). |
 | `TMPDIR` | Sandbox root (`$TMPDIR/dene_workspaces`, mode 0700). Keep it on the same filesystem as your workspace for CoW speed. |
+
+## Agent integration
+
+Install dene into your coding agent the way rtk does — one init
+command, idempotent and reversible:
+
+```sh
+dene init --claude            # project CLAUDE.md instructions
+dene init --claude --global   # ~/.claude/CLAUDE.md (all projects)
+dene init --claude --hook     # + PreToolUse Bash hook in settings.json
+dene init --show              # what's installed where
+dene init --claude --uninstall
+```
+
+Other agents are rules-file targets (same marked instructions block,
+nothing transparent): `--codex` (AGENTS.md), `--copilot`
+(.github/muse-instructions.md), `--cursor` (.cursor/rules/dene.mdc).
+`--global` is supported for Claude and Codex.
+
+The Claude hook (`dene hook claude`, registered in exec form with the
+absolute dene path) rewrites *mutating* Bash commands — build/test
+runners, formatters, `rm`/`mv`/`cp`, in-place edits, file redirects —
+to run inside a snapshot with `DENE_QUIET=1`, so dene adds no output
+of its own and failures roll back with the exit code preserved.
+Read-only commands, `git` (dene never diffs `.git` — a wrapped commit
+would be lost), command substitutions and unknown verbs pass through
+unchanged, and the hook fails open on any parse problem. Opt out per
+command with `DENE_NO_HOOK=1 <command>`. Before writing settings,
+init backs up `settings.json` to `settings.json.bak` and preserves
+all existing content.
+
+Prefer a plugin install? This repo is also a Claude Code marketplace:
+
+```
+/plugin marketplace add desxz/dene
+/plugin install dene@dene
+```
+
+The plugin's hook script delegates to the `dene` binary on your
+`PATH` and is a no-op when dene isn't installed.
 
 ## How it works
 
