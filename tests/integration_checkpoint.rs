@@ -420,11 +420,10 @@ fn user_prompt_submit_creates_turn_checkpoint_and_prunes() {
         .lines()
         .filter(|l| l.starts_with("turn-sess1-"))
         .count();
-    assert!(
-        turns <= 20,
-        "turn checkpoints pruned to 20, got {turns}: {text}"
+    assert_eq!(
+        turns, 20,
+        "exactly the newest 20 turn checkpoints kept: {text}"
     );
-    assert!(turns > 0, "{text}");
 
     // No cwd field: falls back to process cwd, still silent success.
     let out = p.dene(
@@ -518,4 +517,63 @@ fn undo_duplicate_label_picks_newest_tree() {
     let out = p.dene(&["undo", "base", "--yes"], "");
     assert!(out.status.success(), "{}", combined(&out));
     assert_eq!(p.read("f.txt").as_deref(), Some("v2-newer\n"));
+}
+
+#[test]
+fn hook_empty_cwd_and_missing_session_id() {
+    let p = Proj::new("turn-empty-cwd");
+    p.write("f.txt", "x\n");
+    // Empty cwd string is treated as absent (process workspace).
+    let payload = r#"{"hook_event_name": "UserPromptSubmit", "session_id": "emptycwd", "cwd": ""}"#;
+    let out = p.dene(&["hook", "claude"], payload);
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(out.stdout.is_empty(), "{}", combined(&out));
+    // Missing session_id: sanitizes to the empty bucket label.
+    let payload = format!(
+        r#"{{"hook_event_name": "UserPromptSubmit", "cwd": "{}"}}"#,
+        p.dir.display()
+    );
+    let out = p.dene(&["hook", "codex"], &payload);
+    assert!(out.status.success(), "{}", combined(&out));
+    let out = p.dene(&["checkpoint", "list"], "");
+    let text = combined(&out);
+    assert!(text.contains("turn-emptycwd-"), "{text}");
+    assert!(text.contains("turn--"), "{text}");
+}
+
+#[test]
+fn checkpoint_status_ignores_dotgit_churn() {
+    let p = Proj::new("status-dotgit");
+    p.write(".git/HEAD", "ref: refs/heads/main\n");
+    p.write("f.txt", "v1\n");
+    assert!(
+        p.dene(&["checkpoint", "create", "base"], "")
+            .status
+            .success()
+    );
+    p.write(".git/HEAD", "ref: refs/heads/other\n");
+    p.write("f.txt", "v2\n");
+    let out = p.dene(&["checkpoint", "status", "base"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("f.txt"), "{text}");
+    assert!(!text.contains(".git"), "{text}");
+}
+
+#[test]
+fn undo_unknown_label_errors() {
+    let p = Proj::new("undo-unknown-label");
+    p.write("f.txt", "x\n");
+    assert!(
+        p.dene(&["checkpoint", "create", "base"], "")
+            .status
+            .success()
+    );
+    let out = p.dene(&["undo", "nope", "--yes"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("no checkpoint named"),
+        "{}",
+        combined(&out)
+    );
 }

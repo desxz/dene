@@ -18,6 +18,12 @@ static SYMLINK_WARNED: AtomicBool = AtomicBool::new(false);
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn warn_fallback_once() {
+    // Hook processes are one-shot: without this, every turn on a
+    // copy-fallback filesystem repeats the warning. DENE_QUIET=1
+    // (already set on rewritten commands) silences it.
+    if std::env::var_os("DENE_QUIET").is_some_and(|v| v == "1") {
+        return;
+    }
     if FALLBACK_WARNED.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -360,6 +366,9 @@ fn symlink_escapes(link_dir: &Path, target: &Path, root: &Path) -> bool {
 
 #[cfg(unix)]
 fn warn_blocked_symlink_once() {
+    if std::env::var_os("DENE_QUIET").is_some_and(|v| v == "1") {
+        return;
+    }
     if SYMLINK_WARNED.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -644,7 +653,11 @@ mod tests {
             let _ = fs::remove_dir_all(&root);
             fs::create_dir_all(&root).unwrap();
             let dst = root.join("copy.plist");
+            // Quiet mode must swallow the fallback warning (and
+            // not consume the once-flag for later real warnings).
+            unsafe { std::env::set_var("DENE_QUIET", "1") };
             clone_one_file(src, &dst).unwrap();
+            unsafe { std::env::remove_var("DENE_QUIET") };
             assert_eq!(fs::read(&dst).unwrap(), fs::read(src).unwrap());
             warn_fallback_once(); // already warned: early return
             let _ = fs::remove_dir_all(&root);
@@ -694,6 +707,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn blocked_symlink_warning_fires_once() {
+        // Quiet mode returns before consuming the once-flag.
+        unsafe { std::env::set_var("DENE_QUIET", "1") };
+        warn_blocked_symlink_once();
+        unsafe { std::env::remove_var("DENE_QUIET") };
         warn_blocked_symlink_once();
         warn_blocked_symlink_once();
     }

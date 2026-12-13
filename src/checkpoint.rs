@@ -88,6 +88,32 @@ fn id_nanos(id: &str) -> u128 {
         .unwrap_or(0)
 }
 
+fn id_counter(id: &str) -> u64 {
+    id.split('-')
+        .nth(3)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Ordering key for "newest": created second, then id nanos,
+/// then the per-process counter (exact nanos ties).
+fn sort_key(id: &str, meta: &Meta) -> (u64, u128, u64) {
+    (meta.created, id_nanos(id), id_counter(id))
+}
+
+/// Checkpoint ids are exactly `dene-<digits>-<digits>-<digits>`.
+/// Anything else in the store (planted files, traversal-shaped
+/// stems like `..`) is never trusted as an id to read or delete.
+fn valid_checkpoint_id(id: &str) -> bool {
+    let mut parts = id.split('-');
+    parts.next() == Some("dene")
+        && parts
+            .by_ref()
+            .take(3)
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && parts.next().is_none()
+}
+
 fn new_id() -> String {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let nanos = SystemTime::now()
@@ -109,16 +135,19 @@ fn read_metas(root: &Path) -> Vec<(String, Meta)> {
         if path.extension().is_none_or(|x| x != "json") {
             continue;
         }
+        let id = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !valid_checkpoint_id(&id) {
+            continue;
+        }
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
         let Ok(meta) = serde_json::from_str::<Meta>(&content) else {
             continue;
         };
-        let id = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
         out.push((id, meta));
     }
     out
@@ -132,7 +161,7 @@ fn find_meta(root: &Path, workspace_key: &str, label: &str) -> Option<(String, M
     read_metas(root)
         .into_iter()
         .filter(|(_, m)| m.workspace == workspace_key && m.label == label)
-        .max_by_key(|(id, m)| (m.created, id_nanos(id)))
+        .max_by_key(|(id, m)| sort_key(id, m))
 }
 
 /// Newest checkpoint for a workspace key: max by
@@ -142,7 +171,7 @@ fn latest_at(root: &Path, key: &str) -> Option<(String, Meta)> {
     read_metas(root)
         .into_iter()
         .filter(|(_, m)| m.workspace == key)
-        .max_by_key(|(id, m)| (m.created, id_nanos(id)))
+        .max_by_key(|(id, m)| sort_key(id, m))
 }
 
 /// Resolve a label to its intact tree path (shared by restore
@@ -222,13 +251,12 @@ fn create_default(workspace: &Path, label: Option<&str>) -> Result<Meta, String>
 
 fn list_for(root: &Path, workspace: &Path) -> Vec<Meta> {
     let key = workspace_key(workspace);
-    let mut metas: Vec<Meta> = read_metas(root)
+    let mut pairs: Vec<(String, Meta)> = read_metas(root)
         .into_iter()
         .filter(|(_, m)| m.workspace == key)
-        .map(|(_, m)| m)
         .collect();
-    metas.sort_by_key(|m| m.created);
-    metas
+    pairs.sort_by_key(|(id, m)| sort_key(id, m));
+    pairs.into_iter().map(|(_, m)| m).collect()
 }
 
 fn remove_tree_guarded(path: &Path) {
@@ -262,11 +290,30 @@ fn prune_turns_at(root: &Path, key: &str, prefix: &str, keep: usize) {
                 })
         })
         .collect();
-    turns.sort_by_key(|(id, m)| (m.created, id_nanos(id)));
+    turns.sort_by_key(|(id, m)| sort_key(id, m));
     let excess = turns.len().saturating_sub(keep);
     for (id, _) in turns.into_iter().take(excess) {
         remove_tree_guarded(&root.join(&id));
         let _ = fs::remove_file(root.join(format!("{id}.json")));
+    }
+    // Sweep orphan trees (snapshot taken, process died before
+    // the sidecar landed): only id-shaped dirs older than an
+    // hour, so a concurrent in-flight create is never touched.
+    if let Ok(rd) = fs::read_dir(root) {
+        for entry in rd.filter_map(|e| e.ok()) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !valid_checkpoint_id(&name) || root.join(format!("{name}.json")).exists() {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .ok()
+                .and_then(|md| md.modified().ok())
+                .is_some_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 3600));
+            if stale {
+                remove_tree_guarded(&entry.path());
+            }
+        }
     }
 }
 
@@ -595,6 +642,79 @@ mod tests {
                 .iter()
                 .any(|(_, m)| m.label == "old" && m.origin.is_empty()),
             "old sidecar readable: {labels:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_meta_tie_breaks_on_id_counter() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-tie-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        craft(&root, &ws, "dene-1-100-0", "base", 1000, "");
+        craft(&root, &ws, "dene-1-100-7", "base", 1000, "");
+        let key = workspace_key(&ws);
+        let (id, _) = latest_at(&root, &key).unwrap();
+        assert_eq!(
+            id, "dene-1-100-7",
+            "counter segment breaks exact nanos ties"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_metas_skips_malformed_ids() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-badid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        craft(&root, &ws, "dene-1-100-0", "good", 1000, "");
+        // Hand-planted sidecars whose stems are not checkpoint ids
+        // (including traversal-shaped ones) must never be read.
+        for name in ["..json", "junk.json", "dene-x-y-z.json"] {
+            fs::write(
+                root.join(name),
+                format!(
+                    "{{\"label\":\"planted\",\"workspace\":{},\"created\":1}}",
+                    serde_json::to_string(&workspace_key(&ws)).unwrap()
+                ),
+            )
+            .unwrap();
+        }
+        let labels: Vec<String> = read_metas(&root)
+            .into_iter()
+            .map(|(_, m)| m.label)
+            .collect();
+        assert_eq!(labels, vec!["good".to_string()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_sweeps_stale_orphans_only() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-orphan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        craft(&root, &ws, "dene-1-100-0", "turn-s-100", 1000, "turn");
+        // Orphan: tree dir without sidecar, backdated two hours.
+        let stale = root.join("dene-7-111-0");
+        fs::create_dir_all(&stale).unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_secs(7200);
+        fs::File::open(&stale)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        // Fresh orphan: may be an in-flight create; must survive.
+        let fresh = root.join("dene-7-222-0");
+        fs::create_dir_all(&fresh).unwrap();
+        let key = workspace_key(&ws);
+        prune_turns_at(&root, &key, "turn-s-", 20);
+        assert!(!stale.exists(), "stale orphan swept");
+        assert!(
+            fresh.exists(),
+            "fresh orphan kept (possible in-flight create)"
         );
         let _ = fs::remove_dir_all(&root);
     }

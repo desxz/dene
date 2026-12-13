@@ -304,6 +304,7 @@ fn hook_workspace(value: &serde_json::Value) -> std::path::PathBuf {
     value
         .get("cwd")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(crate::runner::current_workspace)
 }
