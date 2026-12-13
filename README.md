@@ -202,12 +202,18 @@ Hook behavior (all five agents):
   `rm`/`mv`/`cp`, in-place edits, file redirects — are rewritten to
   run inside a snapshot (`DENE_QUIET=1 dene run --apply -- sh -c '...'`):
   success applies the diff, failure rolls back with the exit code
-  preserved, and dene adds no output of its own. Read-only commands,
-  `git` (dene never diffs `.git` — a wrapped commit would be lost),
-  unknown verbs, commands with outside-workspace effects
-  (`terraform`, `dd`, `install`, …) and anything the hook cannot
-  parse pass through unchanged; the hook never blocks a call and
-  fails open on any error.
+  preserved, and dene adds no output of its own. Read-only commands
+  and `git` (dene never diffs `.git` — a wrapped commit would be
+  lost) are never wrapped. Everything the hook cannot prove
+  read-only — unknown verbs, write-capable tools such as `find`
+  and `curl`, substitutions and heredocs — is wrapped fail-closed
+  (the same stance OpenCode takes for unanalyzable shell commands);
+  process substitution passes through because `/bin/sh` on Linux
+  (dash) cannot execute it. Outside-workspace effects (absolute
+  paths, network, system state) are never rolled back either way;
+  the per-turn checkpoint remains the safety net for those. The
+  hook itself never blocks a call: on any internal error it exits
+  with no decision and the host's normal flow applies.
 - Approval differs per host: Claude shows the rewritten command for
   approval (`ask`); OpenCode judges it with its own permission
   rules; Copilot substitutes the rewritten arguments and lets its

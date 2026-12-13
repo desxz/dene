@@ -61,11 +61,17 @@ const WRAP_VERBS: &[&str] = &[
     "bazel",
 ];
 
+/// Verbs that cannot write files by themselves (no redirect /
+/// in-place form exists or is handled by the checks above them in
+/// `should_wrap`). Anything not listed here and not a known
+/// pass-through — `find` (-exec/-delete), `curl` (-o/-O), `open`,
+/// interpreters, unknown tools — is wrapped (fail-closed), the
+/// same stance OpenCode takes for unanalyzable shell commands.
 const PASS_VERBS: &[&str] = &[
     "ls", "cat", "echo", "pwd", "head", "tail", "wc", "file", "stat", "grep", "rg", "fd", "which",
     "type", "env", "printenv", "date", "whoami", "hostname", "uname", "ps", "df", "du", "tree",
-    "jq", "yq", "curl", "cd", "export", "true", "false", "test", "open", "code", "dene", "find",
-    "kill", "jobs", "history",
+    "jq", "yq", "diff", "read", "[", "cd", "export", "true", "false", "test", "code", "dene",
+    "kill", "jobs",
 ];
 
 /// Split a shell command into naive segments and return each
@@ -134,47 +140,60 @@ fn segment_has_inplace(command: &str) -> bool {
 }
 
 /// Is this whitespace token a redirection to a file (`>`, `>>`,
-/// `2>file`)? Descriptor duplications (`2>&1`, `>&2`) are not.
+/// `2>file`, attached `hi>file`)? Descriptor duplications
+/// (`2>&1`, `>&2`) are not. Quoted `>` false-positives wrap (the
+/// safe direction); the tokenizer is intentionally naive.
 fn is_file_redirect(token: &str) -> bool {
     let Some(gt) = token.find('>') else {
         return false;
     };
-    let (prefix, rest) = token.split_at(gt);
-    prefix.bytes().all(|b| b.is_ascii_digit()) && !rest.starts_with(">&")
+    let rest = &token[gt + 1..];
+    token == ">" || (!rest.is_empty() && !rest.starts_with('&'))
 }
 
-/// Conservative mutation heuristic: wrap when any segment is a known
-/// mutating/build verb (or an in-place edit), never wrap git,
-/// substitutions, heredocs or process substitution (their quoting
-/// semantics are too easy to get wrong), never wrap read-only or
-/// unknown commands, and never wrap verbs whose effects live outside
-/// the workspace (dene can only roll back snapshot files).
+/// Conservative mutation heuristic, fail-closed (the stance
+/// OpenCode documents for shell commands it cannot analyze):
+/// never wrap `git` (dene never diffs `.git`, so a wrapped commit
+/// would be lost) or `DENE_NO_HOOK=1`; wrap everything that may
+/// write — known mutating/build verbs, in-place edits, file
+/// redirects (attached forms included), and anything the naive
+/// classifier cannot prove read-only: substitutions, heredocs,
+/// process substitution, and unknown verbs. Wrapped commands run
+/// via `sh -c`, which preserves substitution/heredoc semantics
+/// inside the snapshot. The per-turn checkpoint remains the
+/// safety net for effects outside the snapshot (absolute paths,
+/// network, system state), which wrapping never claimed to undo.
 fn should_wrap(command: &str) -> bool {
     if command.contains("DENE_NO_HOOK=1") {
-        return false;
-    }
-    if command.contains("$(")
-        || command.contains('`')
-        || command.contains("<<")
-        || command.contains("<(")
-        || command.contains(">(")
-    {
         return false;
     }
     let verbs = segment_verbs(command);
     if verbs.iter().any(|v| v == "git") {
         return false;
     }
+    // Substitutions and heredocs wrap safely (`sh -c` preserves
+    // them). Process substitution passes through instead: `/bin/sh`
+    // is dash on Linux and cannot execute it, so wrapping would
+    // break working commands; the turn checkpoint remains the net.
+    if command.contains("$(") || command.contains('`') || command.contains("<<") {
+        return true;
+    }
     if command.split_whitespace().any(is_file_redirect) {
+        return true;
+    }
+    if segment_has_inplace(command) {
         return true;
     }
     if verbs.iter().any(|v| WRAP_VERBS.contains(&v.as_str())) {
         return true;
     }
-    if verbs.iter().all(|v| PASS_VERBS.contains(&v.as_str())) {
+    if verbs
+        .iter()
+        .all(|v| PASS_VERBS.contains(&v.as_str()) || v == "gofmt")
+    {
         return false;
     }
-    segment_has_inplace(command)
+    true
 }
 
 fn shell_single_quote(s: &str) -> String {
@@ -494,33 +513,42 @@ mod tests {
         assert!(decision("make 2>build.log"));
         assert!(!decision("echo hi 2>&1"));
         assert!(!decision("echo hi >&2"));
+        // Fail-closed: write-capable former pass verbs, attached
+        // redirects, unanalyzable shapes, and unknown verbs wrap.
+        assert!(decision("find . -name '*.log' -delete"));
+        assert!(decision("find . -type f"));
+        assert!(decision("curl -o out.bin https://example.com/x"));
+        assert!(decision("curl https://example.com"));
+        assert!(decision("open report.html"));
+        assert!(decision("echo hi>attached.txt"));
+        assert!(decision("cat f.txt>out.txt"));
+        assert!(decision("ls $(date)"));
+        assert!(decision("echo `hostname`"));
+        assert!(decision("cat <<EOF\nx\nEOF"));
+        assert!(!decision("diff <(ls) <(ls)"));
+        assert!(decision("some-unknown-tool --flag"));
+        assert!(decision("sed -n '1p' f.txt"));
+        assert!(decision("terraform apply -auto-approve"));
+        assert!(decision("dd if=/dev/zero of=img bs=1M"));
+        assert!(decision("history -w"));
     }
 
     #[test]
-    fn passes_readonly_git_and_unknown() {
+    fn passes_readonly_and_git() {
         assert!(!decision("ls -la"));
         assert!(!decision("cat Cargo.toml"));
         assert!(!decision("git status"));
         assert!(!decision("git commit -am x"));
         assert!(!decision("make && git commit -am x"));
-        assert!(!decision("ls $(date)"));
-        assert!(!decision("echo `hostname`"));
-        assert!(!decision("cat <<EOF\nx\nEOF"));
-        assert!(!decision("diff <(ls) <(ls)"));
-        assert!(!decision("some-unknown-tool --flag"));
         assert!(!decision(""));
-        assert!(!decision("sed -n '1p' f.txt"));
         assert!(!decision("gofmt main.go"));
+        assert!(!decision("gofmt -l ."));
         assert!(!decision("dene run -- cargo test"));
         assert!(!decision("echo hi | grep h"));
-        assert!(!decision("curl https://example.com"));
+        assert!(!decision("diff a.txt b.txt"));
+        assert!(!decision("read answer"));
+        assert!(!decision("[ -f Cargo.toml ]"));
         assert!(!decision("DENE_NO_HOOK=1 cargo test"));
-        // Outside-workspace effects are never auto-wrapped: dene can
-        // only roll back files inside the snapshot.
-        assert!(!decision("terraform apply -auto-approve"));
-        assert!(!decision("ansible all -m shell -a id"));
-        assert!(!decision("dd if=/dev/zero of=/dev/sda bs=1M"));
-        assert!(!decision("install -m 644 a /usr/local/bin/a"));
     }
 
     #[test]

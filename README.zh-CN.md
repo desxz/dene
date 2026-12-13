@@ -173,10 +173,14 @@ dene init --claude --uninstall
 - *变更类* shell 命令——构建/测试运行器、格式化工具、`rm`/`mv`/`cp`、
   原地编辑、文件重定向——会被改写为在快照中运行
   （`DENE_QUIET=1 dene run --apply -- sh -c '...'`）：成功应用差异，
-  失败回滚并保留退出码，dene 本身不产生输出。只读命令、`git`（dene 从不
-  diff `.git`——被包装的 commit 会丢失）、未知动词、作用范围在工作区之外
-  的命令（`terraform`、`dd`、`install` 等）与任何钩子无法解析的内容都
-  原样透传；钩子永不拦截调用，任何错误都放行（fail-open）。
+  失败回滚并保留退出码，dene 本身不产生输出。只读命令与 `git`
+  （dene 从不 diff `.git`——被包装的 commit 会丢失）从不包装；其余
+  一切无法证明只读的内容——未知动词、`find`/`curl` 等可能写入的工具、
+  命令替换与 heredoc——都以 fail-closed 方式包装（与 OpenCode 对不可
+  分析 shell 命令的立场一致）；进程替换因 Linux 的 `/bin/sh`（dash）
+  无法执行而透传。工作区之外的影响（绝对路径、网络、系统状态）无论
+  是否包装都不会回滚，逐轮检查点仍是那部分的安全网。钩子本身永不
+  拦截调用：内部出错时不做决策，交由宿主正常流程处理。
 - 确认方式因宿主而异：Claude 展示改写后的命令要求确认（`ask`）；
   OpenCode 按其自身权限规则评判；Copilot 替换参数后由其正常权限流程
   评判。Codex 与 Cursor 在此路径上没有可用的 `ask`，其钩子以 `allow`
