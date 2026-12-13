@@ -53,22 +53,16 @@ fn entry(command: &str) -> Value {
     })
 }
 
-/// Refuse to write through a symlinked `.codex` directory or
-/// hooks.json (project scope): registering a hook through a link
-/// would run commands from a directory the user never named.
-fn symlinked_component(path: &Path) -> bool {
-    let parent_symlink = path
-        .parent()
-        .and_then(|p| std::fs::symlink_metadata(p).ok())
-        .is_some_and(|md| md.file_type().is_symlink());
-    let file_symlink = std::fs::symlink_metadata(path)
-        .map(|md| md.file_type().is_symlink())
-        .unwrap_or(false);
-    parent_symlink || file_symlink
+/// Project-scope writes refuse a symlinked path under `guard_root`:
+/// registering a hook through a link would run commands from a
+/// directory the user never named. Global installs pass no guard
+/// (symlinked dotfiles are legitimate).
+fn symlinked(path: &Path, guard_root: Option<&Path>) -> bool {
+    guard_root.is_some_and(|root| files::symlinked_below(path, root))
 }
 
-pub(crate) fn install_hook(path: &Path, command: &str) -> i32 {
-    if symlinked_component(path) {
+pub(crate) fn install_hook(path: &Path, command: &str, guard_root: Option<&Path>) -> i32 {
+    if symlinked(path, guard_root) {
         return report_error(
             "init",
             false,
@@ -83,13 +77,8 @@ pub(crate) fn install_hook(path: &Path, command: &str) -> i32 {
         Ok(v) => v,
         Err(m) => return report_error("init", false, 1, m),
     };
-    let present = files::parse_root(&existing, "hooks.json")
-        .map(|root| files::group_has(&root, "PreToolUse", &is_ours))
-        .unwrap_or(false);
-    if present {
-        println!("dene: Codex hook already registered in {}", path.display());
-        return 0;
-    }
+    // Merge always: a stale registration from another binary path is
+    // replaced, and an identical one round-trips to "already".
     let merged = match files::merge_group_entry(
         &existing,
         "PreToolUse",
@@ -100,6 +89,10 @@ pub(crate) fn install_hook(path: &Path, command: &str) -> i32 {
         Ok(m) => m,
         Err(m) => return report_error("init", false, 1, m),
     };
+    if merged == existing {
+        println!("dene: Codex hook already registered in {}", path.display());
+        return 0;
+    }
     match files::write_json_file(path, &existing, &merged) {
         Ok(()) => {
             println!(
@@ -107,37 +100,47 @@ pub(crate) fn install_hook(path: &Path, command: &str) -> i32 {
                 ui::green("✔"),
                 path.display()
             );
+            println!(
+                "dene: run /hooks in Codex once to trust this hook \
+                 (re-trust if the binary path changes)"
+            );
             0
         }
         Err(m) => report_error("init", false, 1, m),
     }
 }
 
-pub(crate) fn remove_hook(path: &Path) {
-    if symlinked_component(path) {
+pub(crate) fn remove_hook(path: &Path, guard_root: Option<&Path>) -> i32 {
+    if symlinked(path, guard_root) {
         println!(
             "dene: {} resolves through a symlink; leaving the Codex hook registration in place",
             path.display()
         );
-        return;
+        return 0;
     }
     let Ok((existing, existed)) = files::read_existing(path) else {
-        return;
+        return 0;
     };
     if !existed {
-        return;
+        return 0;
     }
     let Ok(cleaned) = files::remove_group_entry(&existing, "PreToolUse", &is_ours, "hooks.json")
     else {
-        return;
+        return 0;
     };
-    if cleaned != existing {
-        let _ = files::write_json_file(path, &existing, &cleaned);
-        println!(
-            "{} dene: Codex hook removed from {}",
-            ui::green("✔"),
-            path.display()
-        );
+    if cleaned == existing {
+        return 0;
+    }
+    match files::write_json_file(path, &existing, &cleaned) {
+        Ok(()) => {
+            println!(
+                "{} dene: Codex hook removed from {}",
+                ui::green("✔"),
+                path.display()
+            );
+            0
+        }
+        Err(m) => report_error("init", false, 1, m),
     }
 }
 

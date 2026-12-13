@@ -69,16 +69,15 @@ export function probeDeneHook(deneBin: string): Promise<boolean> {
       ["hook", "opencode", "--help"],
       { encoding: "utf8", timeout: 3000, windowsHide: true },
       (error) => {
-        if (error) return resolve(false);
-        probedBin = { bin: deneBin, capable: true };
-        resolve(true);
+        probedBin = { bin: deneBin, capable: !error };
+        resolve(!error);
       }
     );
   });
 }
 
 /**
- * Invokes `dene hook opencode [--agent <name>] <command>` and returns
+ * Invokes `dene hook opencode <command>` and returns
  * the rewritten command, or null to pass the original through.
  * Any failure (non-zero exit, timeout, non-JSON stdout) resolves to
  * null: a broken dene never blocks the tool call.
@@ -86,12 +85,9 @@ export function probeDeneHook(deneBin: string): Promise<boolean> {
 export function runHookOpencode(
   deneBin: string,
   command: string,
-  agent?: string,
   timeoutMs = 3000
 ): Promise<string | null> {
-  const argv = ["hook", "opencode"];
-  if (agent) argv.push("--agent", agent);
-  argv.push(command);
+  const argv = ["hook", "opencode", command];
   return new Promise((resolve) => {
     execFile(deneBin, argv, { encoding: "utf8", timeout: timeoutMs, windowsHide: true }, (error, stdout) => {
       if (error) return resolve(null);
@@ -109,8 +105,7 @@ export function runHookOpencode(
 
 export async function tryRewriteCommand(
   toolName: string,
-  command: unknown,
-  agent?: string
+  command: unknown
 ): Promise<string | null> {
   const tool = String(toolName ?? "").toLowerCase();
   if ((tool !== "bash" && tool !== "shell") || typeof command !== "string" || !command.trim()) {
@@ -123,15 +118,15 @@ export async function tryRewriteCommand(
   if (!deneBin) return null;
   if (!(await probeDeneHook(deneBin))) return null;
   try {
-    return await runHookOpencode(deneBin, command, agent);
+    return await runHookOpencode(deneBin, command);
   } catch {
     return null;
   }
 }
 
-async function handleToolHook(tool: unknown, container: any, agent?: string) {
+async function handleToolHook(tool: unknown, container: any) {
   if (!container || typeof container !== "object") return;
-  const rewritten = await tryRewriteCommand(String(tool ?? ""), container.command, agent);
+  const rewritten = await tryRewriteCommand(String(tool ?? ""), container.command);
   if (rewritten) container.command = rewritten;
 }
 
@@ -183,7 +178,7 @@ const DeneOpenCodePlugin = {
       appendDeneDirToPath(e.env, deneDir);
     });
     await ctx?.tool?.hook?.("execute.before", (e: any) =>
-      handleToolHook(e?.tool, e?.input, typeof e?.agent === "string" ? e.agent : undefined)
+      handleToolHook(e?.tool, e?.input)
     );
   },
 

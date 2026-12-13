@@ -19,7 +19,9 @@ pub mod opencode;
 
 use std::path::{Path, PathBuf};
 
-use crate::agent::instructions::{append_snippet, is_effectively_empty, remove_snippet};
+use crate::agent::instructions::{
+    append_snippet, contains_snippet, is_effectively_empty, remove_snippet,
+};
 use crate::cli::InitArgs;
 use crate::runner::{current_workspace, report_error};
 use crate::ui;
@@ -31,15 +33,6 @@ pub enum Agent {
     Copilot,
     Cursor,
     OpenCode,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum HookKind {
-    ClaudeSettings,
-    CodexHooks,
-    CopilotFile,
-    CursorHooks,
-    OpenCodePlugin,
 }
 
 /// Everything path resolution needs, gathered once in `run`.
@@ -73,16 +66,6 @@ impl Agent {
         ]
     }
 
-    fn hook_kind(&self) -> HookKind {
-        match self {
-            Agent::Claude => HookKind::ClaudeSettings,
-            Agent::Codex => HookKind::CodexHooks,
-            Agent::Copilot => HookKind::CopilotFile,
-            Agent::Cursor => HookKind::CursorHooks,
-            Agent::OpenCode => HookKind::OpenCodePlugin,
-        }
-    }
-
     fn instructions_path(&self, ctx: &Ctx) -> Result<PathBuf, String> {
         match self {
             Agent::Claude => {
@@ -113,13 +96,13 @@ impl Agent {
                     )?;
                     Ok(base.join("copilot-instructions.md"))
                 } else {
-                    Ok(ctx.cwd.join(".github/muse-instructions.md"))
+                    Ok(ctx.cwd.join(".github/copilot-instructions.md"))
                 }
             }
             Agent::Cursor => {
                 if ctx.global {
                     Err(
-                        "cursor instructions are project-scoped; use --hook for a global hook"
+                        "cursor instructions are project-scoped (use --hook for a global hook)"
                             .to_string(),
                     )
                 } else {
@@ -139,14 +122,12 @@ impl Agent {
     }
 
     fn resolve_hook_path(&self, ctx: &Ctx) -> Result<PathBuf, String> {
-        match self.hook_kind() {
-            HookKind::ClaudeSettings => {
-                claude::settings_path(ctx.global, &ctx.cwd, ctx.home.as_deref())
-            }
-            HookKind::CodexHooks => codex::hooks_path(ctx),
-            HookKind::CopilotFile => copilot::hook_path(ctx),
-            HookKind::CursorHooks => cursor::hooks_path(ctx),
-            HookKind::OpenCodePlugin => opencode::plugin_path(
+        match self {
+            Agent::Claude => claude::settings_path(ctx.global, &ctx.cwd, ctx.home.as_deref()),
+            Agent::Codex => codex::hooks_path(ctx),
+            Agent::Copilot => copilot::hook_path(ctx),
+            Agent::Cursor => cursor::hooks_path(ctx),
+            Agent::OpenCode => opencode::plugin_path(
                 ctx.global,
                 &ctx.cwd,
                 ctx.home.as_deref(),
@@ -170,7 +151,7 @@ fn show_one(agent: Agent, ctx: &Ctx) {
     match agent.instructions_path(ctx) {
         Ok(path) => {
             let installed = std::fs::read_to_string(&path)
-                .map(|c| c.contains(instructions::MARKER_START))
+                .map(|c| contains_snippet(agent, &c))
                 .unwrap_or(false);
             println!(
                 "{}: {} ({})",
@@ -182,43 +163,46 @@ fn show_one(agent: Agent, ctx: &Ctx) {
                 },
                 path.display()
             );
-            let hook = agent
-                .resolve_hook_path(ctx)
-                .map(|path| match agent.hook_kind() {
-                    HookKind::ClaudeSettings => claude::hook_present_in_file(&path),
-                    HookKind::CodexHooks => codex::hook_present(&path),
-                    HookKind::CopilotFile => copilot::hook_present(&path),
-                    HookKind::CursorHooks => cursor::hook_present(&path),
-                    HookKind::OpenCodePlugin => opencode::plugin_hook_present(&path),
-                })
-                .unwrap_or(false);
-            println!(
-                "  hook: {}",
-                if hook { "installed" } else { "not installed" }
-            );
         }
         Err(m) => println!("{}: unavailable ({m})", agent.name()),
     }
+    // Hook state is reported independently: Cursor has no global
+    // instructions file, but its global hook still shows here.
+    let hook = agent
+        .resolve_hook_path(ctx)
+        .map(|path| match agent {
+            Agent::Claude => claude::hook_present_in_file(&path),
+            Agent::Codex => codex::hook_present(&path),
+            Agent::Copilot => copilot::hook_present(&path),
+            Agent::Cursor => cursor::hook_present(&path),
+            Agent::OpenCode => opencode::plugin_hook_present(&path),
+        })
+        .unwrap_or(false);
+    println!(
+        "  hook: {}",
+        if hook { "installed" } else { "not installed" }
+    );
 }
 
-fn run_hook_step(agent: Agent, args: &InitArgs, hook_path: Option<&Path>) -> i32 {
-    if !args.hook && !args.uninstall {
-        return 0;
-    }
+/// Symlink guard root for project-scoped writes; global installs
+/// (user dotfiles, legitimately symlinked) pass no guard.
+fn guard_root(ctx: &Ctx) -> Option<&Path> {
+    if ctx.global { None } else { Some(&ctx.cwd) }
+}
+
+fn run_hook_step(agent: Agent, args: &InitArgs, ctx: &Ctx, hook_path: Option<&Path>) -> i32 {
     let path = hook_path.expect("resolved above when hook involved");
-    match agent.hook_kind() {
-        HookKind::ClaudeSettings => {
+    match agent {
+        Agent::Claude => {
             if args.uninstall {
-                claude::remove_hook(path);
-                0
+                claude::remove_hook(path)
             } else {
                 claude::install_hook(path, args.global)
             }
         }
-        HookKind::CodexHooks => {
+        Agent::Codex => {
             if args.uninstall {
-                codex::remove_hook(path);
-                0
+                codex::remove_hook(path, guard_root(ctx))
             } else {
                 codex::install_hook(
                     path,
@@ -226,31 +210,50 @@ fn run_hook_step(agent: Agent, args: &InitArgs, hook_path: Option<&Path>) -> i32
                         "{} hook codex",
                         files::shell_word(&hook_command(args.global))
                     ),
+                    guard_root(ctx),
                 )
             }
         }
-        HookKind::CopilotFile => {
+        Agent::Copilot => {
             if args.uninstall {
-                copilot::remove_hook(path)
+                copilot::remove_hook(path, guard_root(ctx))
             } else {
-                copilot::install_hook(path, &hook_command(args.global))
+                copilot::install_hook(path, &hook_command(args.global), guard_root(ctx))
             }
         }
-        HookKind::CursorHooks => {
+        Agent::Cursor => {
             if args.uninstall {
-                cursor::remove_hook(path);
-                0
+                cursor::remove_hook(path, guard_root(ctx))
             } else {
-                cursor::install_hook(path, &hook_command(args.global))
+                cursor::install_hook(path, &hook_command(args.global), guard_root(ctx))
             }
         }
-        HookKind::OpenCodePlugin => {
+        Agent::OpenCode => {
             if args.uninstall {
                 opencode::uninstall(path)
             } else {
-                opencode::install(path)
+                opencode::install(path, guard_root(ctx))
             }
         }
+    }
+}
+
+/// Older versions installed Copilot project instructions at
+/// `.github/muse-instructions.md`, which Copilot CLI never reads.
+/// On uninstall, strip our block from that legacy file too.
+fn clean_legacy_copilot(ctx: &Ctx) {
+    let legacy = ctx.cwd.join(".github/muse-instructions.md");
+    let Ok((content, existed)) = files::read_existing(&legacy) else {
+        return;
+    };
+    if !existed || !contains_snippet(Agent::Copilot, &content) {
+        return;
+    }
+    let new = remove_snippet(&content, Agent::Copilot);
+    if new.trim().is_empty() {
+        let _ = std::fs::remove_file(&legacy);
+    } else if !files::symlinked_below(&legacy, &ctx.cwd) {
+        let _ = files::write_text_file(&legacy, &new);
     }
 }
 
@@ -265,24 +268,68 @@ fn install_or_remove(agent: Agent, args: &InitArgs, ctx: &Ctx) -> i32 {
     } else {
         None
     };
+    let instructions = agent.instructions_path(ctx);
 
-    let path = match agent.instructions_path(ctx) {
+    // Install the hook before the instructions: a hook failure
+    // (old OpenCode, modified managed file, symlinked path) then
+    // leaves nothing behind, and a later instruction failure is
+    // fixed by simply re-running (both steps are idempotent).
+    if args.hook && !args.uninstall {
+        if let Ok(p) = &instructions
+            && let Some(root) = guard_root(ctx)
+            && files::symlinked_below(p, root)
+        {
+            return report_error(
+                "init",
+                false,
+                1,
+                format!(
+                    "refusing to write instructions through a symlinked {}",
+                    p.display()
+                ),
+            );
+        }
+        let code = run_hook_step(agent, args, ctx, hook_path.as_deref());
+        if code != 0 {
+            return code;
+        }
+    }
+
+    let path = match instructions {
         Ok(p) => p,
-        // Cursor has no global instructions file; a global hook-only
-        // install still proceeds to the hook step below.
+        // Cursor has no global instructions file; a global install
+        // is hook-only (already done above when --hook was passed).
         Err(m) if agent == Agent::Cursor && ctx.global && (args.hook || args.uninstall) => {
-            println!("dene: Cursor instructions are project-scoped; {m}");
-            return run_hook_step(agent, args, hook_path.as_deref());
+            println!("dene: {m}");
+            return if args.hook {
+                0
+            } else {
+                run_hook_step(agent, args, ctx, hook_path.as_deref())
+            };
         }
         Err(m) => return report_error("init", false, 1, m),
     };
+    if !args.uninstall
+        && let Some(root) = guard_root(ctx)
+        && files::symlinked_below(&path, root)
+    {
+        return report_error(
+            "init",
+            false,
+            1,
+            format!(
+                "refusing to write instructions through a symlinked {}",
+                path.display()
+            ),
+        );
+    }
     let (existing, existed) = match files::read_existing(&path) {
         Ok(v) => v,
         Err(m) => return report_error("init", false, 1, m),
     };
 
     if args.uninstall {
-        let new = remove_snippet(&existing);
+        let new = remove_snippet(&existing, agent);
         if !existed {
             println!(
                 "dene: no {} instructions found at {}",
@@ -297,6 +344,12 @@ fn install_or_remove(agent: Agent, args: &InitArgs, ctx: &Ctx) -> i32 {
                 agent.name(),
                 path.display()
             );
+        } else if guard_root(ctx).is_some_and(|root| files::symlinked_below(&path, root)) {
+            println!(
+                "dene: {} is a symlink; leaving {} instructions in place",
+                path.display(),
+                agent.name()
+            );
         } else {
             if let Err(m) = files::write_text_file(&path, &new) {
                 return report_error("init", false, 1, m);
@@ -308,15 +361,18 @@ fn install_or_remove(agent: Agent, args: &InitArgs, ctx: &Ctx) -> i32 {
                 path.display()
             );
         }
-        return run_hook_step(agent, args, hook_path.as_deref());
+        if agent == Agent::Copilot && !ctx.global {
+            clean_legacy_copilot(ctx);
+        }
+        return run_hook_step(agent, args, ctx, hook_path.as_deref());
     }
 
-    let base = if agent == Agent::Cursor && !existed {
+    let base = if agent == Agent::Cursor && (!existed || existing.trim().is_empty()) {
         instructions::CURSOR_FRONTMATTER.to_string()
     } else {
         existing.clone()
     };
-    let new = append_snippet(&base);
+    let new = append_snippet(&base, agent);
     if existed && new == existing {
         println!(
             "dene: {} instructions already installed in {}",
@@ -334,7 +390,7 @@ fn install_or_remove(agent: Agent, args: &InitArgs, ctx: &Ctx) -> i32 {
             path.display()
         );
     }
-    run_hook_step(agent, args, hook_path.as_deref())
+    0
 }
 
 pub fn run(args: InitArgs) -> i32 {
@@ -435,7 +491,7 @@ mod tests {
         );
         assert_eq!(
             Agent::Copilot.instructions_path(&cc).unwrap(),
-            Path::new("/work/proj/.github/muse-instructions.md")
+            Path::new("/work/proj/.github/copilot-instructions.md")
         );
         assert_eq!(
             Agent::Copilot.instructions_path(&cg).unwrap(),

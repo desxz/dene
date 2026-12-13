@@ -144,43 +144,66 @@ works too), and a single quoted shell snippet is executed via `sh -c`:
 
 Install dene into your coding agent the way rtk does — one init
 command per agent, idempotent and reversible. Every agent gets the
-same marked instructions block; agents that support command hooks
-additionally get transparent rewriting (opt-in with `--hook`):
+same marked instructions block and, with `--hook`, a transparent
+command hook. All hook decisions live in the binary
+(`dene hook <agent>`); each agent module only adapts that host's
+config files:
 
-| Agent | Install | You get |
-|---|---|---|
-| Claude Code | `dene init --claude [--global] [--hook]` | Instructions in `CLAUDE.md` (or `~/.claude/CLAUDE.md`); with `--hook`, a PreToolUse Bash hook in `settings.json` |
-| OpenCode | `dene init --opencode [--global] [--hook]` | Instructions in `AGENTS.md`; with `--hook`, the TypeScript plugin (`.opencode/plugins/dene.ts`, global: `$XDG_CONFIG_HOME/opencode/plugins/dene.ts` or `~/.config/opencode/plugins/dene.ts`) |
-| Codex | `dene init --codex [--global]` | Instructions in `AGENTS.md` (or `~/.codex/AGENTS.md`) |
-| Copilot | `dene init --copilot` | Instructions in `.github/muse-instructions.md` |
-| Cursor | `dene init --cursor` | Instructions in `.cursor/rules/dene.mdc` |
+| Agent | Install | Instructions | With `--hook` |
+|---|---|---|---|
+| Claude Code | `dene init --claude [--global] [--hook]` | `CLAUDE.md` (global: `~/.claude/CLAUDE.md`) | PreToolUse Bash hook in `.claude/settings.json` (global: `~/.claude/settings.json`, absolute binary path) |
+| Codex | `dene init --codex [--global] [--hook]` | `AGENTS.md` (global: `$CODEX_HOME/AGENTS.md` or `~/.codex/AGENTS.md`) | PreToolUse hook in `.codex/hooks.json` (global: `$CODEX_HOME/hooks.json`) |
+| Copilot | `dene init --copilot [--global] [--hook]` | `.github/copilot-instructions.md` (global: `$COPILOT_HOME/copilot-instructions.md` or `~/.copilot/copilot-instructions.md`) | Managed hook file `.github/hooks/dene.json` (global: `$COPILOT_HOME/hooks/dene.json`) |
+| Cursor | `dene init --cursor [--global] [--hook]` | `.cursor/rules/dene.mdc` (project only) | `preToolUse` hook in `.cursor/hooks.json` (global: `~/.cursor/hooks.json`, hook-only) |
+| OpenCode | `dene init --opencode [--global] [--hook]` | `AGENTS.md` (global: `$XDG_CONFIG_HOME/opencode/AGENTS.md` or `~/.config/opencode/AGENTS.md`) | TypeScript plugin `.opencode/plugins/dene.ts` (global: config-dir `plugins/`) |
 
 ```sh
 dene init --show              # what's installed where
 dene init --claude --uninstall
 ```
 
-Hook behavior (Claude Code and OpenCode alike):
+Hook behavior (all five agents):
 
-- *Mutating* Bash commands — build/test runners, formatters,
+- *Mutating* shell commands — build/test runners, formatters,
   `rm`/`mv`/`cp`, in-place edits, file redirects — are rewritten to
   run inside a snapshot (`DENE_QUIET=1 dene run --apply -- sh -c '...'`):
   success applies the diff, failure rolls back with the exit code
-  preserved, and dene adds no output of its own. Rewritten Claude
-  commands ask for approval showing the modified command; OpenCode
-  judges the rewritten command with its own permission rules.
-- Read-only commands, `git` (dene never diffs `.git` — a wrapped
-  commit would be lost), unknown verbs and anything the hook cannot
-  parse pass through unchanged. The hook never blocks a call and
-  fails open on any error. Opt out per command with
-  `DENE_NO_HOOK=1 <command>`.
-- Before writing `settings.json`, init backs up the previous file to
-  `settings.json.bak` and preserves all existing content. Reinstalling
-  from a different dene path replaces the old registration instead of
-  duplicating it; uninstall removes the instructions block and the
-  hook entry, leaving everything else untouched. Project-scoped Claude
-  installs register the bare `dene` command (portable in repos);
-  `--global` installs use the absolute binary path.
+  preserved, and dene adds no output of its own. Read-only commands,
+  `git` (dene never diffs `.git` — a wrapped commit would be lost),
+  unknown verbs, commands with outside-workspace effects
+  (`terraform`, `dd`, `install`, …) and anything the hook cannot
+  parse pass through unchanged; the hook never blocks a call and
+  fails open on any error.
+- Approval differs per host: Claude shows the rewritten command for
+  approval (`ask`); OpenCode judges it with its own permission
+  rules; Copilot substitutes the rewritten arguments and lets its
+  normal permission flow judge them. Codex and Cursor have no
+  working `ask` on this path, so their hooks answer `allow` with the
+  rewritten command — installing `--hook` there is explicit opt-in
+  to auto-approval of wrapped commands. Dene still only protects
+  files inside the workspace snapshot; effects outside it (absolute
+  paths, network, system state) are not rolled back.
+- Opt out per command with a `DENE_NO_HOOK=1` prefix, or for a whole
+  session by exporting `DENE_NO_HOOK=1`.
+- Before writing a settings file, init backs up the previous file
+  to `<file>.bak` (never through a symlinked backup) and preserves
+  all existing content. Reinstalling from a different dene path
+  replaces the old hook registration instead of duplicating it or
+  refusing to update; uninstall removes only dene's instructions
+  block and hook entries, leaving everything else (including other
+  hooks sharing the same file) untouched. Project-scoped installs
+  register the bare `dene` command (portable in repos); `--global`
+  installs use the absolute binary path.
+- Codex requires hook trust: run `/hooks` in Codex once after
+  installing (and again if the binary path changes) or the hook
+  silently never runs.
+- Claude headless (`-p`) cannot answer approval prompts, so an
+  `ask` there denies the call. Set `DENE_HOOK_ALLOW=1` for
+  unattended runs to auto-approve rewritten commands instead.
+- If a hook install fails (too-old OpenCode, a modified managed
+  file, a symlinked config path), init reports the error and
+  writes nothing — no half-installed state. Project-scoped writes
+  refuse symlinked paths; global dotfiles may be symlinks.
 
 The OpenCode plugin is a thin TypeScript shim (both the 1.x
 `tool.execute.before` and 2.x `execute.before` entrypoints); all
@@ -274,8 +297,8 @@ expressions (e.g. `github.*`) are passed through literally.
 `dene init` installs agent integrations (see
 [Agent integration](#agent-integration)); `dene hook <agent>` is the
 entry point those integrations call — you never run it by hand.
-`dene hook claude` speaks the Claude Code PreToolUse JSON protocol on
-stdin/stdout; `dene hook opencode [--agent <name>] <command>` answers
+`dene hook claude|codex|copilot|cursor` speaks each host's PreToolUse
+JSON protocol on stdin/stdout; `dene hook opencode <command>` answers
 `{"command": "..."}` or `{}` on stdout for the OpenCode plugin.
 
 ### Exit codes
@@ -371,7 +394,8 @@ still read.
 | `DENE_NO_OVERLAY=1` | Linux: skip the OverlayFS attempt (copy instead). `SNAP_NO_OVERLAY` is also honored. |
 | `DENE_ALLOW_EXTERNAL_SYMLINKS=1` | Keep workspace symlinks that point outside the tree verbatim in sandboxes (see Limitations). |
 | `DENE_QUIET=1` | Suppress dene's own summary lines (used by the agent hooks so only the command's output reaches the agent). |
-| `DENE_NO_HOOK=1` | Per-command hook opt-out: prefix a command with it and the Claude hook leaves it unwrapped. |
+| `DENE_NO_HOOK=1` | Hook opt-out: prefix a command with it to leave that command unwrapped, or export it to disable hooks for the whole agent session. |
+| `DENE_HOOK_ALLOW=1` | Claude Code headless (`-p`): auto-approve rewritten commands instead of `ask` (which nothing can answer there and which denies the call). |
 | `CARGO_TARGET_DIR` | Respected as-is; dene only fills it in when unset (shared `target/` with bypass, sandbox-local without). |
 | `SHELL` | Shell opened by `ci` recovery / `--step` (`s` command). |
 | `TMPDIR` | Sandbox root (`$TMPDIR/dene_workspaces`, mode 0700). Keep it on the same filesystem as your workspace for CoW speed. |
@@ -472,7 +496,8 @@ or use a reflink-capable filesystem.
 
 **Can coding agents use it?**
 Yes — that's a primary use case: `dene init --claude` (or
-`--opencode`) wires it into Claude Code/OpenCode with a hook, and
+`--codex`, `--copilot`, `--cursor`, `--opencode`) wires it into that
+agent with instructions and, with `--hook`, a transparent hook; and
 the `--json` reports (see [JSON output](#json-output)) are built for
 agents consuming them directly.
 
@@ -501,7 +526,7 @@ Project layout:
 
 ```
 src/
-  agent/        dene init + agent hooks (Claude Code, OpenCode)
+  agent/        dene init + agent hooks (all five agents)
   backend/      snapshot engines: APFS clonefile, Linux reflink/overlay, copy
   runner/       run / hammer / ci engines (ci split into parse / condition / engine)
   diff_engine   tree diffing + atomic apply

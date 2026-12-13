@@ -27,7 +27,7 @@ pub enum Commands {
     Ci(CiArgs),
     /// Install dene into an AI coding agent (Claude Code, Codex, ...)
     Init(InitArgs),
-    /// Agent hook entry point (invoked by Claude Code settings, not by hand)
+    /// Agent hook entry point (invoked by agent hook settings, not by hand)
     Hook(HookArgs),
 }
 
@@ -113,22 +113,22 @@ pub struct InitArgs {
     /// OpenAI Codex: AGENTS.md instructions
     #[arg(long = "codex")]
     pub codex: bool,
-    /// GitHub Copilot: .github/muse-instructions.md (project only)
+    /// GitHub Copilot: .github/copilot-instructions.md (+ ~/.copilot when --global)
     #[arg(long = "copilot")]
     pub copilot: bool,
-    /// Cursor: .cursor/rules/dene.mdc (project only)
+    /// Cursor: .cursor/rules/dene.mdc (project only; --global installs the hook only)
     #[arg(long = "cursor")]
     pub cursor: bool,
-    /// OpenCode: TypeScript plugin in .opencode/plugins (or the OpenCode config dir with --global)
+    /// OpenCode: AGENTS.md instructions (+ TypeScript plugin in .opencode/plugins with --hook)
     #[arg(long = "opencode")]
     pub opencode: bool,
-    /// Install at user level (~/.claude, ~/.codex) instead of the project
+    /// Install at user level instead of the project (all agents; Cursor hook-only)
     #[arg(short = 'g', long = "global")]
     pub global: bool,
-    /// Claude Code only: also register the PreToolUse Bash hook in settings.json
+    /// Also register the transparent command hook for the selected agent(s)
     #[arg(long = "hook")]
     pub hook: bool,
-    /// Remove a previous install (instructions block and, for Claude, the hook)
+    /// Remove a previous install (instructions block and hook, where installed)
     #[arg(long = "uninstall")]
     pub uninstall: bool,
     /// Print install status for the selected agents and exit
@@ -138,11 +138,8 @@ pub struct InitArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct HookArgs {
-    /// Agent name whose hook protocol to serve (claude, opencode)
+    /// Agent name whose hook protocol to serve (claude, codex, copilot, cursor, opencode)
     pub agent: String,
-    /// OpenCode mode: the agent name reported by the executing tool
-    #[arg(long = "agent", value_name = "NAME")]
-    pub agent_name: Option<String>,
     /// OpenCode mode: the command to judge (single argv element)
     pub command: Vec<String>,
 }

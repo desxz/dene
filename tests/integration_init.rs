@@ -10,7 +10,7 @@ fn init_claude_project_installs_and_is_idempotent() {
     let out = p.dene(&["init", "--claude"], "");
     assert!(out.status.success(), "{}", combined(&out));
     let first = fs::read_to_string(p.dir.join("CLAUDE.md")).unwrap();
-    assert!(first.contains("<!-- dene:agent -->"), "{first}");
+    assert!(first.contains("<!-- dene:agent:claude -->"), "{first}");
 
     let out = p.dene(&["init", "--claude"], "");
     assert!(out.status.success(), "{}", combined(&out));
@@ -188,16 +188,16 @@ fn init_all_agent_targets() {
     assert!(
         fs::read_to_string(p.dir.join("AGENTS.md"))
             .unwrap()
-            .contains("<!-- dene:agent -->")
+            .contains("<!-- dene:agent:codex -->")
     );
     assert!(
-        fs::read_to_string(p.dir.join(".github/muse-instructions.md"))
+        fs::read_to_string(p.dir.join(".github/copilot-instructions.md"))
             .unwrap()
             .contains("dene run --apply")
     );
     let cursor = fs::read_to_string(p.dir.join(".cursor/rules/dene.mdc")).unwrap();
     assert!(cursor.starts_with("---\ndescription:"));
-    assert!(cursor.contains("<!-- dene:agent -->"));
+    assert!(cursor.contains("<!-- dene:agent:cursor -->"));
 
     // Uninstall cursor: file had only our block + frontmatter -> deleted.
     let out = p.dene(&["init", "--cursor", "--uninstall"], "");
@@ -560,6 +560,8 @@ fn init_opencode_rejects_too_old_version() {
     assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
     assert!(combined(&out).contains("1.18.29"), "{}", combined(&out));
     assert!(!p.dir.join(".opencode/plugins/dene.ts").exists());
+    // Hook failure happens before instructions are written.
+    assert!(!p.dir.join("AGENTS.md").exists());
 }
 
 #[cfg(unix)]
@@ -696,7 +698,7 @@ fn init_show_opencode_unavailable_without_home() {
 fn hook_opencode_argv_mode() {
     let p = Proj::new("hook-opencode");
     // Mutating command -> rewritten answer.
-    let out = p.dene(&["hook", "opencode", "--agent", "build", "cargo test"], "");
+    let out = p.dene(&["hook", "opencode", "cargo test"], "");
     assert!(out.status.success(), "{}", combined(&out));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(
@@ -853,6 +855,7 @@ fn init_codex_refuses_symlinked_hooks_file() {
     assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
     assert!(combined(&out).contains("symlinked"), "{}", combined(&out));
     assert_eq!(fs::read_to_string(&victim).unwrap(), "{}\n");
+    assert!(!p.dir.join("AGENTS.md").exists());
 }
 
 #[test]
@@ -864,11 +867,14 @@ fn init_copilot_hook_project_and_global() {
         serde_json::from_str(&fs::read_to_string(p.dir.join(".github/hooks/dene.json")).unwrap())
             .unwrap();
     assert_eq!(hooks["version"], 1);
-    assert_eq!(hooks["hooks"]["preToolUse"][0]["exec"], "dene");
-    assert_eq!(
-        hooks["hooks"]["preToolUse"][0]["args"],
-        serde_json::json!(["hook", "copilot"])
-    );
+    let entry = &hooks["hooks"]["preToolUse"][0];
+    // Fail-open shell wrapper: if dene is missing the hook exits 0
+    // instead of failing closed and denying every Bash call.
+    let cmd = entry["command"].as_str().unwrap();
+    assert!(cmd.contains("exec dene hook copilot"), "{cmd}");
+    assert!(cmd.contains("|| exit 0"), "{cmd}");
+    assert_eq!(entry["matcher"], "bash|run_in_terminal");
+    assert!(entry.get("exec").is_none());
 
     let out = p.dene(&["init", "--copilot", "--uninstall"], "");
     assert!(out.status.success(), "{}", combined(&out));
@@ -888,8 +894,9 @@ fn init_copilot_hook_project_and_global() {
     let hooks: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(home.join(".copilot/hooks/dene.json")).unwrap())
             .unwrap();
-    let exec = hooks["hooks"]["preToolUse"][0]["exec"].as_str().unwrap();
-    assert!(exec.starts_with('/'), "global exec is absolute: {exec}");
+    let cmd = hooks["hooks"]["preToolUse"][0]["command"].as_str().unwrap();
+    assert!(cmd.contains("exec /"), "global command is absolute: {cmd}");
+    assert!(cmd.contains(" hook copilot"), "{cmd}");
 }
 
 #[test]
@@ -959,6 +966,12 @@ fn init_cursor_global_hook_only() {
         "",
     );
     assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(
+        combined(&out).matches("project-scoped").count(),
+        1,
+        "{}",
+        combined(&out)
+    );
     let hooks: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(home.join(".cursor/hooks.json")).unwrap())
             .unwrap();
@@ -971,6 +984,27 @@ fn init_cursor_global_hook_only() {
     );
     // No instructions file is written at global scope for Cursor.
     assert!(!home.join(".cursor/rules/dene.mdc").exists());
+    // --show still reports the global hook state.
+    let out = dene_env(
+        &p,
+        &["init", "--show", "--global", "--cursor"],
+        &[("HOME", &home_s)],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("hook: installed"),
+        "{}",
+        combined(&out)
+    );
+    // Global uninstall removes the hook (no instructions involved).
+    let out = dene_env(
+        &p,
+        &["init", "--cursor", "--global", "--uninstall"],
+        &[("HOME", &home_s)],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
 }
 
 #[test]
@@ -997,6 +1031,7 @@ fn hook_codex_copilot_cursor_protocols() {
         r#"{"toolName": "bash", "toolArgs": {"command": "cargo test", "description": "d"}}"#,
     );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v.get("permissionDecision").is_none(), "{v}");
     assert_eq!(v["modifiedArgs"]["description"], "d");
     assert!(
         v["modifiedArgs"]["command"]
@@ -1160,14 +1195,16 @@ fn init_copilot_hook_error_paths() {
     let out = p.dene(&["init", "--copilot", "--uninstall"], "");
     assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
 
-    // Valid JSON but not ours: uninstall leaves it in place.
+    // Valid JSON but not ours: install refuses, uninstall leaves it.
     let p = Proj::new("init-copilot-notours");
     fs::create_dir_all(p.dir.join(".github/hooks")).unwrap();
     fs::write(
         p.dir.join(".github/hooks/dene.json"),
-        "{\"version\": 1, \"hooks\": {}}\n",
+        "{\"version\": 1, \"hooks\": {\"preToolUse\": [{\"type\": \"command\", \"exec\": \"echo\"}]}}\n",
     )
     .unwrap();
+    let out = p.dene(&["init", "--copilot", "--hook"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
     let out = p.dene(&["init", "--copilot", "--uninstall"], "");
     assert!(out.status.success(), "{}", combined(&out));
     assert!(p.dir.join(".github/hooks/dene.json").exists());
@@ -1338,4 +1375,451 @@ fn init_copilot_show_and_nonarray_uninstall() {
     let out = p.dene(&["init", "--copilot", "--uninstall"], "");
     assert!(out.status.success(), "{}", combined(&out));
     assert!(p.dir.join(".github/hooks/dene.json").exists());
+    let out = p.dene(&["init", "--copilot", "--hook"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+}
+
+#[test]
+fn hook_env_switches_and_unknown_agent() {
+    let p = Proj::new("hook-env");
+    let bash = r#"{"tool_name": "Bash", "tool_input": {"command": "cargo test"}}"#;
+    // Session-wide opt-out: env DENE_NO_HOOK=1 disables every agent.
+    let out = dene_env(&p, &["hook", "claude"], &[("DENE_NO_HOOK", "1")], bash);
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(out.stdout.is_empty(), "{}", combined(&out));
+    let out = dene_env(
+        &p,
+        &["hook", "opencode", "cargo test"],
+        &[("DENE_NO_HOOK", "1")],
+        "",
+    );
+    assert_eq!(out.stdout, b"{}\n", "{}", combined(&out));
+    // Headless Claude (-p) escape hatch: explicit allow instead of ask.
+    let out = dene_env(&p, &["hook", "claude"], &[("DENE_HOOK_ALLOW", "1")], bash);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
+    // Unknown agent is a usage error, never a silent Claude fallback.
+    let out = p.dene(&["hook", "bogus"], bash);
+    assert_eq!(out.status.code(), Some(2), "{}", combined(&out));
+    assert!(out.stdout.is_empty(), "{}", combined(&out));
+}
+
+#[test]
+fn hook_oversized_stdin_passes_through() {
+    let p = Proj::new("hook-bigstdin");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_dene"));
+    cmd.args(["hook", "claude"])
+        .current_dir(&p.dir)
+        .env("TMPDIR", &p.tmpdir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let payload = format!(
+        r#"{{"tool_name": "Bash", "tool_input": {{"command": "cargo test", "pad": "{}"}}}}"#,
+        "x".repeat(1_100_000)
+    );
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        let _ = stdin.write_all(payload.as_bytes());
+    });
+    let out = child.wait_with_output().unwrap();
+    let _ = writer.join();
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(out.stdout.is_empty(), "{}", combined(&out));
+}
+
+#[test]
+fn init_copilot_cleans_legacy_instructions_path() {
+    let p = Proj::new("init-copilot-legacy");
+    // Pre-fix installs wrote the (unread-by-Copilot-CLI) legacy path.
+    p.write(
+        ".github/muse-instructions.md",
+        "# Mine\n\n<!-- dene:agent -->\nlegacy block\n<!-- /dene:agent -->\n",
+    );
+    let out = p.dene(&["init", "--copilot", "--uninstall"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    let legacy = fs::read_to_string(p.dir.join(".github/muse-instructions.md")).unwrap();
+    assert!(!legacy.contains("dene:agent"), "{legacy}");
+    assert!(legacy.contains("# Mine"), "{legacy}");
+
+    // Only our legacy block left: the file is deleted outright.
+    p.write(
+        ".github/muse-instructions.md",
+        "<!-- dene:agent -->\nlegacy block\n<!-- /dene:agent -->\n",
+    );
+    let out = p.dene(&["init", "--copilot", "--uninstall"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(!p.dir.join(".github/muse-instructions.md").exists());
+
+    // Absent legacy file, and one without our block: both no-ops.
+    let out = p.dene(&["init", "--copilot", "--uninstall"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    p.write(".github/muse-instructions.md", "# Only mine\n");
+    let out = p.dene(&["init", "--copilot", "--uninstall"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(
+        fs::read_to_string(p.dir.join(".github/muse-instructions.md")).unwrap(),
+        "# Only mine\n"
+    );
+}
+
+#[test]
+fn init_cursor_empty_existing_file_gets_frontmatter() {
+    let p = Proj::new("init-cursor-empty");
+    fs::create_dir_all(p.dir.join(".cursor/rules")).unwrap();
+    fs::write(p.dir.join(".cursor/rules/dene.mdc"), "").unwrap();
+    let out = p.dene(&["init", "--cursor"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    let rule = fs::read_to_string(p.dir.join(".cursor/rules/dene.mdc")).unwrap();
+    assert!(rule.starts_with("---\ndescription:"), "{rule}");
+}
+
+#[test]
+fn init_shared_agents_md_uninstalls_independently() {
+    let p = Proj::new("init-shared-agents");
+    let out = p.dene(&["init", "--codex", "--opencode"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    let agents = fs::read_to_string(p.dir.join("AGENTS.md")).unwrap();
+    assert!(agents.contains("<!-- dene:agent:codex -->"), "{agents}");
+    assert!(agents.contains("<!-- dene:agent:opencode -->"), "{agents}");
+
+    let out = p.dene(&["init", "--codex", "--uninstall"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    let agents = fs::read_to_string(p.dir.join("AGENTS.md")).unwrap();
+    assert!(!agents.contains("dene:agent:codex"), "{agents}");
+    assert!(agents.contains("<!-- dene:agent:opencode -->"), "{agents}");
+
+    let out = p.dene(&["init", "--opencode", "--uninstall"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(!p.dir.join("AGENTS.md").exists());
+}
+
+#[test]
+fn init_codex_replaces_stale_hook_path() {
+    let p = Proj::new("init-codex-stale");
+    fs::create_dir_all(p.dir.join(".codex")).unwrap();
+    fs::write(
+        p.dir.join(".codex/hooks.json"),
+        "{\"hooks\": {\"PreToolUse\": [{\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"/old/dene hook codex\"}]}]}}\n",
+    )
+    .unwrap();
+    let out = p.dene(&["init", "--codex", "--hook"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    let hooks: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(p.dir.join(".codex/hooks.json")).unwrap())
+            .unwrap();
+    let arr = hooks["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["hooks"][0]["command"], "dene hook codex");
+    assert!(combined(&out).contains("/hooks"), "{}", combined(&out));
+}
+
+#[test]
+fn init_copilot_updates_stale_hook_file() {
+    let p = Proj::new("init-copilot-stale");
+    fs::create_dir_all(p.dir.join(".github/hooks")).unwrap();
+    // Old shipped format (exec form) pointing at a previous binary.
+    fs::write(
+        p.dir.join(".github/hooks/dene.json"),
+        "{\"version\": 1, \"hooks\": {\"preToolUse\": [{\"type\": \"command\", \"exec\": \"/old/dene\", \"args\": [\"hook\", \"copilot\"]}]}}\n",
+    )
+    .unwrap();
+    let out = p.dene(&["init", "--copilot", "--hook"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    let hooks: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(p.dir.join(".github/hooks/dene.json")).unwrap())
+            .unwrap();
+    let cmd = hooks["hooks"]["preToolUse"][0]["command"].as_str().unwrap();
+    assert!(cmd.contains("exec dene hook copilot"), "{cmd}");
+}
+
+#[test]
+fn init_copilot_uninstall_preserves_user_entries() {
+    let p = Proj::new("init-copilot-preserve");
+    assert!(
+        p.dene(&["init", "--copilot", "--hook"], "")
+            .status
+            .success()
+    );
+    let path = p.dir.join(".github/hooks/dene.json");
+    let mut hooks: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    hooks["hooks"]["preToolUse"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"type": "command", "exec": "echo", "args": ["mine"]}));
+    fs::write(&path, serde_json::to_string_pretty(&hooks).unwrap()).unwrap();
+    let out = p.dene(&["init", "--copilot", "--uninstall"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    let hooks: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let arr = hooks["hooks"]["preToolUse"].as_array().unwrap();
+    assert_eq!(arr.len(), 1, "{hooks}");
+    assert_eq!(arr[0]["exec"], "echo");
+}
+
+#[cfg(unix)]
+#[test]
+fn init_copilot_uninstall_rewrite_failure_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Proj::new("init-copilot-rewrite-ro");
+    assert!(
+        p.dene(&["init", "--copilot", "--hook"], "")
+            .status
+            .success()
+    );
+    let path = p.dir.join(".github/hooks/dene.json");
+    let mut hooks: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    hooks["hooks"]["preToolUse"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"type": "command", "exec": "echo", "args": ["mine"]}));
+    fs::write(&path, serde_json::to_string_pretty(&hooks).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let out = p.dene(&["init", "--copilot", "--uninstall"], "");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("cannot write"),
+        "{}",
+        combined(&out)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn init_project_hook_symlinks_refused() {
+    // Cursor: symlinked hooks.json must not be written through.
+    let p = Proj::new("init-cursor-symlink");
+    let victim = p.tmpdir.join("victim-cursor.json");
+    fs::write(&victim, "{\"version\": 1, \"hooks\": {}}\n").unwrap();
+    fs::create_dir_all(p.dir.join(".cursor")).unwrap();
+    std::os::unix::fs::symlink(&victim, p.dir.join(".cursor/hooks.json")).unwrap();
+    let out = p.dene(&["init", "--cursor", "--hook"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("symlinked"), "{}", combined(&out));
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        "{\"version\": 1, \"hooks\": {}}\n"
+    );
+    assert!(!p.dir.join(".cursor/rules/dene.mdc").exists());
+
+    // Copilot: same guard on the managed hook file.
+    let p = Proj::new("init-copilot-symlink");
+    let victim = p.tmpdir.join("victim-copilot.json");
+    fs::write(&victim, "{}\n").unwrap();
+    fs::create_dir_all(p.dir.join(".github/hooks")).unwrap();
+    std::os::unix::fs::symlink(&victim, p.dir.join(".github/hooks/dene.json")).unwrap();
+    let out = p.dene(&["init", "--copilot", "--hook"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("symlinked"), "{}", combined(&out));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "{}\n");
+    assert!(!p.dir.join(".github/copilot-instructions.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn init_uninstall_readonly_hook_file_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    // Claude settings.
+    let p = Proj::new("init-uninstall-ro-claude");
+    assert!(p.dene(&["init", "--claude", "--hook"], "").status.success());
+    let settings = p.dir.join(".claude/settings.json");
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o444)).unwrap();
+    let out = p.dene(&["init", "--claude", "--uninstall"], "");
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("cannot write"),
+        "{}",
+        combined(&out)
+    );
+
+    // Codex hooks.json.
+    let p = Proj::new("init-uninstall-ro-codex");
+    assert!(p.dene(&["init", "--codex", "--hook"], "").status.success());
+    let hooks = p.dir.join(".codex/hooks.json");
+    fs::set_permissions(&hooks, fs::Permissions::from_mode(0o444)).unwrap();
+    let out = p.dene(&["init", "--codex", "--uninstall"], "");
+    fs::set_permissions(&hooks, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&hooks).unwrap()).unwrap();
+    assert!(
+        v["hooks"]["PreToolUse"].as_array().is_some(),
+        "hook still there: {v}"
+    );
+
+    // Cursor hooks.json.
+    let p = Proj::new("init-uninstall-ro-cursor");
+    assert!(p.dene(&["init", "--cursor", "--hook"], "").status.success());
+    let hooks = p.dir.join(".cursor/hooks.json");
+    fs::set_permissions(&hooks, fs::Permissions::from_mode(0o444)).unwrap();
+    let out = p.dene(&["init", "--cursor", "--uninstall"], "");
+    fs::set_permissions(&hooks, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("cannot write"),
+        "{}",
+        combined(&out)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn init_uninstall_symlinked_instructions_left_alone() {
+    let p = Proj::new("init-symlink-instructions");
+    let victim = p.tmpdir.join("victim-agents.md");
+    fs::write(
+        &victim,
+        "# Mine\n\n<!-- dene:agent:codex -->\nblock\n<!-- /dene:agent:codex -->\n",
+    )
+    .unwrap();
+    fs::create_dir_all(p.dir.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&victim, p.dir.join("AGENTS.md")).unwrap();
+    // With --hook the instructions symlink is refused before the
+    // hook step runs (no .codex/hooks.json is written either).
+    let out = p.dene(&["init", "--codex", "--hook"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(!p.dir.join(".codex/hooks.json").exists());
+    let out = p.dene(&["init", "--codex", "--uninstall"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(combined(&out).contains("symlink"), "{}", combined(&out));
+    assert!(
+        fs::read_to_string(&victim)
+            .unwrap()
+            .contains("dene:agent:codex")
+    );
+    // Install through the symlink is refused outright.
+    let out = p.dene(&["init", "--codex"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("symlinked"), "{}", combined(&out));
+}
+
+#[test]
+fn init_claude_uninstall_without_hook_entry_is_noop() {
+    let p = Proj::new("init-claude-uninstall-nohook");
+    fs::create_dir_all(p.dir.join(".claude")).unwrap();
+    fs::write(
+        p.dir.join(".claude/settings.json"),
+        "{\"model\": \"opus\"}\n",
+    )
+    .unwrap();
+    let out = p.dene(&["init", "--claude", "--uninstall"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(
+        fs::read_to_string(p.dir.join(".claude/settings.json")).unwrap(),
+        "{\"model\": \"opus\"}\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn init_copilot_stale_update_readonly_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Proj::new("init-copilot-stale-ro");
+    fs::create_dir_all(p.dir.join(".github/hooks")).unwrap();
+    let path = p.dir.join(".github/hooks/dene.json");
+    fs::write(
+        &path,
+        "{\"version\": 1, \"hooks\": {\"preToolUse\": [{\"type\": \"command\", \"exec\": \"/old/dene\", \"args\": [\"hook\", \"copilot\"]}]}}\n",
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let out = p.dene(&["init", "--copilot", "--hook"], "");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("cannot write"),
+        "{}",
+        combined(&out)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn init_copilot_uninstall_symlinked_rewrite_left_alone() {
+    let p = Proj::new("init-copilot-symlink-rewrite");
+    assert!(
+        p.dene(&["init", "--copilot", "--hook"], "")
+            .status
+            .success()
+    );
+    let path = p.dir.join(".github/hooks/dene.json");
+    let mut hooks: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    hooks["hooks"]["preToolUse"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"type": "command", "exec": "echo", "args": ["mine"]}));
+    let victim = p.tmpdir.join("victim-copilot-rewrite.json");
+    fs::write(&victim, serde_json::to_string_pretty(&hooks).unwrap()).unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&victim, &path).unwrap();
+    let before = fs::read_to_string(&victim).unwrap();
+    let out = p.dene(&["init", "--copilot", "--uninstall"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(combined(&out).contains("symlink"), "{}", combined(&out));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn init_cursor_uninstall_symlinked_hooks_left_alone() {
+    let p = Proj::new("init-cursor-symlink-uninstall");
+    let victim = p.tmpdir.join("victim-cursor-uninstall.json");
+    fs::write(&victim, "{\"version\": 1, \"hooks\": {}}\n").unwrap();
+    fs::create_dir_all(p.dir.join(".cursor")).unwrap();
+    std::os::unix::fs::symlink(&victim, p.dir.join(".cursor/hooks.json")).unwrap();
+    let out = p.dene(&["init", "--cursor", "--uninstall"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(combined(&out).contains("symlink"), "{}", combined(&out));
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        "{\"version\": 1, \"hooks\": {}}\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn init_opencode_symlinked_plugin_refused() {
+    let p = Proj::new("init-opencode-symlink");
+    let victim = p.tmpdir.join("victim-plugin.ts");
+    fs::write(&victim, "// victim\n").unwrap();
+    fs::create_dir_all(p.dir.join(".opencode/plugins")).unwrap();
+    std::os::unix::fs::symlink(&victim, p.dir.join(".opencode/plugins/dene.ts")).unwrap();
+    let out = p.dene(&["init", "--opencode", "--hook"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("symlinked"), "{}", combined(&out));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "// victim\n");
+    assert!(!p.dir.join("AGENTS.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn init_copilot_uninstall_legacy_symlink_left_alone() {
+    let p = Proj::new("init-copilot-legacy-symlink");
+    let victim = p.tmpdir.join("victim-legacy.md");
+    fs::write(
+        &victim,
+        "# Mine\n\n<!-- dene:agent -->\nblock\n<!-- /dene:agent -->\n",
+    )
+    .unwrap();
+    fs::create_dir_all(p.dir.join(".github")).unwrap();
+    std::os::unix::fs::symlink(&victim, p.dir.join(".github/muse-instructions.md")).unwrap();
+    let before = fs::read_to_string(&victim).unwrap();
+    let out = p.dene(&["init", "--copilot", "--uninstall"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), before);
+}
+
+#[test]
+fn init_copilot_uninstall_legacy_is_directory_is_noop() {
+    let p = Proj::new("init-copilot-legacy-dir");
+    fs::create_dir_all(p.dir.join(".github/muse-instructions.md")).unwrap();
+    let out = p.dene(&["init", "--copilot", "--uninstall"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(p.dir.join(".github/muse-instructions.md").is_dir());
 }

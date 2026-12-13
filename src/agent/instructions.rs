@@ -1,13 +1,36 @@
 //! Agent instruction blocks: the shared snippet installed into
-//! CLAUDE.md / AGENTS.md / muse-instructions / Cursor rules,
-//! plus the small file helpers the installers share.
+//! CLAUDE.md / AGENTS.md / copilot-instructions / Cursor rules.
+//!
+//! Each agent gets its own marker (`<!-- dene:agent:<slug> -->`) so
+//! agents sharing one file (Codex and OpenCode both use AGENTS.md)
+//! can be uninstalled independently. Blocks written by older
+//! versions used the unslugged `<!-- dene:agent -->` marker; those
+//! are still recognized and removed by any agent's uninstall.
 
 use crate::agent::Agent;
 
-pub(crate) const MARKER_START: &str = "<!-- dene:agent -->";
-pub(crate) const MARKER_END: &str = "<!-- /dene:agent -->";
+const LEGACY_START: &str = "<!-- dene:agent -->";
+const LEGACY_END: &str = "<!-- /dene:agent -->";
 
-const SNIPPET: &str = "<!-- dene:agent -->\n\
+fn agent_slug(agent: Agent) -> &'static str {
+    match agent {
+        Agent::Claude => "claude",
+        Agent::Codex => "codex",
+        Agent::Copilot => "copilot",
+        Agent::Cursor => "cursor",
+        Agent::OpenCode => "opencode",
+    }
+}
+
+pub(crate) fn marker_start(agent: Agent) -> String {
+    format!("<!-- dene:agent:{} -->", agent_slug(agent))
+}
+
+fn marker_end(agent: Agent) -> String {
+    format!("<!-- /dene:agent:{} -->", agent_slug(agent))
+}
+
+const SNIPPET_TEMPLATE: &str = "<!-- dene:agent:{slug} -->\n\
 ## dene: run mutating commands in a snapshot\n\n\
 Wrap commands that modify files (codegen, migrations, formatters,\n\
 builds that write into the tree) so failures never touch the real\n\
@@ -23,12 +46,17 @@ workspace:\n\n\
   schema_version 1) instead of parsing human output.\n\
 - Git commands are never wrapped by dene hooks: .git is excluded\n\
   from snapshot diffs, so a wrapped commit would be lost.\n\
-<!-- /dene:agent -->\n";
+<!-- /dene:agent:{slug} -->\n";
 
 pub(crate) const CURSOR_FRONTMATTER: &str = "---\ndescription: Run file-mutating commands inside a dene snapshot\nalwaysApply: true\n---\n\n";
 
-pub(crate) fn append_snippet(content: &str) -> String {
-    if content.contains(MARKER_START) {
+/// Does `content` already carry this agent's block (or a legacy one)?
+pub(crate) fn contains_snippet(agent: Agent, content: &str) -> bool {
+    content.contains(&marker_start(agent)) || content.contains(LEGACY_START)
+}
+
+pub(crate) fn append_snippet(content: &str, agent: Agent) -> String {
+    if contains_snippet(agent, content) {
         return content.to_string();
     }
     let mut out = content.to_string();
@@ -38,27 +66,30 @@ pub(crate) fn append_snippet(content: &str) -> String {
     if !out.is_empty() {
         out.push('\n');
     }
-    out.push_str(SNIPPET);
+    out.push_str(&SNIPPET_TEMPLATE.replace("{slug}", agent_slug(agent)));
     out
 }
 
-pub(crate) fn remove_snippet(content: &str) -> String {
-    let Some(start) = content.find(MARKER_START) else {
-        return content.to_string();
-    };
-    let Some(end_rel) = content[start..].find(MARKER_END) else {
-        return content.to_string();
-    };
-    let end = start + end_rel + MARKER_END.len();
+fn remove_block(content: &str, start_marker: &str, end_marker: &str) -> Option<String> {
+    let start = content.find(start_marker)?;
+    let end_rel = content[start..].find(end_marker)?;
+    let end = start + end_rel + end_marker.len();
     let mut out = String::with_capacity(content.len());
     out.push_str(&content[..start]);
     out.push_str(&content[end..]);
     let trimmed = out.trim_end();
-    if trimmed.is_empty() {
+    Some(if trimmed.is_empty() {
         String::new()
     } else {
         format!("{trimmed}\n")
+    })
+}
+
+pub(crate) fn remove_snippet(content: &str, agent: Agent) -> String {
+    if let Some(out) = remove_block(content, &marker_start(agent), &marker_end(agent)) {
+        return out;
     }
+    remove_block(content, LEGACY_START, LEGACY_END).unwrap_or_else(|| content.to_string())
 }
 
 pub(crate) fn is_effectively_empty(agent: Agent, content: &str) -> bool {
@@ -72,24 +103,44 @@ mod tests {
 
     #[test]
     fn snippet_append_is_idempotent_and_preserves_content() {
-        assert_eq!(append_snippet(""), SNIPPET);
-        let with_text = append_snippet("# Mine\n");
+        let empty = append_snippet("", Agent::Claude);
+        assert!(empty.starts_with("<!-- dene:agent:claude -->\n"));
+        assert!(empty.ends_with("<!-- /dene:agent:claude -->\n"));
+        let with_text = append_snippet("# Mine\n", Agent::Claude);
         assert!(with_text.starts_with("# Mine\n\n"));
-        assert_eq!(append_snippet(&with_text), with_text);
-        let no_newline = append_snippet("# Mine");
+        assert_eq!(append_snippet(&with_text, Agent::Claude), with_text);
+        let no_newline = append_snippet("# Mine", Agent::Claude);
         assert!(no_newline.starts_with("# Mine\n\n"));
     }
 
     #[test]
     fn snippet_removal_roundtrips() {
         let original = "# Mine\n\nkeep this\n";
-        let installed = append_snippet(original);
-        assert_eq!(remove_snippet(&installed), original);
-        assert_eq!(remove_snippet("no markers here\n"), "no markers here\n");
-        let only = append_snippet("");
-        assert_eq!(remove_snippet(&only), "");
-        let broken = "<!-- dene:agent -->\nforever\n";
-        assert_eq!(remove_snippet(broken), broken);
+        let installed = append_snippet(original, Agent::Claude);
+        assert_eq!(remove_snippet(&installed, Agent::Claude), original);
+        assert_eq!(
+            remove_snippet("no markers here\n", Agent::Claude),
+            "no markers here\n"
+        );
+        let only = append_snippet("", Agent::Claude);
+        assert_eq!(remove_snippet(&only, Agent::Claude), "");
+        let broken = "<!-- dene:agent:claude -->\nforever\n";
+        assert_eq!(remove_snippet(broken, Agent::Claude), broken);
+    }
+
+    #[test]
+    fn per_agent_markers_remove_independently_and_legacy_still_works() {
+        let both = append_snippet(&append_snippet("# Mine\n", Agent::Codex), Agent::OpenCode);
+        assert!(contains_snippet(Agent::Codex, &both));
+        assert!(contains_snippet(Agent::OpenCode, &both));
+        assert!(!contains_snippet(Agent::Copilot, &both));
+        let without_codex = remove_snippet(&both, Agent::Codex);
+        assert!(!contains_snippet(Agent::Codex, &without_codex));
+        assert!(contains_snippet(Agent::OpenCode, &without_codex));
+        // Legacy unslugged blocks are removed by any agent, once.
+        let legacy = "# Mine\n\n<!-- dene:agent -->\nold\n<!-- /dene:agent -->\n";
+        assert_eq!(remove_snippet(legacy, Agent::Cursor), "# Mine\n");
+        assert!(contains_snippet(Agent::Claude, legacy));
     }
 
     #[test]

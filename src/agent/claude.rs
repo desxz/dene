@@ -122,24 +122,30 @@ pub(crate) fn install_hook(spath: &Path, global: bool) -> i32 {
     }
 }
 
-pub(crate) fn remove_hook(spath: &Path) {
+pub(crate) fn remove_hook(spath: &Path) -> i32 {
     let Ok((existing, existed)) = files::read_existing(spath) else {
-        return;
+        return 0;
     };
     if !existed {
-        return;
+        return 0;
     }
     let Ok(cleaned) = remove_hook_settings(&existing) else {
-        return;
+        return 0;
     };
-    (cleaned != existing).then(|| {
-        let _ = files::write_json_file(spath, &existing, &cleaned);
-        println!(
-            "{} dene: Claude hook removed from {}",
-            ui::green("✔"),
-            spath.display()
-        );
-    });
+    if cleaned == existing {
+        return 0;
+    }
+    match files::write_json_file(spath, &existing, &cleaned) {
+        Ok(()) => {
+            println!(
+                "{} dene: Claude hook removed from {}",
+                ui::green("✔"),
+                spath.display()
+            );
+            0
+        }
+        Err(m) => report_error("init", false, 1, m),
+    }
 }
 
 pub(crate) fn hook_present_in_file(path: &Path) -> bool {

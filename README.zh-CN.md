@@ -127,36 +127,52 @@ shell 片段会通过 `sh -c` 执行：`dene run --apply -- "make && make test"`
 ## Agent 集成
 
 像 rtk 一样，一条 init 命令为每个 agent 安装 dene——幂等且可逆。所有 agent
-都得到同一份带标记的指令块；支持命令钩子的 agent 还可选择透明改写
-（用 `--hook` 启用）：
+都得到同一份带标记的指令块，加 `--hook` 时还可获得透明命令钩子。所有钩子
+决策都在二进制中（`dene hook <agent>`）；各 agent 模块只适配各自宿主的配
+置文件：
 
-| Agent | 安装 | 得到什么 |
-|---|---|---|
-| Claude Code | `dene init --claude [--global] [--hook]` | `CLAUDE.md` 中的指令（或 `~/.claude/CLAUDE.md`）；加 `--hook` 时在 `settings.json` 注册 PreToolUse Bash 钩子 |
-| OpenCode | `dene init --opencode [--global] [--hook]` | `AGENTS.md` 中的指令；加 `--hook` 时安装 TypeScript 插件（`.opencode/plugins/dene.ts`，全局为 `$XDG_CONFIG_HOME/opencode/plugins/dene.ts` 或 `~/.config/opencode/plugins/dene.ts`） |
-| Codex | `dene init --codex [--global]` | `AGENTS.md` 中的指令（或 `~/.codex/AGENTS.md`） |
-| Copilot | `dene init --copilot` | `.github/muse-instructions.md` 中的指令 |
-| Cursor | `dene init --cursor` | `.cursor/rules/dene.mdc` 中的指令 |
+| Agent | 安装 | 指令 | 加 `--hook` 时 |
+|---|---|---|---|
+| Claude Code | `dene init --claude [--global] [--hook]` | `CLAUDE.md`（全局：`~/.claude/CLAUDE.md`） | `.claude/settings.json` 中的 PreToolUse Bash 钩子（全局：`~/.claude/settings.json`，绝对二进制路径） |
+| Codex | `dene init --codex [--global] [--hook]` | `AGENTS.md`（全局：`$CODEX_HOME/AGENTS.md` 或 `~/.codex/AGENTS.md`） | `.codex/hooks.json` 中的 PreToolUse 钩子（全局：`$CODEX_HOME/hooks.json`） |
+| Copilot | `dene init --copilot [--global] [--hook]` | `.github/copilot-instructions.md`（全局：`$COPILOT_HOME/copilot-instructions.md` 或 `~/.copilot/copilot-instructions.md`） | 受管理的钩子文件 `.github/hooks/dene.json`（全局：`$COPILOT_HOME/hooks/dene.json`） |
+| Cursor | `dene init --cursor [--global] [--hook]` | `.cursor/rules/dene.mdc`（仅项目） | `.cursor/hooks.json` 中的 `preToolUse` 钩子（全局：`~/.cursor/hooks.json`，仅钩子） |
+| OpenCode | `dene init --opencode [--global] [--hook]` | `AGENTS.md`（全局：`$XDG_CONFIG_HOME/opencode/AGENTS.md` 或 `~/.config/opencode/AGENTS.md`） | TypeScript 插件 `.opencode/plugins/dene.ts`（全局：配置目录 `plugins/`） |
 
 ```sh
 dene init --show              # 查看安装状态
 dene init --claude --uninstall
 ```
 
-钩子行为（Claude Code 与 OpenCode 一致）：
+钩子行为（五个 agent 一致）：
 
-- *变更类* Bash 命令——构建/测试运行器、格式化工具、`rm`/`mv`/`cp`、
+- *变更类* shell 命令——构建/测试运行器、格式化工具、`rm`/`mv`/`cp`、
   原地编辑、文件重定向——会被改写为在快照中运行
   （`DENE_QUIET=1 dene run --apply -- sh -c '...'`）：成功应用差异，
-  失败回滚并保留退出码，dene 本身不产生输出。Claude Code 中改写后的命令
-  会弹出确认（展示改写后的命令）；OpenCode 则按其自身权限规则评判改写后的命令。
-- 只读命令、`git`（dene 从不 diff `.git`——被包装的 commit 会丢失）、
-  未知动词与任何钩子无法解析的内容都原样透传。钩子永不拦截调用，
-  任何错误都放行（fail-open）。单条命令可用 `DENE_NO_HOOK=1 <command>` 退出包装。
-- 写入 `settings.json` 前，init 会把原文件备份为 `settings.json.bak`
-  并保留全部既有内容；从不同的 dene 路径重复安装会替换旧注册而不是叠加；
-  卸载会移除指令块与钩子条目，其余一切不动。项目级 Claude 安装注册裸
-  `dene` 命令（仓库内可移植）；`--global` 安装使用二进制绝对路径。
+  失败回滚并保留退出码，dene 本身不产生输出。只读命令、`git`（dene 从不
+  diff `.git`——被包装的 commit 会丢失）、未知动词、作用范围在工作区之外
+  的命令（`terraform`、`dd`、`install` 等）与任何钩子无法解析的内容都
+  原样透传；钩子永不拦截调用，任何错误都放行（fail-open）。
+- 确认方式因宿主而异：Claude 展示改写后的命令要求确认（`ask`）；
+  OpenCode 按其自身权限规则评判；Copilot 替换参数后由其正常权限流程
+  评判。Codex 与 Cursor 在此路径上没有可用的 `ask`，其钩子以 `allow`
+  返回改写后的命令——在那里安装 `--hook` 即明确同意被包装命令自动放行。
+  dene 仍然只保护工作区快照内的文件；工作区之外的影响（绝对路径、
+  网络、系统状态）不会被回滚。
+- 单条命令可用 `DENE_NO_HOOK=1 <command>` 退出包装，或导出
+  `DENE_NO_HOOK=1` 为整个 agent 会话禁用钩子。
+- 写入配置文件前，init 会把原文件备份为 `<文件>.bak`（绝不穿过符号链接
+  备份）并保留全部既有内容；从不同的 dene 路径重复安装会替换旧钩子注册，
+  而不是叠加或拒绝更新；卸载只移除 dene 的指令块与钩子条目，其余一切
+  （包括共享同一文件的其他钩子）不动。项目级安装注册裸 `dene` 命令
+  （仓库内可移植）；`--global` 安装使用二进制绝对路径。
+- Codex 需要钩子信任：安装后在 Codex 中运行一次 `/hooks`（二进制路径
+  变更时再运行一次），否则钩子会静默永不运行。
+- Claude 无头模式（`-p`）无法回答确认提示，那里的 `ask` 会拒绝调用。
+  无人值守运行时设置 `DENE_HOOK_ALLOW=1` 改为自动放行改写后的命令。
+- 若钩子安装失败（OpenCode 过旧、受管理文件被修改、配置路径为符号
+  链接），init 报错且不写入任何内容——没有半安装状态。项目级写入拒绝
+  符号链接路径；全局 dotfile 可以是符号链接。
 
 OpenCode 插件是极薄的 TypeScript 垫片（同时注册 1.x
 `tool.execute.before` 与 2.x `execute.before` 入口）。所有决策保留在
@@ -239,8 +255,8 @@ OpenCode 插件是极薄的 TypeScript 垫片（同时注册 1.x
 
 `dene init` 把 dene 安装到 agent 中（见 [Agent 集成](#agent-集成)）；
 `dene hook <agent>` 是这些集成调用的入口——你不会手动运行它。
-`dene hook claude` 通过 stdin/stdout 使用 Claude Code 的 PreToolUse JSON 协议；
-`dene hook opencode [--agent <name>] <command>` 在 stdout 以
+`dene hook claude|codex|copilot|cursor` 通过 stdin/stdout 使用各宿主的
+PreToolUse JSON 协议；`dene hook opencode <command>` 在 stdout 以
 `{"command": "..."}` 或 `{}` 回答，供 OpenCode 插件使用。
 
 ### 退出码
@@ -328,43 +344,41 @@ build
 | `DENE_NO_OVERLAY=1` | Linux：跳过 OverlayFS 尝试（改为复制）。`SNAP_NO_OVERLAY` 同样有效。 |
 | `DENE_ALLOW_EXTERNAL_SYMLINKS=1` | 在沙盒里原样保留指向工作区外的符号链接（见限制）。 |
 | `DENE_QUIET=1` | 抑制 dene 自身的摘要输出（agent 钩子使用，让 agent 只看到命令本身的输出）。 |
-| `DENE_NO_HOOK=1` | 单条命令级钩子退出：命令前缀加上它，Claude 钩子便不包装该命令。 |
+| `DENE_NO_HOOK=1` | 钩子退出：命令前缀加上它便不包装该命令；导出它则为整个 agent 会话禁用钩子。 |
+| `DENE_HOOK_ALLOW=1` | Claude Code 无头模式（`-p`）：自动放行改写后的命令，替代无人能答的 `ask`（它在那里会拒绝调用）。 |
 | `CARGO_TARGET_DIR` | 原样尊重；仅在未设置时才由 dene 填充（旁路时共享 `target/`，不旁路时用沙盒内目录）。 |
 | `SHELL` | `ci` 恢复/`--step` 中（`s` 命令）打开的 shell。 |
 | `TMPDIR` | 沙盒根目录（`$TMPDIR/dene_workspaces`，模式 0700）。为获得 CoW 速度，请让它与工作区在同一文件系统。 |
 
-## Agent 集成
+## Agent 集成参考
 
-像 rtk 一样，一条 init 命令把 dene 装进你的编程 agent——幂等且可逆：
+像 rtk 一样，一条 init 命令把 dene 装进你的编程 agent——幂等且可逆
+（完整说明与各 agent 的确认行为见上文 [Agent 集成](#agent-集成)）：
 
 ```sh
-dene init --claude            # 项目级 CLAUDE.md 指令
-dene init --claude --global   # ~/.claude/CLAUDE.md（所有项目）
-dene init --claude --hook     # + settings.json 中的 PreToolUse Bash 钩子
-dene init --opencode          # OpenCode 插件 (.opencode/plugins/dene.ts)
+dene init --claude --hook     # 项目级 CLAUDE.md 指令 + settings.json 中的 PreToolUse Bash 钩子
+dene init --codex --hook      # AGENTS.md + .codex/hooks.json 钩子（装后运行 /hooks 信任）
+dene init --copilot --hook    # .github/copilot-instructions.md + .github/hooks/dene.json
+dene init --cursor --hook     # .cursor/rules/dene.mdc + .cursor/hooks.json
+dene init --opencode --hook   # AGENTS.md + OpenCode 插件 (.opencode/plugins/dene.ts)
+dene init --claude --global   # 用户级安装（五个 agent 均支持；Cursor 全局仅钩子）
 dene init --show              # 查看安装状态
 dene init --claude --uninstall
 ```
 
-其余 agent 为规则文件类目标（同样的标记指令块，什么都不透明改写）：
-`--codex`（AGENTS.md）、`--copilot`（.github/muse-instructions.md）、
-`--cursor`（.cursor/rules/dene.mdc）。`--global` 支持 Claude 与 Codex。
-
-**Claude Code 钩子**（`dene hook claude`，全局范围以绝对 dene 路径 exec-form
-注册，项目范围用裸 `dene`）：*变更类* Bash 命令——构建/测试运行器、
-格式化工具、`rm`/`mv`/`cp`、原地编辑、文件重定向——会被改写为在快照中运行
-（带 `DENE_QUIET=1`，dene 不产生自身输出）。改写后的命令会弹出确认；
-只读命令、`git`（dene 从不 diff `.git`——被包装的 commit 会丢失）、
-命令替换与未知动词原样透传，钩子在任何解析问题时都放行（fail-open）。
-单条命令可用 `DENE_NO_HOOK=1 <command>` 退出包装。写入 settings 前，
-init 会把 `settings.json` 备份为 `settings.json.bak` 并保留全部既有内容；
-从不同的 dene 路径重复安装会替换旧注册而不是叠加。
+五个 agent 都支持透明钩子（`--hook`）与 `--global`（Cursor 全局仅钩子）：
+*变更类* shell 命令被改写为在快照中运行；只读命令、`git`、未知动词与
+无法解析的内容原样透传，钩子永不拦截、失败放行。Codex 与 Cursor 的钩子
+以 `allow` 返回改写（无可用 `ask`），在那里启用 `--hook` 即同意自动放行
+被包装命令；Claude 无头模式可用 `DENE_HOOK_ALLOW=1`。单条命令或整个会话
+可用 `DENE_NO_HOOK=1` 退出。写入前会备份原文件（`<文件>.bak`）；从
+不同的 dene 路径重复安装会替换旧注册；卸载只移除 dene 自己的条目。
 
 **OpenCode 插件**（`.opencode/plugins/dene.ts`，也可由
 `dene init --opencode` 安装）：极薄的 TypeScript 垫片，同时注册
 OpenCode 2.x（`setup` + `execute.before`）与 1.x
 （`tool.execute.before`，需 OpenCode ≥ 1.18.29）入口。所有决策保留在
-二进制中（`dene hook opencode [--agent <name>] <command>`）；插件先按
+二进制中（`dene hook opencode <command>`）；插件先按
 `PATH`、再 `$DENE_BIN`（绝对路径且文件名须为 dene）、再标准安装目录
 解析 dene 二进制，把 dene 所在目录追加到 shell 的 `PATH`，任何失败都
 放行原命令。若能读到低于 1.18.29 的 OpenCode 版本，init 将拒绝安装；
@@ -461,8 +475,9 @@ Linux 预编译二进制需 glibc ≥ 2.35（Ubuntu 22.04 时代）。
 把 `TMPDIR` 指向与工作区同一卷，或使用支持 reflink 的文件系统。
 
 **编程 agent 能用吗？**
-可以——这是主要用例：`dene init --claude`（或 `--opencode`）把 dene
-接入 Claude Code/OpenCode 并带钩子，`--json` 报告（见
+可以——这是主要用例：`dene init --claude`（或 `--codex`、`--copilot`、
+`--cursor`、`--opencode`）把 dene 接入对应 agent 并带指令与（加
+`--hook` 时）透明钩子，`--json` 报告（见
 [JSON 输出](#json-输出)）专为程序直接消费而设计。
 
 **沙盒在哪里？**
@@ -488,7 +503,7 @@ CI 还运行 MSRV（1.88）测试 job 与 `cargo deny check`（许可证/公告�
 
 ```
 src/
-  agent/        dene init + agent hooks (Claude Code, OpenCode)
+  agent/        dene init + agent hooks (all five agents)
   backend/      snapshot engines: APFS clonefile, Linux reflink/overlay, copy
   runner/       run / hammer / ci engines (ci split into parse / condition / engine)
   diff_engine   tree diffing + atomic apply

@@ -1,13 +1,19 @@
-//! Claude Code PreToolUse hook: `dene hook claude`.
+//! Agent command hooks: `dene hook <agent>` for Claude Code, Codex,
+//! Copilot and Cursor (JSON on stdin/stdout) plus the OpenCode plugin
+//! protocol (argv in, JSON answer out).
 //!
-//! Reads the hook JSON on stdin, decides whether the Bash command
-//! mutates the workspace, and — for those — rewrites it to run inside
-//! a dene snapshot (`DENE_QUIET=1 dene run --apply -- sh -c '...'`).
-//! Everything else passes through untouched. The hook never blocks:
-//! any parse problem or unexpected shape means "no decision" (exit 0,
-//! no output), so Claude's normal permission flow applies.
+//! The hook decides whether a shell command mutates the workspace
+//! and — for those — rewrites it to run inside a dene snapshot
+//! (`DENE_QUIET=1 dene run --apply -- sh -c '...'`). Everything else
+//! passes through untouched. The hook never blocks: any parse
+//! problem or unexpected shape means "no decision" (exit 0, no
+//! output), so the host's normal permission flow applies. Session
+//! opt-out: `DENE_NO_HOOK=1`; Claude headless opt-in to auto-allow:
+//! `DENE_HOOK_ALLOW=1`.
 
 use std::io;
+use std::io::Read as _;
+use std::io::Write as _;
 
 const WRAP_VERBS: &[&str] = &[
     "cargo",
@@ -28,17 +34,13 @@ const WRAP_VERBS: &[&str] = &[
     "rustc",
     "gradle",
     "mvn",
-    "terraform",
-    "ansible",
     "rm",
     "mv",
     "cp",
     "mkdir",
     "touch",
     "tee",
-    "install",
     "patch",
-    "dd",
     "prettier",
     "eslint",
     "ruff",
@@ -131,11 +133,6 @@ fn segment_has_inplace(command: &str) -> bool {
     })
 }
 
-/// Conservative mutation heuristic: wrap when any segment is a known
-/// mutating/build verb (or an in-place edit), never wrap git,
-/// substitutions, heredocs or process substitution (their quoting
-/// semantics are too easy to get wrong), and never wrap read-only
-/// or unknown commands.
 /// Is this whitespace token a redirection to a file (`>`, `>>`,
 /// `2>file`)? Descriptor duplications (`2>&1`, `>&2`) are not.
 fn is_file_redirect(token: &str) -> bool {
@@ -146,6 +143,12 @@ fn is_file_redirect(token: &str) -> bool {
     prefix.bytes().all(|b| b.is_ascii_digit()) && !rest.starts_with(">&")
 }
 
+/// Conservative mutation heuristic: wrap when any segment is a known
+/// mutating/build verb (or an in-place edit), never wrap git,
+/// substitutions, heredocs or process substitution (their quoting
+/// semantics are too easy to get wrong), never wrap read-only or
+/// unknown commands, and never wrap verbs whose effects live outside
+/// the workspace (dene can only roll back snapshot files).
 fn should_wrap(command: &str) -> bool {
     if command.contains("DENE_NO_HOOK=1") {
         return false;
@@ -210,7 +213,7 @@ fn rewritten_command(command: &str, dene_path: &str) -> Option<String> {
     should_wrap(command).then(|| {
         format!(
             "DENE_QUIET=1 {} run --apply -- sh -c {}",
-            dene_path,
+            crate::agent::files::shell_word(dene_path),
             shell_single_quote(command)
         )
     })
@@ -258,9 +261,10 @@ fn copilot_transform(input: &serde_json::Value, dene_path: &str) -> Option<serde
     rewritten_command(&command, dene_path).map(|rewritten| {
         let mut updated = tool_args.clone();
         updated["command"] = serde_json::Value::String(rewritten);
+        // No permissionDecision: the host permission flow judges the
+        // rewritten command. An "ask" here would hard-deny in
+        // Copilot autopilot/cloud, where nobody can answer.
         serde_json::json!({
-            "permissionDecision": "ask",
-            "permissionDecisionReason": "dene: running in a CoW snapshot; failures roll back",
             "modifiedArgs": updated,
         })
     })
@@ -294,36 +298,71 @@ fn cursor_transform(input: &serde_json::Value, dene_path: &str) -> Option<serde_
     })
 }
 
+fn env_is_one(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v == "1")
+}
+
+/// Cap on hook stdin: real payloads are small; anything bigger is
+/// not a hook call we should act on (and must not be read unbounded).
+const STDIN_CAP: usize = 1 << 20;
+
 pub fn run(args: crate::cli::HookArgs) -> i32 {
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     if args.agent == "opencode" {
-        // OpenCode plugin protocol: the command arrives as one argv
-        // element (after an optional --agent <name>); answer with
-        // {"command": "..."} when rewriting, {} to pass through.
+        // OpenCode plugin protocol: the command arrives as argv;
+        // answer with {"command": "..."} when rewriting, {} to pass.
         let command = args.command.join(" ");
-        let answer = rewritten_command(&command, &exe)
-            .map(|c| serde_json::json!({ "command": c }))
-            .unwrap_or_else(|| serde_json::json!({}));
-        println!("{answer}");
+        let answer = if env_is_one("DENE_NO_HOOK") {
+            serde_json::json!({})
+        } else {
+            rewritten_command(&command, &exe)
+                .map(|c| serde_json::json!({ "command": c }))
+                .unwrap_or_else(|| serde_json::json!({}))
+        };
+        let _ = writeln!(io::stdout(), "{answer}");
         return 0;
     }
-    let input = io::read_to_string(io::stdin()).unwrap_or_default();
+    if !matches!(
+        args.agent.as_str(),
+        "claude" | "codex" | "copilot" | "cursor"
+    ) {
+        return 2;
+    }
+    if env_is_one("DENE_NO_HOOK") {
+        return 0;
+    }
+    let mut input = String::new();
+    let _ = io::stdin()
+        .take((STDIN_CAP + 1) as u64)
+        .read_to_string(&mut input);
+    if input.len() > STDIN_CAP {
+        return 0;
+    }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&input) else {
         return 0;
     };
     // Codex does not support permissionDecision "ask" (it marks the
     // hook failed and continues); its only rewrite path is allow +
-    // updatedInput, so Codex gets "allow" while Claude gets "ask".
+    // updatedInput, so Codex gets "allow" while Claude gets "ask"
+    // (or "allow" when DENE_HOOK_ALLOW=1 opts into headless runs).
     let transformed = match args.agent.as_str() {
         "copilot" => copilot_transform(&value, &exe),
         "cursor" => cursor_transform(&value, &exe),
         "codex" => hook_transform(&value, &exe, "allow"),
-        _ => hook_transform(&value, &exe, "ask"),
+        _ => hook_transform(
+            &value,
+            &exe,
+            if env_is_one("DENE_HOOK_ALLOW") {
+                "allow"
+            } else {
+                "ask"
+            },
+        ),
     };
     if let Some(out) = transformed {
-        println!("{out}");
+        let _ = writeln!(io::stdout(), "{out}");
     }
     0
 }
@@ -389,6 +428,24 @@ mod tests {
         assert!(!decision("echo hi | grep h"));
         assert!(!decision("curl https://example.com"));
         assert!(!decision("DENE_NO_HOOK=1 cargo test"));
+        // Outside-workspace effects are never auto-wrapped: dene can
+        // only roll back files inside the snapshot.
+        assert!(!decision("terraform apply -auto-approve"));
+        assert!(!decision("ansible all -m shell -a id"));
+        assert!(!decision("dd if=/dev/zero of=/dev/sda bs=1M"));
+        assert!(!decision("install -m 644 a /usr/local/bin/a"));
+    }
+
+    #[test]
+    fn rewritten_command_quotes_dene_path_with_spaces() {
+        assert_eq!(
+            rewritten_command("cargo test", "/my dir/dene").unwrap(),
+            "DENE_QUIET=1 '/my dir/dene' run --apply -- sh -c 'cargo test'"
+        );
+        assert_eq!(
+            rewritten_command("cargo test", "dene").unwrap(),
+            "DENE_QUIET=1 dene run --apply -- sh -c 'cargo test'"
+        );
     }
 
     #[test]
@@ -447,6 +504,10 @@ mod tests {
                 .unwrap()
                 .contains("run --apply")
         );
+        // No permissionDecision: Copilot's normal permission flow
+        // judges the rewritten command (an "ask" would hard-deny
+        // in autopilot/cloud where nobody can answer).
+        assert!(out.get("permissionDecision").is_none());
         // camelCase with toolArgs JSON string + run_in_terminal.
         let camel_str =
             json!({"toolName": "run_in_terminal", "toolArgs": "{\"command\": \"cargo test\"}"});
