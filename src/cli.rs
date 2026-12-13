@@ -119,6 +119,9 @@ pub struct InitArgs {
     /// Cursor: .cursor/rules/dene.mdc (project only)
     #[arg(long = "cursor")]
     pub cursor: bool,
+    /// OpenCode: TypeScript plugin in .opencode/plugins (or the OpenCode config dir with --global)
+    #[arg(long = "opencode")]
+    pub opencode: bool,
     /// Install at user level (~/.claude, ~/.codex) instead of the project
     #[arg(short = 'g', long = "global")]
     pub global: bool,
@@ -135,6 +138,11 @@ pub struct InitArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct HookArgs {
-    /// Agent name whose hook protocol to serve (currently: claude)
+    /// Agent name whose hook protocol to serve (claude, opencode)
     pub agent: String,
+    /// OpenCode mode: the agent name reported by the executing tool
+    #[arg(long = "agent", value_name = "NAME")]
+    pub agent_name: Option<String>,
+    /// OpenCode mode: the command to judge (single argv element)
+    pub command: Vec<String>,
 }

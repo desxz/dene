@@ -6,6 +6,8 @@
 [![Coverage](https://img.shields.io/badge/coverage-100%25-brightgreen)](https://github.com/desxz/dene/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
+**English** | [简体中文](README.zh-CN.md)
+
 <p align="center">
   <img src="assets/dene-banner.jpg" alt="dene — try it safely" width="860">
 </p>
@@ -40,7 +42,8 @@ Step 3 "Run integration tests" failed. [r]ollback & retry | [s]hell in snapshot 
 - **One binary** (Linux can use an optional `fuse-overlayfs` helper),
   no daemon, no Docker — your host tools run directly.
 - **Agent-friendly**: one stable JSON contract across all commands
-  (see [JSON output](#json-output)).
+  (see [JSON output](#json-output)), plus one-command agent setup
+  (see [Agent integration](#agent-integration)).
 - **Cache-aware**: `target/`, `node_modules/`, `.venv/` and friends are
   shared by symlink instead of cloned, so snapshots stay fast even
   with multi-GB build directories.
@@ -50,16 +53,15 @@ Step 3 "Run integration tests" failed. [r]ollback & retry | [s]hell in snapshot 
 - [Why dene?](#why-dene)
 - [Install](#install)
 - [Quick start](#quick-start)
+- [Agent integration](#agent-integration)
 - [Commands](#commands)
   - [`dene run`](#dene-run)
   - [`dene hammer`](#dene-hammer)
   - [`dene ci`](#dene-ci)
+  - [`dene init` / `dene hook`](#dene-init--dene-hook)
   - [Exit codes](#exit-codes)
-  - [`dene init`](#agent-integration)
-  - [`dene hook`](#agent-integration)
 - [JSON output](#json-output)
 - [Configuration](#configuration)
-- [Agent integration](#agent-integration)
 - [How it works](#how-it-works)
 - [Platform support](#platform-support)
 - [Limitations](#limitations)
@@ -101,9 +103,6 @@ sudo cp dene-v0.1.0-aarch64-apple-darwin/dene /usr/local/bin/
 shasum -a 256 -c dene-v0.1.0-aarch64-apple-darwin.tar.gz.sha256
 ```
 
-Using an AI coding agent? Run `dene init --claude` after installing
-to wire dene into Claude Code — see [Agent integration](#agent-integration).
-
 Or build from source:
 
 ```sh
@@ -114,6 +113,9 @@ cargo build --release   # binary at target/release/dene
 
 Linux binaries are built on Ubuntu 22.04 and need a glibc of that era
 or newer.
+
+Using an AI coding agent? Run `dene init --claude` (or `--opencode`)
+after installing — see [Agent integration](#agent-integration).
 
 ## Quick start
 
@@ -137,6 +139,69 @@ dene ci .github/workflows/ci.yml
 The `--` separator is recommended but optional (`dene run cargo test`
 works too), and a single quoted shell snippet is executed via `sh -c`:
 `dene run --apply -- "make && make test"`.
+
+## Agent integration
+
+Install dene into your coding agent the way rtk does — one init
+command, idempotent and reversible:
+
+```sh
+dene init --claude            # project CLAUDE.md instructions
+dene init --claude --global   # ~/.claude/CLAUDE.md (all projects)
+dene init --claude --hook     # + PreToolUse Bash hook in settings.json
+dene init --opencode          # OpenCode plugin (.opencode/plugins/dene.ts)
+dene init --show              # what's installed where
+dene init --claude --uninstall
+```
+
+| Target | Flag | Installs |
+|---|---|---|
+| Claude Code | `--claude` | Instructions block in `CLAUDE.md` (project) or `~/.claude/CLAUDE.md` (`--global`); with `--hook`, also a PreToolUse Bash hook in `settings.json` |
+| Codex | `--codex` | Instructions block in `AGENTS.md` (project) or `~/.codex/AGENTS.md` (`--global`) |
+| Copilot | `--copilot` | Instructions block in `.github/muse-instructions.md` (project only) |
+| Cursor | `--cursor` | `.cursor/rules/dene.mdc` with frontmatter (project only) |
+| OpenCode | `--opencode` | TypeScript plugin at `.opencode/plugins/dene.ts` (project) or `$XDG_CONFIG_HOME/opencode/plugins/dene.ts` / `~/.config/opencode/plugins/dene.ts` (`--global`) |
+
+Rules-file targets (Copilot, Cursor, Codex instructions) rely on the
+model following the block; the Claude hook and the OpenCode plugin
+rewrite *transparently* before execution.
+
+**Claude Code hook** (`dene hook claude`, registered in exec form with
+an absolute dene path for `--global`, bare `dene` for project scope):
+mutating Bash commands — build/test runners, formatters, `rm`/`mv`/`cp`,
+in-place edits, file redirects — are rewritten to run inside a snapshot
+with `DENE_QUIET=1`, so dene adds no output of its own. Rewritten
+commands ask for approval showing the modified command; read-only
+commands, `git` (dene never diffs `.git` — a wrapped commit would be
+lost), command substitutions and unknown verbs pass through unchanged,
+and the hook fails open on any parse problem. Opt out per command with
+`DENE_NO_HOOK=1 <command>`. Before writing settings, init backs up
+`settings.json` to `settings.json.bak` and preserves all existing
+content; reinstalling from a different dene path replaces the old
+registration instead of duplicating it.
+
+**OpenCode plugin** (`.opencode/plugins/dene.ts`, also installed by
+`dene init --opencode`): a thin TypeScript shim registering both the
+OpenCode 2.x (`setup` + `execute.before`) and 1.x
+(`tool.execute.before`, OpenCode ≥ 1.18.29) entrypoints. All decisions
+stay in the binary (`dene hook opencode [--agent <name>] <command>`);
+the plugin resolves dene via `PATH`, then `$DENE_BIN` (absolute path
+to a file named `dene`), then standard install directories, appends
+dene's directory to the spawned shell's `PATH`, and passes commands
+through unchanged on any failure. `dene init --opencode` refuses to
+install when it can read an OpenCode version older than 1.18.29 and
+never overwrites a modified plugin file.
+
+Prefer a plugin install for Claude Code? This repo is also a
+marketplace:
+
+```
+/plugin marketplace add desxz/dene
+/plugin install dene@dene
+```
+
+The plugin's hook script delegates to the `dene` binary on your
+`PATH` and is a no-op when dene isn't installed.
 
 ## Commands
 
@@ -191,7 +256,7 @@ steps succeed, the accumulated changes are applied to the workspace
 | `--timeout <s>` | Kill each step attempt after N seconds |
 | `--json` | JSON report; failures abort without prompting |
 
-Supported workflow features: full YAML (serde_yaml) including
+Supported workflow features: full YAML (serde_yaml_ng) including
 **anchors/aliases**; `env:` at workflow/job/step level (merged
 workflow → job → step, last wins); `defaults.run.{shell,working-directory}`;
 step `working-directory:` and `shell:` (`bash`/`sh`/explicit path);
@@ -204,6 +269,15 @@ scripts and env values, and step `if:` conditions over `matrix.*`,
 step). Remote `uses:` steps are skipped with a
 warning — your local checkout is used as-is. Other `${{ }}`
 expressions (e.g. `github.*`) are passed through literally.
+
+### `dene init` / `dene hook`
+
+`dene init` installs agent integrations (see
+[Agent integration](#agent-integration)); `dene hook <agent>` is the
+entry point those integrations call — you never run it by hand.
+`dene hook claude` speaks the Claude Code PreToolUse JSON protocol on
+stdin/stdout; `dene hook opencode [--agent <name>] <command>` answers
+`{"command": "..."}` or `{}` on stdout for the OpenCode plugin.
 
 ### Exit codes
 
@@ -221,8 +295,8 @@ expressions (e.g. `github.*`) are passed through literally.
 ## JSON output
 
 `run`, `hammer` and `ci` emit exactly one JSON object on stdout in
-`--json` mode — including runtime errors. The envelope is stable across
-commands:
+`--json` mode — including runtime errors. The envelope is stable
+across commands:
 
 - `command` — `"run"` | `"hammer"` | `"ci"`
 - `schema_version` — currently `1`
@@ -297,51 +371,11 @@ still read.
 |---|---|
 | `DENE_NO_OVERLAY=1` | Linux: skip the OverlayFS attempt (copy instead). `SNAP_NO_OVERLAY` is also honored. |
 | `DENE_ALLOW_EXTERNAL_SYMLINKS=1` | Keep workspace symlinks that point outside the tree verbatim in sandboxes (see Limitations). |
-| `CARGO_TARGET_DIR` | Respected as-is; dene only fills it in when unset (shared `target/` with bypass, sandbox-local without). |
-| `DENE_QUIET=1` | Suppress dene's own summary lines (used by the Claude hook so agents see only the command's output). |
+| `DENE_QUIET=1` | Suppress dene's own summary lines (used by the agent hooks so only the command's output reaches the agent). |
 | `DENE_NO_HOOK=1` | Per-command hook opt-out: prefix a command with it and the Claude hook leaves it unwrapped. |
+| `CARGO_TARGET_DIR` | Respected as-is; dene only fills it in when unset (shared `target/` with bypass, sandbox-local without). |
 | `SHELL` | Shell opened by `ci` recovery / `--step` (`s` command). |
 | `TMPDIR` | Sandbox root (`$TMPDIR/dene_workspaces`, mode 0700). Keep it on the same filesystem as your workspace for CoW speed. |
-
-## Agent integration
-
-Install dene into your coding agent the way rtk does — one init
-command, idempotent and reversible:
-
-```sh
-dene init --claude            # project CLAUDE.md instructions
-dene init --claude --global   # ~/.claude/CLAUDE.md (all projects)
-dene init --claude --hook     # + PreToolUse Bash hook in settings.json
-dene init --show              # what's installed where
-dene init --claude --uninstall
-```
-
-Other agents are rules-file targets (same marked instructions block,
-nothing transparent): `--codex` (AGENTS.md), `--copilot`
-(.github/muse-instructions.md), `--cursor` (.cursor/rules/dene.mdc).
-`--global` is supported for Claude and Codex.
-
-The Claude hook (`dene hook claude`, registered in exec form with the
-absolute dene path) rewrites *mutating* Bash commands — build/test
-runners, formatters, `rm`/`mv`/`cp`, in-place edits, file redirects —
-to run inside a snapshot with `DENE_QUIET=1`, so dene adds no output
-of its own and failures roll back with the exit code preserved.
-Read-only commands, `git` (dene never diffs `.git` — a wrapped commit
-would be lost), command substitutions and unknown verbs pass through
-unchanged, and the hook fails open on any parse problem. Opt out per
-command with `DENE_NO_HOOK=1 <command>`. Before writing settings,
-init backs up `settings.json` to `settings.json.bak` and preserves
-all existing content.
-
-Prefer a plugin install? This repo is also a Claude Code marketplace:
-
-```
-/plugin marketplace add desxz/dene
-/plugin install dene@dene
-```
-
-The plugin's hook script delegates to the `dene` binary on your
-`PATH` and is a no-op when dene isn't installed.
 
 ## How it works
 
@@ -352,10 +386,11 @@ The plugin's hook script delegates to the `dene` binary on your
                 └─────────────┘
  hammer:  base snapshot ──▶ N parallel clones, one per run
  ci:      checkpoint before each step; rollback = sync from checkpoint
+ agent:   hook rewrites mutating commands into the run above
 ```
 
-1. **Snapshot.** The workspace is cloned into `$TMPDIR/dene_workspaces`:
-   APFS `clonefile` per file on macOS; Linux tries `FICLONE` reflinks,
+1. **Snapshot.** The workspace is cloned into `$TMPDIR/dene_workspaces`
+   (mode 0700): APFS `clonefile` per file on macOS; Linux tries `FICLONE` reflinks,
    then a rootless `fuse-overlayfs` mount, then a plain copy. Cache
    dirs (above) are symlinked to the originals instead of cloned; on
    OverlayFS they are shadowed by a synthetic lower layer of symlinks,
@@ -437,10 +472,10 @@ across volumes. Point `TMPDIR` at the same volume as the workspace,
 or use a reflink-capable filesystem.
 
 **Can coding agents use it?**
-Yes — that's a primary use case: `dene run --json --apply -- <cmd>`
-for guarded execution, `dene hammer --json` for flakiness checks,
-`dene ci --json` for local workflow runs. See
-[JSON output](#json-output) for the contract.
+Yes — that's a primary use case: `dene init --claude` (or
+`--opencode`) wires it into Claude Code/OpenCode with a hook, and
+the `--json` reports (see [JSON output](#json-output)) are built for
+agents consuming them directly.
 
 **Where do sandboxes live?**
 `$TMPDIR/dene_workspaces/dene-*` (mode 0700), removed on exit.
@@ -467,7 +502,7 @@ Project layout:
 
 ```
 src/
-  agent/        dene init + Claude Code hook (agent integrations)
+  agent/        dene init + agent hooks (Claude Code, OpenCode)
   backend/      snapshot engines: APFS clonefile, Linux reflink/overlay, copy
   runner/       run / hammer / ci engines (ci split into parse / condition / engine)
   diff_engine   tree diffing + atomic apply

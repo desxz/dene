@@ -468,6 +468,7 @@ pub fn run(args: InitArgs) -> i32 {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let home_ref = home.as_deref();
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty());
 
     let mut agents: Vec<Agent> = Vec::new();
     if args.claude {
@@ -492,21 +493,25 @@ pub fn run(args: InitArgs) -> i32 {
         for agent in shown {
             show_one(*agent, args.global, &cwd, home_ref);
         }
+        if args.opencode || agents.is_empty() {
+            crate::agent::opencode::show(args.global, &cwd, home_ref, xdg.as_deref());
+        }
         return 0;
     }
 
-    if agents.is_empty() {
+    if agents.is_empty() && !args.opencode {
         return report_error(
             "init",
             false,
             2,
-            "specify at least one agent: --claude, --codex, --copilot or --cursor (or use --show)",
+            "specify at least one agent: --claude, --codex, --copilot, --cursor or --opencode (or use --show)",
         );
     }
     if args.hook && !args.claude {
         return report_error("init", false, 2, "--hook is only supported with --claude");
     }
     if args.global
+        && !args.opencode
         && agents
             .iter()
             .all(|a| matches!(a, Agent::Copilot | Agent::Cursor))
@@ -521,6 +526,16 @@ pub fn run(args: InitArgs) -> i32 {
 
     for agent in &agents {
         let code = install_or_remove(*agent, &args, &cwd, home_ref);
+        if code != 0 {
+            return code;
+        }
+    }
+    if args.opencode {
+        let code = if args.uninstall {
+            crate::agent::opencode::uninstall(args.global, &cwd, home_ref, xdg.as_deref())
+        } else {
+            crate::agent::opencode::install(args.global, &cwd, home_ref, xdg.as_deref())
+        };
         if code != 0 {
             return code;
         }

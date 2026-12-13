@@ -189,11 +189,7 @@ fn hook_transform(input: &serde_json::Value, dene_path: &str) -> Option<serde_js
     if !should_wrap(command) {
         return None;
     }
-    let rewritten = format!(
-        "DENE_QUIET=1 {} run --apply -- sh -c {}",
-        dene_path,
-        shell_single_quote(command)
-    );
+    let rewritten = rewritten_command(command, dene_path)?;
     let mut updated = tool_input.clone();
     updated["command"] = serde_json::Value::String(rewritten);
     Some(serde_json::json!({
@@ -206,15 +202,36 @@ fn hook_transform(input: &serde_json::Value, dene_path: &str) -> Option<serde_js
     }))
 }
 
-pub fn run(_agent: String) -> i32 {
+fn rewritten_command(command: &str, dene_path: &str) -> Option<String> {
+    should_wrap(command).then(|| {
+        format!(
+            "DENE_QUIET=1 {} run --apply -- sh -c {}",
+            dene_path,
+            shell_single_quote(command)
+        )
+    })
+}
+
+pub fn run(args: crate::cli::HookArgs) -> i32 {
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    if args.agent == "opencode" {
+        // OpenCode plugin protocol: the command arrives as one argv
+        // element (after an optional --agent <name>); answer with
+        // {"command": "..."} when rewriting, {} to pass through.
+        let command = args.command.join(" ");
+        let answer = rewritten_command(&command, &exe)
+            .map(|c| serde_json::json!({ "command": c }))
+            .unwrap_or_else(|| serde_json::json!({}));
+        println!("{answer}");
+        return 0;
+    }
     let input = io::read_to_string(io::stdin()).unwrap_or_default();
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&input) {
-        let exe = std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        if let Some(out) = hook_transform(&value, &exe) {
-            println!("{out}");
-        }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&input)
+        && let Some(out) = hook_transform(&value, &exe)
+    {
+        println!("{out}");
     }
     0
 }
