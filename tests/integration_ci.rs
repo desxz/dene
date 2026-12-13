@@ -679,6 +679,36 @@ fn ci_oversized_workflow_is_rejected() {
     assert!(v["error"].as_str().unwrap().contains("too large"), "{v}");
 }
 
+#[test]
+fn ci_if_condition_skips_step() {
+    let p = Proj::new("ci-if-skip");
+    p.write(
+        "ci.yml",
+        r#"
+jobs:
+  build:
+    steps:
+      - name: Never
+        if: false
+        run: printf 'no\n' > skipped.txt
+      - name: Always
+        if: true
+        run: printf 'yes\n' > ran.txt
+      - name: Cross only
+        if: ${{ matrix.cross }}
+        run: printf 'cross\n' > cross.txt
+"#,
+    );
+    let out = p.dene(&["ci", "ci.yml"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("Skipping step 1"), "{text}");
+    assert!(text.contains("Skipping step 3"), "{text}");
+    assert!(!p.exists("skipped.txt"));
+    assert!(!p.exists("cross.txt"));
+    assert_eq!(p.read("ran.txt").as_deref(), Some("yes\n"));
+}
+
 #[cfg(unix)]
 #[test]
 fn ci_workspace_replaced_in_last_step_is_refused() {

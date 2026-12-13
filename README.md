@@ -191,7 +191,10 @@ step `working-directory:` and `shell:` (`bash`/`sh`/explicit path);
 `strategy.matrix` with `exclude`/`include`, expanded into one job per
 combination (named e.g. `build (os=ubuntu, node=20)`); and
 `${{ matrix.* }}` / `${{ env.* }}` substitution in names, `run:`
-scripts and env values. Remote `uses:` steps are skipped with a
+scripts and env values, and step `if:` conditions over `matrix.*`,
+`runner.os` and `env.*` (comparisons, `&&`/`||`/`!`,
+`always()`/`success()`/`failure()`; unknown expressions run the
+step). Remote `uses:` steps are skipped with a
 warning — your local checkout is used as-is. Other `${{ }}`
 expressions (e.g. `github.*`) are passed through literally.
 
