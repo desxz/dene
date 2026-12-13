@@ -115,7 +115,14 @@ pub fn unmount(mountpoint: &Path) {
         if !is_umount {
             cmd.arg("-u");
         }
-        let _ = cmd.arg(mountpoint).status();
+        // Best-effort teardown (possibly of a mount that never
+        // succeeded): never inherit stderr noise like fusermount's
+        // "not found in /etc/mtab" complaint.
+        cmd.arg(mountpoint)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = cmd.status();
     }
 }
 

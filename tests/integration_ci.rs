@@ -389,12 +389,20 @@ fn ci_step_shell_then_proceed() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(b"s\nprintf 'from-shell\\n' > shellstep.txt\nexit\n\n")
+    // Stage the writes: a shell with buffered stdin (dash) would
+    // otherwise swallow the final blank line before dene's next
+    // prompt reads it. Real terminals never have this problem.
+    let stdin = child.stdin.as_mut().unwrap();
+    stdin.write_all(b"s\n").unwrap();
+    stdin.flush().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    stdin
+        .write_all(b"printf 'from-shell\\n' > shellstep.txt\nexit\n")
         .unwrap();
+    stdin.flush().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    stdin.write_all(b"\n").unwrap();
+    stdin.flush().unwrap();
     drop(child.stdin.take());
     let out = wait_timeout(child, 20);
     assert!(out.status.success(), "{}", combined(&out));
