@@ -592,3 +592,98 @@ fn prompt_without_trailing_newline_still_applies() {
     assert!(out.status.success(), "{}", combined(&out));
     assert_eq!(p.read("src.txt").as_deref(), Some("changed\n"));
 }
+
+#[cfg(unix)]
+fn escaping_fixture(p: &Proj) -> std::path::PathBuf {
+    let outside = p.tmpdir.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "secret\n").unwrap();
+    std::os::unix::fs::symlink(&outside, p.dir.join("ext-link")).unwrap();
+    outside
+}
+
+#[cfg(unix)]
+#[test]
+fn escaping_symlink_is_neutralized() {
+    let p = Proj::new("symlink-escape");
+    p.write("src.txt", "hello\n");
+    let outside = escaping_fixture(&p);
+    let out = p.dene(
+        &[
+            "run",
+            "--apply",
+            "--",
+            "sh",
+            "-c",
+            "printf 'pwned\n' > ext-link/pwned.txt",
+        ],
+        "",
+    );
+    // The write fails loudly (dangling neutralized link) and the
+    // command's exit code is preserved; nothing reaches outside.
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("escapes the workspace"),
+        "{}",
+        combined(&out)
+    );
+    assert!(
+        !outside.join("pwned.txt").exists(),
+        "sandbox wrote through an escaping symlink into the outside dir"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn escaping_symlink_allowed_with_env_opt_in() {
+    use std::io::Write;
+    let p = Proj::new("symlink-allow");
+    p.write("src.txt", "hello\n");
+    let outside = escaping_fixture(&p);
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_dene"));
+    cmd.args([
+        "run",
+        "--apply",
+        "--",
+        "sh",
+        "-c",
+        "printf 'ok\n' > ext-link/pwned.txt",
+    ])
+    .current_dir(&p.dir)
+    .env("TMPDIR", &p.tmpdir)
+    .env("DENE_ALLOW_EXTERNAL_SYMLINKS", "1")
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"").unwrap();
+    drop(child.stdin.take());
+    let out = wait_timeout(child, 30);
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(outside.join("pwned.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn sandbox_root_replaced_by_symlink_is_refused() {
+    let p = Proj::new("sandbox-swap");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(
+        &[
+            "run",
+            "--apply",
+            "--",
+            "sh",
+            "-c",
+            "d=$PWD; cd /; rm -rf \"$d\"; ln -s /tmp \"$d\"",
+        ],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("sandbox integrity"),
+        "{}",
+        combined(&out)
+    );
+    assert_eq!(p.read("src.txt").as_deref(), Some("hello\n"));
+}

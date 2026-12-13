@@ -102,7 +102,7 @@ pub fn run(args: HammerArgs) -> i32 {
                     let env = command_env(source, worker.path(), bypass);
                     let started = Instant::now();
                     let timeout = args.timeout.map(std::time::Duration::from_secs);
-                    let (code, stdout, stderr) =
+                    let (mut code, stdout, mut stderr) =
                         match run_capture(command, worker.path(), &env, timeout) {
                             Ok(cap) => {
                                 let mut stderr = cap.stderr;
@@ -116,6 +116,12 @@ pub fn run(args: HammerArgs) -> i32 {
                             }
                             Err(e) => (1, String::new(), format!("spawn failed: {e}")),
                         };
+                    if code == 0
+                        && let Err(e) = worker.verify_intact()
+                    {
+                        code = 1;
+                        stderr.push_str(&format!("\nsnapshot integrity check failed: {e}\n"));
+                    }
                     if code != 0 {
                         any_failed.store(true, Ordering::SeqCst);
                     }

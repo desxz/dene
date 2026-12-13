@@ -286,6 +286,7 @@ still read.
 | Variable | Effect |
 |---|---|
 | `DENE_NO_OVERLAY=1` | Linux: skip the OverlayFS attempt (copy instead). `SNAP_NO_OVERLAY` is also honored. |
+| `DENE_ALLOW_EXTERNAL_SYMLINKS=1` | Keep workspace symlinks that point outside the tree verbatim in sandboxes (see Limitations). |
 | `CARGO_TARGET_DIR` | Respected as-is; dene only fills it in when unset (shared `target/` with bypass, sandbox-local without). |
 | `SHELL` | Shell opened by `ci` recovery / `--step` (`s` command). |
 | `TMPDIR` | Sandbox root (`$TMPDIR/dene_workspaces`, mode 0700). Keep it on the same filesystem as your workspace for CoW speed. |
@@ -339,6 +340,18 @@ Linux prebuilt binaries require glibc ≥ 2.35 (Ubuntu 22.04 era).
 - **No network/device special files.** FIFOs, sockets and device
   nodes are not cloned or applied; hardlinks become independent
   files inside the sandbox.
+- **Symlinks escaping the workspace are neutralized** in sandboxes
+  (replaced by a dangling link, with a warning) so commands cannot
+  write outside the tree through them; set
+  `DENE_ALLOW_EXTERNAL_SYMLINKS=1` to keep them verbatim. On Linux,
+  workspaces containing such symlinks skip OverlayFS and use the
+  copying snapshot instead.
+- **`dene ci` confines steps to the workspace**: `working-directory:`
+  values that resolve outside the sandbox are refused, sandbox roots
+  are integrity-checked between steps, and workflow files over 1 MiB
+  are rejected. Steps inherit your full shell environment — don't run
+  untrusted workflows with secrets exported; use a scrubbed
+  environment (`env -i PATH=$PATH dene ci ...`) for untrusted code.
 - **`.git` is never applied back.** It is cloned so git commands work
   in the sandbox, but diffs deliberately exclude it.
 - **Cache sharing is write-through.** With the default bypass,

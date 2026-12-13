@@ -35,6 +35,16 @@ fn unmount_binary() -> Option<PathBuf> {
         .find_map(|name| from_path(name))
 }
 
+/// Layer paths are interpolated into fuse-overlayfs `-o` options:
+/// commas, colons or whitespace would corrupt the option list (or
+/// inject extra options), so refuse and let the caller fall back.
+fn overlay_paths_safe(paths: &[&Path]) -> bool {
+    paths.iter().all(|p| {
+        let s = p.to_string_lossy();
+        !s.contains(',') && !s.contains(':') && !s.chars().any(|c| c.is_whitespace())
+    })
+}
+
 fn unsupported(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, message.to_string())
 }
@@ -63,9 +73,23 @@ pub fn try_mount(
     if lower_dirs.is_empty() {
         return Err(unsupported("no lower layers"));
     }
+    let mut all_paths: Vec<&Path> = lower_dirs.to_vec();
+    all_paths.extend([upper, work, mountpoint]);
+    if !overlay_paths_safe(&all_paths) {
+        return Err(unsupported("unsafe overlay path"));
+    }
+    match fs::symlink_metadata(mountpoint) {
+        Ok(md) if md.file_type().is_symlink() || !md.is_dir() => {
+            return Err(unsupported("mountpoint is not a real directory"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(mountpoint)?;
+        }
+        Err(e) => return Err(e),
+    }
     fs::create_dir_all(upper)?;
     fs::create_dir_all(work)?;
-    fs::create_dir_all(mountpoint)?;
     let lower = lower_dirs
         .iter()
         .map(|p| p.display().to_string())
@@ -137,6 +161,18 @@ mod tests {
         fs::write(&p, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         p
+    }
+
+    #[test]
+    fn overlay_paths_safe_rejects_option_breakers() {
+        assert!(overlay_paths_safe(&[Path::new("/tmp/a/b")]));
+        assert!(!overlay_paths_safe(&[Path::new("/tmp/a,b")]));
+        assert!(!overlay_paths_safe(&[Path::new("/tmp/a:b")]));
+        assert!(!overlay_paths_safe(&[Path::new("/tmp/a b")]));
+        assert!(!overlay_paths_safe(&[
+            Path::new("/tmp/ok"),
+            Path::new("/tmp/bad\npath")
+        ]));
     }
 
     #[test]

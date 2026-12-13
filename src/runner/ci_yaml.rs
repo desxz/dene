@@ -1,7 +1,7 @@
 use crate::backend::{create_snapshot, unique_sandbox_path};
 use crate::cache_bypass::{diff_excludes, snapshot_excludes};
 use crate::cli::CiArgs;
-use crate::diff_engine::{compute_diff, sync_dir};
+use crate::diff_engine::{DiffReport, compute_diff, sync_dir};
 use crate::runner::{
     apply_and_report, command_env, current_workspace, exit_code, report_error, run_inherit,
     run_shell_capture, run_shell_inherit,
@@ -343,6 +343,31 @@ fn step_title(step: &Step) -> String {
     String::new()
 }
 
+/// Resolve a step working-directory, confined to the workspace.
+/// A workflow must not be able to aim steps at paths outside the
+/// sandbox (absolute paths and `..` escapes are both refused).
+fn confined_cwd(ws: &Path, wd: Option<&str>) -> Result<PathBuf, String> {
+    let root = ws
+        .canonicalize()
+        .unwrap_or_else(|_| crate::backend::normalize_lexically(ws));
+    let Some(wd) = wd else {
+        return Ok(root);
+    };
+    let joined = if Path::new(wd).is_absolute() {
+        PathBuf::from(wd)
+    } else {
+        root.join(wd)
+    };
+    let resolved = joined
+        .canonicalize()
+        .unwrap_or_else(|_| crate::backend::normalize_lexically(&joined));
+    if resolved == root || resolved.starts_with(&root) {
+        Ok(resolved)
+    } else {
+        Err(format!("working-directory '{wd}' escapes workspace"))
+    }
+}
+
 /// `shell:` mapping: bash/sh get their conventional paths, an explicit
 /// path is used as-is, anything else (pwsh on a POSIX box) falls back to sh.
 fn shell_program(shell: Option<&str>) -> String {
@@ -371,6 +396,14 @@ pub fn run(args: CiArgs) -> i32 {
             );
         }
     };
+    if text.len() > 1_048_576 {
+        return report_error(
+            "ci",
+            args.json,
+            1,
+            format!("workflow too large: {} bytes (limit 1048576)", text.len()),
+        );
+    }
     let wf = parse_workflow(&text);
     if let Some(error) = &wf.parse_error {
         return report_error(
@@ -412,6 +445,11 @@ pub fn run(args: CiArgs) -> i32 {
         }
     };
 
+    let ws_canonical = ws
+        .path()
+        .canonicalize()
+        .expect("sandbox was just created by dene");
+
     let mut steps_run = 0usize;
     let mut steps_skipped = 0usize;
 
@@ -434,6 +472,15 @@ pub fn run(args: CiArgs) -> i32 {
             }
             let Some(script) = &step.run else { continue };
 
+            if let Err(e) = ws.verify_intact() {
+                return report_error(
+                    "ci",
+                    args.json,
+                    1,
+                    format!("sandbox integrity check failed: {e}"),
+                );
+            }
+
             // checkpoint before the step runs
             let checkpoint = match create_snapshot(ws.path(), &unique_sandbox_path(), &excludes) {
                 Ok(h) => h,
@@ -453,16 +500,14 @@ pub fn run(args: CiArgs) -> i32 {
             envs.extend(command_env(&source, ws.path(), bypass));
             let script_owned = substitute_exprs(script, &merged, "env");
             let script: &str = &script_owned;
-            let cwd: PathBuf = match step
-                .working_directory
-                .as_deref()
-                .or(job.working_directory.as_deref())
-                .or(wf.working_directory.as_deref())
-            {
-                Some(wd) if Path::new(wd).is_absolute() => PathBuf::from(wd),
-                Some(wd) => ws.path().join(wd),
-                None => ws.path().to_path_buf(),
-            };
+            let cwd = confined_cwd(
+                &ws_canonical,
+                step.working_directory
+                    .as_deref()
+                    .or(job.working_directory.as_deref())
+                    .or(wf.working_directory.as_deref()),
+            );
+            let shell_cwd: &Path = cwd.as_deref().unwrap_or_else(|_| ws.path());
             let program = shell_program(
                 step.shell
                     .as_deref()
@@ -480,7 +525,7 @@ pub fn run(args: CiArgs) -> i32 {
                             if answer.eq_ignore_ascii_case("s")
                                 || answer.eq_ignore_ascii_case("shell") =>
                         {
-                            spawn_shell(&cwd, &envs);
+                            spawn_shell(shell_cwd, &envs);
                         }
                         Some(answer)
                             if answer.eq_ignore_ascii_case("a")
@@ -507,20 +552,28 @@ pub fn run(args: CiArgs) -> i32 {
             let mut failed_output = (String::new(), String::new());
             loop {
                 attempt += 1;
-                let outcome = if args.json {
-                    run_shell_capture(script, &program, &cwd, &envs, timeout).map(|c| {
-                        let mut stderr = c.stderr;
-                        if c.timed_out {
-                            stderr.push_str(&format!(
-                                "\n[dene ci: step timed out after {}s]\n",
-                                args.timeout.unwrap_or_default()
-                            ));
+                let outcome = match &cwd {
+                    Err(msg) => Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        msg.clone(),
+                    )),
+                    Ok(cwd) => {
+                        if args.json {
+                            run_shell_capture(script, &program, cwd, &envs, timeout).map(|c| {
+                                let mut stderr = c.stderr;
+                                if c.timed_out {
+                                    stderr.push_str(&format!(
+                                        "\n[dene ci: step timed out after {}s]\n",
+                                        args.timeout.unwrap_or_default()
+                                    ));
+                                }
+                                (c.status, c.stdout, stderr)
+                            })
+                        } else {
+                            run_shell_inherit(script, &program, cwd, &envs, timeout)
+                                .map(|s| (s, String::new(), String::new()))
                         }
-                        (c.status, c.stdout, stderr)
-                    })
-                } else {
-                    run_shell_inherit(script, &program, &cwd, &envs, timeout)
-                        .map(|s| (s, String::new(), String::new()))
+                    }
                 };
                 let (code, stdout, stderr) = match outcome {
                     Ok((status, out, err)) => (exit_code(status), out, err),
@@ -588,7 +641,11 @@ pub fn run(args: CiArgs) -> i32 {
             steps_run += 1;
             if failed_code != 0 {
                 if args.json {
-                    let discarded = compute_diff(&source, ws.path(), &diff_excludes);
+                    let discarded = if ws.verify_intact().is_ok() {
+                        compute_diff(&source, ws.path(), &diff_excludes)
+                    } else {
+                        DiffReport::default()
+                    };
                     println!(
                         "{}",
                         serde_json::json!({
@@ -617,6 +674,14 @@ pub fn run(args: CiArgs) -> i32 {
         }
     }
 
+    if let Err(e) = ws.verify_intact() {
+        return report_error(
+            "ci",
+            args.json,
+            1,
+            format!("sandbox integrity check failed: {e}"),
+        );
+    }
     let report = compute_diff(&source, ws.path(), &diff_excludes);
     if args.json {
         let failures = if args.discard {
@@ -1012,6 +1077,31 @@ jobs:
         let wf = parse_workflow("jobs:\n  b:\n    runs-on: ubuntu-latest\n");
         assert_eq!(wf.jobs.len(), 1);
         assert!(wf.jobs[0].steps.is_empty());
+    }
+
+    #[test]
+    fn confined_cwd_rejects_escapes() {
+        let root = std::env::temp_dir().join(format!("dene-confined-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("ws/sub")).unwrap();
+        let ws = root.join("ws");
+        assert_eq!(confined_cwd(&ws, None).unwrap(), ws.canonicalize().unwrap());
+        assert!(confined_cwd(&ws, Some("sub")).unwrap().ends_with("sub"));
+        assert!(confined_cwd(&ws, Some("../outside")).is_err());
+        assert!(confined_cwd(&ws, Some("sub/../../outside")).is_err());
+        assert!(confined_cwd(&ws, Some("/etc")).is_err());
+        let inside_abs = ws.canonicalize().unwrap().join("sub");
+        assert_eq!(
+            confined_cwd(&ws, Some(inside_abs.to_str().unwrap())).unwrap(),
+            inside_abs
+        );
+        assert!(confined_cwd(&ws, Some("not-created-yet")).is_ok());
+        let missing = root.join("nope");
+        assert_eq!(
+            confined_cwd(&missing, None).unwrap(),
+            crate::backend::normalize_lexically(&missing)
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

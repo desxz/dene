@@ -295,7 +295,10 @@ fn worker_snapshot_failure_is_reported() {
     );
     assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
     let text = combined(&out);
-    assert!(text.contains("snapshot failed"), "{text}");
+    // Run 1's own sandbox was deleted by its script: integrity check
+    // fails it. Later runs fail at clone time (base gone) — both paths
+    // surface as snapshot failures in the report.
+    assert!(text.contains("snapshot integrity check failed"), "{text}");
 }
 
 #[cfg(unix)]

@@ -76,6 +76,14 @@ pub fn run(args: RunArgs) -> i32 {
     };
     let code = exit_code(status);
     let elapsed = started.elapsed();
+    if let Err(e) = handle.verify_intact() {
+        return report_error(
+            "run",
+            args.json,
+            1,
+            format!("sandbox integrity check failed: {e}"),
+        );
+    }
     let report = compute_diff(&source, handle.path(), &diff_excludes);
 
     if code != 0 {

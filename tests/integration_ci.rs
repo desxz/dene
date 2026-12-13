@@ -613,3 +613,120 @@ fn ci_discard_nonjson_success() {
     );
     assert!(!p.exists("made.txt"));
 }
+
+#[test]
+fn ci_working_directory_escape_is_step_failure() {
+    let p = Proj::new("ci-wd-escape");
+    p.write(
+        "ci.yml",
+        r#"
+jobs:
+  build:
+    steps:
+      - name: Escape
+        working-directory: ../outside
+        run: printf 'pwned\n' > pwned.txt
+"#,
+    );
+    let out = p.dene(&["ci", "--json", "ci.yml"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["failed_step"]["name"], serde_json::json!("Escape"));
+    assert!(
+        v["stderr"]
+            .as_str()
+            .is_some_and(|s| s.contains("escapes workspace")),
+        "{v}"
+    );
+    assert!(!p.tmpdir.join("dene_workspaces/outside/pwned.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn ci_workspace_replaced_by_step_is_refused() {
+    let p = Proj::new("ci-ws-swap");
+    p.write(
+        "ci.yml",
+        r#"
+jobs:
+  build:
+    steps:
+      - run: |
+          d=$PWD; cd /; rm -rf "$d"; ln -s /tmp "$d"
+      - run: echo never
+"#,
+    );
+    let out = p.dene(&["ci", "ci.yml"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("sandbox integrity"),
+        "{}",
+        combined(&out)
+    );
+}
+
+#[test]
+fn ci_oversized_workflow_is_rejected() {
+    let p = Proj::new("ci-too-large");
+    let big = format!(
+        "jobs:\n  b:\n    steps:\n      - run: echo hi\n# {}\n",
+        "x".repeat(1_100_000)
+    );
+    p.write("ci.yml", &big);
+    let out = p.dene(&["ci", "--json", "ci.yml"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v["error"].as_str().unwrap().contains("too large"), "{v}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ci_workspace_replaced_in_last_step_is_refused() {
+    let p = Proj::new("ci-ws-swap-last");
+    p.write(
+        "ci.yml",
+        r#"
+jobs:
+  build:
+    steps:
+      - run: |
+          d=$PWD; cd /; rm -rf "$d"; ln -s /tmp "$d"
+"#,
+    );
+    let out = p.dene(&["ci", "ci.yml"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("sandbox integrity"),
+        "{}",
+        combined(&out)
+    );
+    assert!(!p.exists("made.txt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn ci_json_replaced_workspace_failure_shape() {
+    let p = Proj::new("ci-ws-swap-json");
+    p.write(
+        "ci.yml",
+        r#"
+jobs:
+  build:
+    steps:
+      - name: Swap and fail
+        run: |
+          d=$PWD; cd /; rm -rf "$d"; ln -s /tmp "$d"; exit 9
+"#,
+    );
+    let out = p.dene(&["ci", "--json", "ci.yml"], "");
+    assert_eq!(out.status.code(), Some(9), "{}", combined(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["failed_step"]["name"], serde_json::json!("Swap and fail"));
+    assert_eq!(
+        v["discarded_changes"],
+        serde_json::json!({
+            "added": [], "modified": [], "deleted": [],
+            "added_dirs": [], "deleted_dirs": []
+        })
+    );
+}
