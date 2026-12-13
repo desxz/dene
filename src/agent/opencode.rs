@@ -226,7 +226,7 @@ export default DeneOpenCodePlugin;
 export { DeneOpenCodePlugin };
 "##;
 
-fn opencode_config_dir(home: Option<&Path>, xdg: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+pub(crate) fn config_dir(home: Option<&Path>, xdg: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     if let Some(x) = xdg.filter(|v| !v.is_empty()) {
         let p = PathBuf::from(x);
         if p.is_absolute() {
@@ -236,14 +236,14 @@ fn opencode_config_dir(home: Option<&Path>, xdg: Option<&std::ffi::OsStr>) -> Op
     home.map(|h| h.join(".config/opencode"))
 }
 
-fn opencode_plugin_path(
+pub(crate) fn plugin_path(
     global: bool,
     cwd: &Path,
     home: Option<&Path>,
     xdg: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf, String> {
     if global {
-        let base = opencode_config_dir(home, xdg)
+        let base = config_dir(home, xdg)
             .ok_or("HOME is not set and XDG_CONFIG_HOME is not set; cannot resolve the OpenCode config directory")?;
         Ok(base.join("plugins/dene.ts"))
     } else {
@@ -284,36 +284,13 @@ fn detect_opencode_version() -> Option<(u32, u32, u32)> {
     parse_opencode_version(&String::from_utf8_lossy(&out.stdout))
 }
 
-pub(crate) fn show(global: bool, cwd: &Path, home: Option<&Path>, xdg: Option<&std::ffi::OsStr>) {
-    match opencode_plugin_path(global, cwd, home, xdg) {
-        Ok(path) => {
-            let installed = fs::read_to_string(&path)
-                .map(|c| c.contains("\"hook\", \"opencode\""))
-                .unwrap_or(false);
-            println!(
-                "OpenCode: {} ({})",
-                if installed {
-                    "installed"
-                } else {
-                    "not installed"
-                },
-                path.display()
-            );
-        }
-        Err(m) => println!("OpenCode: unavailable ({m})"),
-    }
+pub(crate) fn plugin_hook_present(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .map(|c| c.contains("\"hook\", \"opencode\""))
+        .unwrap_or(false)
 }
 
-pub(crate) fn install(
-    global: bool,
-    cwd: &Path,
-    home: Option<&Path>,
-    xdg: Option<&std::ffi::OsStr>,
-) -> i32 {
-    let path = match opencode_plugin_path(global, cwd, home, xdg) {
-        Ok(p) => p,
-        Err(m) => return report_error("init", false, 1, m),
-    };
+pub(crate) fn install(path: &Path) -> i32 {
     if let Some(v) = detect_opencode_version()
         && !opencode_supported(v)
     {
@@ -327,7 +304,7 @@ pub(crate) fn install(
             ),
         );
     }
-    let existing = match fs::read_to_string(&path) {
+    let existing = match fs::read_to_string(path) {
         Ok(c) => Some(c),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
@@ -361,7 +338,7 @@ pub(crate) fn install(
             let write_result = fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))
                 .and_then(|()| {
-                    fs::write(&path, PLUGIN_TS)
+                    fs::write(path, PLUGIN_TS)
                         .map_err(|e| format!("cannot write {}: {e}", path.display()))
                 });
             match write_result {
@@ -379,19 +356,10 @@ pub(crate) fn install(
     }
 }
 
-pub(crate) fn uninstall(
-    global: bool,
-    cwd: &Path,
-    home: Option<&Path>,
-    xdg: Option<&std::ffi::OsStr>,
-) -> i32 {
-    let path = match opencode_plugin_path(global, cwd, home, xdg) {
-        Ok(p) => p,
-        Err(m) => return report_error("init", false, 1, m),
-    };
-    match fs::read_to_string(&path) {
+pub(crate) fn uninstall(path: &Path) -> i32 {
+    match fs::read_to_string(path) {
         Ok(content) if content.trim() == PLUGIN_TS.trim() => {
-            match fs::remove_file(&path)
+            match fs::remove_file(path)
                 .map_err(|e| format!("cannot remove {}: {e}", path.display()))
             {
                 Ok(()) => {
@@ -433,32 +401,32 @@ mod tests {
     fn opencode_paths_and_version_helpers() {
         let home = Path::new("/home/u");
         assert_eq!(
-            opencode_config_dir(Some(home), Some(std::ffi::OsStr::new("/xdg"))).unwrap(),
+            config_dir(Some(home), Some(std::ffi::OsStr::new("/xdg"))).unwrap(),
             Path::new("/xdg/opencode")
         );
         assert_eq!(
-            opencode_config_dir(Some(home), Some(std::ffi::OsStr::new("relative"))).unwrap(),
+            config_dir(Some(home), Some(std::ffi::OsStr::new("relative"))).unwrap(),
             Path::new("/home/u/.config/opencode")
         );
         assert_eq!(
-            opencode_config_dir(Some(home), Some(std::ffi::OsStr::new(""))).unwrap(),
+            config_dir(Some(home), Some(std::ffi::OsStr::new(""))).unwrap(),
             Path::new("/home/u/.config/opencode")
         );
         assert_eq!(
-            opencode_config_dir(Some(home), None).unwrap(),
+            config_dir(Some(home), None).unwrap(),
             Path::new("/home/u/.config/opencode")
         );
-        assert_eq!(opencode_config_dir(None, None), None);
+        assert_eq!(config_dir(None, None), None);
         let cwd = Path::new("/work/proj");
         assert_eq!(
-            opencode_plugin_path(false, cwd, Some(home), None).unwrap(),
+            plugin_path(false, cwd, Some(home), None).unwrap(),
             Path::new("/work/proj/.opencode/plugins/dene.ts")
         );
         assert_eq!(
-            opencode_plugin_path(true, cwd, Some(home), None).unwrap(),
+            plugin_path(true, cwd, Some(home), None).unwrap(),
             Path::new("/home/u/.config/opencode/plugins/dene.ts")
         );
-        assert!(opencode_plugin_path(true, cwd, None, None).is_err());
+        assert!(plugin_path(true, cwd, None, None).is_err());
 
         assert_eq!(parse_opencode_version("opencode v2.5.1"), Some((2, 5, 1)));
         assert_eq!(parse_opencode_version("1.18.29"), Some((1, 18, 29)));

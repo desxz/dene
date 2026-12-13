@@ -36,7 +36,7 @@ fn main() -> ExitCode {
         Commands::Run(args) => runner::single::run(args),
         Commands::Hammer(args) => runner::hammer::run(args),
         Commands::Ci(args) => runner::ci_yaml::run(args),
-        Commands::Init(args) => agent::init::run(args),
+        Commands::Init(args) => agent::run(args),
         Commands::Hook(args) => agent::hook::run(args),
     };
     ExitCode::from(code.clamp(0, 255) as u8)

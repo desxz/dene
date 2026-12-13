@@ -143,54 +143,53 @@ works too), and a single quoted shell snippet is executed via `sh -c`:
 ## Agent integration
 
 Install dene into your coding agent the way rtk does — one init
-command, idempotent and reversible:
+command per agent, idempotent and reversible. Every agent gets the
+same marked instructions block; agents that support command hooks
+additionally get transparent rewriting (opt-in with `--hook`):
+
+| Agent | Install | You get |
+|---|---|---|
+| Claude Code | `dene init --claude [--global] [--hook]` | Instructions in `CLAUDE.md` (or `~/.claude/CLAUDE.md`); with `--hook`, a PreToolUse Bash hook in `settings.json` |
+| OpenCode | `dene init --opencode [--global] [--hook]` | Instructions in `AGENTS.md`; with `--hook`, the TypeScript plugin (`.opencode/plugins/dene.ts`, global: `$XDG_CONFIG_HOME/opencode/plugins/dene.ts` or `~/.config/opencode/plugins/dene.ts`) |
+| Codex | `dene init --codex [--global]` | Instructions in `AGENTS.md` (or `~/.codex/AGENTS.md`) |
+| Copilot | `dene init --copilot` | Instructions in `.github/muse-instructions.md` |
+| Cursor | `dene init --cursor` | Instructions in `.cursor/rules/dene.mdc` |
 
 ```sh
-dene init --claude            # project CLAUDE.md instructions
-dene init --claude --global   # ~/.claude/CLAUDE.md (all projects)
-dene init --claude --hook     # + PreToolUse Bash hook in settings.json
-dene init --opencode          # OpenCode plugin (.opencode/plugins/dene.ts)
 dene init --show              # what's installed where
 dene init --claude --uninstall
 ```
 
-| Target | Flag | Installs |
-|---|---|---|
-| Claude Code | `--claude` | Instructions block in `CLAUDE.md` (project) or `~/.claude/CLAUDE.md` (`--global`); with `--hook`, also a PreToolUse Bash hook in `settings.json` |
-| Codex | `--codex` | Instructions block in `AGENTS.md` (project) or `~/.codex/AGENTS.md` (`--global`) |
-| Copilot | `--copilot` | Instructions block in `.github/muse-instructions.md` (project only) |
-| Cursor | `--cursor` | `.cursor/rules/dene.mdc` with frontmatter (project only) |
-| OpenCode | `--opencode` | TypeScript plugin at `.opencode/plugins/dene.ts` (project) or `$XDG_CONFIG_HOME/opencode/plugins/dene.ts` / `~/.config/opencode/plugins/dene.ts` (`--global`) |
+Hook behavior (Claude Code and OpenCode alike):
 
-Rules-file targets (Copilot, Cursor, Codex instructions) rely on the
-model following the block; the Claude hook and the OpenCode plugin
-rewrite *transparently* before execution.
+- *Mutating* Bash commands — build/test runners, formatters,
+  `rm`/`mv`/`cp`, in-place edits, file redirects — are rewritten to
+  run inside a snapshot (`DENE_QUIET=1 dene run --apply -- sh -c '...'`):
+  success applies the diff, failure rolls back with the exit code
+  preserved, and dene adds no output of its own. Rewritten Claude
+  commands ask for approval showing the modified command; OpenCode
+  judges the rewritten command with its own permission rules.
+- Read-only commands, `git` (dene never diffs `.git` — a wrapped
+  commit would be lost), unknown verbs and anything the hook cannot
+  parse pass through unchanged. The hook never blocks a call and
+  fails open on any error. Opt out per command with
+  `DENE_NO_HOOK=1 <command>`.
+- Before writing `settings.json`, init backs up the previous file to
+  `settings.json.bak` and preserves all existing content. Reinstalling
+  from a different dene path replaces the old registration instead of
+  duplicating it; uninstall removes the instructions block and the
+  hook entry, leaving everything else untouched. Project-scoped Claude
+  installs register the bare `dene` command (portable in repos);
+  `--global` installs use the absolute binary path.
 
-**Claude Code hook** (`dene hook claude`, registered in exec form with
-an absolute dene path for `--global`, bare `dene` for project scope):
-mutating Bash commands — build/test runners, formatters, `rm`/`mv`/`cp`,
-in-place edits, file redirects — are rewritten to run inside a snapshot
-with `DENE_QUIET=1`, so dene adds no output of its own. Rewritten
-commands ask for approval showing the modified command; read-only
-commands, `git` (dene never diffs `.git` — a wrapped commit would be
-lost), command substitutions and unknown verbs pass through unchanged,
-and the hook fails open on any parse problem. Opt out per command with
-`DENE_NO_HOOK=1 <command>`. Before writing settings, init backs up
-`settings.json` to `settings.json.bak` and preserves all existing
-content; reinstalling from a different dene path replaces the old
-registration instead of duplicating it.
-
-**OpenCode plugin** (`.opencode/plugins/dene.ts`, also installed by
-`dene init --opencode`): a thin TypeScript shim registering both the
-OpenCode 2.x (`setup` + `execute.before`) and 1.x
-(`tool.execute.before`, OpenCode ≥ 1.18.29) entrypoints. All decisions
-stay in the binary (`dene hook opencode [--agent <name>] <command>`);
-the plugin resolves dene via `PATH`, then `$DENE_BIN` (absolute path
-to a file named `dene`), then standard install directories, appends
-dene's directory to the spawned shell's `PATH`, and passes commands
-through unchanged on any failure. `dene init --opencode` refuses to
-install when it can read an OpenCode version older than 1.18.29 and
-never overwrites a modified plugin file.
+The OpenCode plugin is a thin TypeScript shim (both the 1.x
+`tool.execute.before` and 2.x `execute.before` entrypoints); all
+decisions stay in the binary (`dene hook opencode`). It resolves dene
+via `PATH`, then `$DENE_BIN` (absolute path to a file named `dene`),
+then standard install directories, appends dene's directory to the
+spawned shell's `PATH` so the bare `dene` in rewritten commands
+resolves to the judging binary, and needs OpenCode **≥ 1.18.29**
+(init checks the readable version and installs nothing if too old).
 
 Prefer a plugin install for Claude Code? This repo is also a
 marketplace:

@@ -126,47 +126,45 @@ shell 片段会通过 `sh -c` 执行：`dene run --apply -- "make && make test"`
 
 ## Agent 集成
 
-像 rtk 一样，用一条 init 命令把 dene 接入你的编程 agent——幂等且可逆：
+像 rtk 一样，一条 init 命令为每个 agent 安装 dene——幂等且可逆。所有 agent
+都得到同一份带标记的指令块；支持命令钩子的 agent 还可选择透明改写
+（用 `--hook` 启用）：
+
+| Agent | 安装 | 得到什么 |
+|---|---|---|
+| Claude Code | `dene init --claude [--global] [--hook]` | `CLAUDE.md` 中的指令（或 `~/.claude/CLAUDE.md`）；加 `--hook` 时在 `settings.json` 注册 PreToolUse Bash 钩子 |
+| OpenCode | `dene init --opencode [--global] [--hook]` | `AGENTS.md` 中的指令；加 `--hook` 时安装 TypeScript 插件（`.opencode/plugins/dene.ts`，全局为 `$XDG_CONFIG_HOME/opencode/plugins/dene.ts` 或 `~/.config/opencode/plugins/dene.ts`） |
+| Codex | `dene init --codex [--global]` | `AGENTS.md` 中的指令（或 `~/.codex/AGENTS.md`） |
+| Copilot | `dene init --copilot` | `.github/muse-instructions.md` 中的指令 |
+| Cursor | `dene init --cursor` | `.cursor/rules/dene.mdc` 中的指令 |
 
 ```sh
-dene init --claude            # 项目级 CLAUDE.md 指令
-dene init --claude --global   # ~/.claude/CLAUDE.md（所有项目）
-dene init --claude --hook     # + settings.json 中的 PreToolUse Bash 钩子
-dene init --opencode          # OpenCode 插件 (.opencode/plugins/dene.ts)
 dene init --show              # 查看安装状态
 dene init --claude --uninstall
 ```
 
-| 目标 | 标志 | 安装内容 |
-|---|---|---|
-| Claude Code | `--claude` | `CLAUDE.md` 中的指令块（项目级）或 `~/.claude/CLAUDE.md`（`--global`）；加 `--hook` 时还在 `settings.json` 注册 PreToolUse Bash 钩子 |
-| Codex | `--codex` | `AGENTS.md` 中的指令块（项目级）或 `~/.codex/AGENTS.md`（`--global`） |
-| Copilot | `--copilot` | `.github/muse-instructions.md` 中的指令块（仅项目级） |
-| Cursor | `--cursor` | 带 frontmatter 的 `.cursor/rules/dene.mdc`（仅项目级） |
-| OpenCode | `--opencode` | TypeScript 插件：项目级 `.opencode/plugins/dene.ts`；全局 `$XDG_CONFIG_HOME/opencode/plugins/dene.ts` 或 `~/.config/opencode/plugins/dene.ts` |
+钩子行为（Claude Code 与 OpenCode 一致）：
 
-规则文件类目标（Copilot、Cursor、Codex 指令）依赖模型遵循指令块；
-Claude 钩子与 OpenCode 插件则在执行前透明改写命令。
+- *变更类* Bash 命令——构建/测试运行器、格式化工具、`rm`/`mv`/`cp`、
+  原地编辑、文件重定向——会被改写为在快照中运行
+  （`DENE_QUIET=1 dene run --apply -- sh -c '...'`）：成功应用差异，
+  失败回滚并保留退出码，dene 本身不产生输出。Claude Code 中改写后的命令
+  会弹出确认（展示改写后的命令）；OpenCode 则按其自身权限规则评判改写后的命令。
+- 只读命令、`git`（dene 从不 diff `.git`——被包装的 commit 会丢失）、
+  未知动词与任何钩子无法解析的内容都原样透传。钩子永不拦截调用，
+  任何错误都放行（fail-open）。单条命令可用 `DENE_NO_HOOK=1 <command>` 退出包装。
+- 写入 `settings.json` 前，init 会把原文件备份为 `settings.json.bak`
+  并保留全部既有内容；从不同的 dene 路径重复安装会替换旧注册而不是叠加；
+  卸载会移除指令块与钩子条目，其余一切不动。项目级 Claude 安装注册裸
+  `dene` 命令（仓库内可移植）；`--global` 安装使用二进制绝对路径。
 
-**Claude Code 钩子**（`dene hook claude`，全局范围以绝对路径 exec-form 注册，
-项目范围用裸 `dene`）：会改写*变更类* Bash 命令——构建/测试运行器、
-格式化工具、`rm`/`mv`/`cp`、原地编辑、文件重定向——使其在快照中运行
-（带 `DENE_QUIET=1`，dene 本身不产生输出）。改写后的命令会弹出确认；
-只读命令、`git`（dene 从不 diff `.git`——被包装的 commit 会丢失）、
-命令替换与未知动词原样通过，任何解析问题都放行（fail-open）。
-单条命令可用 `DENE_NO_HOOK=1 <command>` 跳过包装。写入 settings 前，
-init 会把 `settings.json` 备份为 `settings.json.bak` 并保留全部既有内容；
-从不同 dene 路径重复安装会替换旧注册而不是叠加。
-
-**OpenCode 插件**（`.opencode/plugins/dene.ts`，也可由
-`dene init --opencode` 安装）：极薄的 TypeScript 垫片，同时注册
-OpenCode 2.x（`setup` + `execute.before`）与 1.x
-（`tool.execute.before`，需 OpenCode ≥ 1.18.29）入口。所有决策保留在
-二进制中（`dene hook opencode [--agent <name>] <command>`）；插件通过
-`PATH`、然后 `$DENE_BIN`（绝对路径且文件名为 dene）、再到标准安装目录
-解析 dene 二进制，把 dene 所在目录追加到 shell 的 `PATH`，任何失败都
-放行原命令。若能读到低于 1.18.29 的 OpenCode 版本，init 将拒绝安装；
-若插件文件已被用户修改过，init 也绝不覆盖。
+OpenCode 插件是极薄的 TypeScript 垫片（同时注册 1.x
+`tool.execute.before` 与 2.x `execute.before` 入口）。所有决策保留在
+二进制中（`dene hook opencode`）；插件先按 `PATH`、再 `$DENE_BIN`
+（绝对路径且文件名为 dene）、再标准安装目录解析 dene 二进制，把 dene
+所在目录追加到 shell 的 `PATH`，任何失败都放行原命令。
+它需要 OpenCode **≥ 1.18.29**（若能读到版本，init 会检查，
+过低则什么都不装）。
 
 更喜欢插件安装？本仓库本身也是一个 Claude Code 市场：
 

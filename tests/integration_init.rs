@@ -470,14 +470,14 @@ fn fake_opencode(dir: &std::path::Path, version: &str) -> String {
 #[test]
 fn init_opencode_project_installs_plugin() {
     let p = Proj::new("init-opencode");
-    let out = p.dene(&["init", "--opencode"], "");
+    let out = p.dene(&["init", "--opencode", "--hook"], "");
     assert!(out.status.success(), "{}", combined(&out));
     let plugin = fs::read_to_string(p.dir.join(".opencode/plugins/dene.ts")).unwrap();
     assert!(plugin.contains("\"tool.execute.before\""), "{plugin}");
     assert!(plugin.contains("\"execute.before\""), "{plugin}");
     assert!(plugin.contains("hook\", \"opencode\""), "{plugin}");
     // Re-run is a no-op.
-    let out = p.dene(&["init", "--opencode"], "");
+    let out = p.dene(&["init", "--opencode", "--hook"], "");
     assert!(out.status.success(), "{}", combined(&out));
     assert!(
         combined(&out).contains("already installed"),
@@ -492,7 +492,7 @@ fn init_opencode_global_uses_xdg() {
     let xdg = p.tmpdir.join("xdg");
     let out = dene_env(
         &p,
-        &["init", "--opencode", "--global"],
+        &["init", "--opencode", "--global", "--hook"],
         &[
             ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
             ("HOME", p.tmpdir.join("home").to_str().unwrap()),
@@ -510,7 +510,7 @@ fn init_opencode_global_without_xdg_uses_home_config() {
     fs::create_dir_all(&home).unwrap();
     let out = dene_env(
         &p,
-        &["init", "--opencode", "--global"],
+        &["init", "--opencode", "--global", "--hook"],
         &[("HOME", home.to_str().unwrap()), ("XDG_CONFIG_HOME", "")],
         "",
     );
@@ -523,7 +523,12 @@ fn init_opencode_global_without_xdg_uses_home_config() {
 fn init_opencode_rejects_too_old_version() {
     let p = Proj::new("init-opencode-old");
     let fakebin = fake_opencode(&p.tmpdir.join("bin"), "1.17.0");
-    let out = dene_env(&p, &["init", "--opencode"], &[("PATH", &fakebin)], "");
+    let out = dene_env(
+        &p,
+        &["init", "--opencode", "--hook"],
+        &[("PATH", &fakebin)],
+        "",
+    );
     assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
     assert!(combined(&out).contains("1.18.29"), "{}", combined(&out));
     assert!(!p.dir.join(".opencode/plugins/dene.ts").exists());
@@ -534,7 +539,12 @@ fn init_opencode_rejects_too_old_version() {
 fn init_opencode_accepts_new_version() {
     let p = Proj::new("init-opencode-new");
     let fakebin = fake_opencode(&p.tmpdir.join("bin"), "2.5.1");
-    let out = dene_env(&p, &["init", "--opencode"], &[("PATH", &fakebin)], "");
+    let out = dene_env(
+        &p,
+        &["init", "--opencode", "--hook"],
+        &[("PATH", &fakebin)],
+        "",
+    );
     assert!(out.status.success(), "{}", combined(&out));
     assert!(p.dir.join(".opencode/plugins/dene.ts").exists());
 }
@@ -544,7 +554,7 @@ fn init_opencode_refuses_overwrite_and_uninstalls_clean() {
     let p = Proj::new("init-opencode-guard");
     fs::create_dir_all(p.dir.join(".opencode/plugins")).unwrap();
     fs::write(p.dir.join(".opencode/plugins/dene.ts"), "// mine\n").unwrap();
-    let out = p.dene(&["init", "--opencode"], "");
+    let out = p.dene(&["init", "--opencode", "--hook"], "");
     assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
     assert!(
         combined(&out).contains("refusing to overwrite"),
@@ -563,7 +573,11 @@ fn init_opencode_refuses_overwrite_and_uninstalls_clean() {
 
     // Fresh install then uninstall removes the shipped file.
     let p2 = Proj::new("init-opencode-uninstall");
-    assert!(p2.dene(&["init", "--opencode"], "").status.success());
+    assert!(
+        p2.dene(&["init", "--opencode", "--hook"], "")
+            .status
+            .success()
+    );
     let out = p2.dene(&["init", "--opencode", "--uninstall"], "");
     assert!(out.status.success(), "{}", combined(&out));
     assert!(!p2.dir.join(".opencode/plugins/dene.ts").exists());
@@ -583,7 +597,7 @@ fn init_opencode_refuses_overwrite_and_uninstalls_clean() {
 fn init_opencode_blocked_paths_error() {
     let p = Proj::new("init-opencode-blocked");
     fs::write(p.dir.join(".opencode"), "i am a file").unwrap();
-    let out = p.dene(&["init", "--opencode"], "");
+    let out = p.dene(&["init", "--opencode", "--hook"], "");
     assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
     assert!(combined(&out).contains("cannot read"), "{}", combined(&out));
     let out = p.dene(&["init", "--opencode", "--uninstall"], "");
@@ -600,7 +614,7 @@ fn init_opencode_readonly_parent_errors() {
     let p = Proj::new("init-opencode-ro");
     fs::create_dir_all(p.dir.join(".opencode")).unwrap();
     fs::set_permissions(p.dir.join(".opencode"), fs::Permissions::from_mode(0o555)).unwrap();
-    let out = p.dene(&["init", "--opencode"], "");
+    let out = p.dene(&["init", "--opencode", "--hook"], "");
     fs::set_permissions(p.dir.join(".opencode"), fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
     assert!(
@@ -620,7 +634,11 @@ fn init_show_reports_opencode() {
         "{}",
         combined(&out)
     );
-    assert!(p.dene(&["init", "--opencode"], "").status.success());
+    assert!(
+        p.dene(&["init", "--opencode", "--hook"], "")
+            .status
+            .success()
+    );
     let out = p.dene(&["init", "--show", "--opencode"], "");
     assert!(
         combined(&out).contains("OpenCode: installed"),
@@ -673,7 +691,7 @@ fn init_opencode_global_without_home_or_xdg_errors() {
     let p = Proj::new("init-opencode-nohome");
     let out = dene_env(
         &p,
-        &["init", "--opencode", "--global"],
+        &["init", "--opencode", "--global", "--hook"],
         &[("HOME", ""), ("XDG_CONFIG_HOME", "")],
         "",
     );
@@ -703,7 +721,7 @@ fn init_opencode_readonly_plugins_dir_errors() {
         fs::Permissions::from_mode(0o555),
     )
     .unwrap();
-    let out = p.dene(&["init", "--opencode"], "");
+    let out = p.dene(&["init", "--opencode", "--hook"], "");
     fs::set_permissions(
         p.dir.join(".opencode/plugins"),
         fs::Permissions::from_mode(0o755),
@@ -722,7 +740,11 @@ fn init_opencode_readonly_plugins_dir_errors() {
 fn init_opencode_uninstall_remove_failure_errors() {
     use std::os::unix::fs::PermissionsExt;
     let p = Proj::new("init-opencode-uninstall-ro");
-    assert!(p.dene(&["init", "--opencode"], "").status.success());
+    assert!(
+        p.dene(&["init", "--opencode", "--hook"], "")
+            .status
+            .success()
+    );
     fs::set_permissions(
         p.dir.join(".opencode/plugins"),
         fs::Permissions::from_mode(0o555),
