@@ -67,6 +67,7 @@ $ dene undo base --yes
   - [`dene hammer`](#dene-hammer)
   - [`dene ci`](#dene-ci)
   - [`dene init` / `dene hook`](#dene-init--dene-hook)
+  - [`dene checkpoint`](#dene-checkpoint)
   - [Exit codes](#exit-codes)
 - [JSON output](#json-output)
 - [Configuration](#configuration)
@@ -109,6 +110,8 @@ sudo cp dene-v0.1.0-aarch64-apple-darwin/dene /usr/local/bin/
 
 # verify the download (Linux: sha256sum -c ...)
 shasum -a 256 -c dene-v0.1.0-aarch64-apple-darwin.tar.gz.sha256
+# Windows: extract dene-v0.1.0-x86_64-pc-windows-msvc.tar.gz and put
+# the folder containing dene.exe on your PATH
 ```
 
 Or build from source:
@@ -142,6 +145,10 @@ dene hammer -n 30 -j 8 -- pytest tests/auth
 
 # 5. Run a GitHub Actions workflow locally, with per-step checkpoints
 dene ci .github/workflows/ci.yml
+
+# 6. When your agent mangles the tree itself: inspect, then undo
+dene checkpoint status
+dene undo --yes
 ```
 
 The `--` separator is recommended but optional (`dene run cargo test`
@@ -159,8 +166,8 @@ config files:
 
 | Agent | Install | Instructions | With `--hook` |
 |---|---|---|---|
-| Claude Code | `dene init --claude [--global] [--hook]` | `CLAUDE.md` (global: `~/.claude/CLAUDE.md`) | PreToolUse Bash hook in `.claude/settings.json` (global: `~/.claude/settings.json`, absolute binary path) |
-| Codex | `dene init --codex [--global] [--hook]` | `AGENTS.md` (global: `$CODEX_HOME/AGENTS.md` or `~/.codex/AGENTS.md`) | PreToolUse hook in `.codex/hooks.json` (global: `$CODEX_HOME/hooks.json`) |
+| Claude Code | `dene init --claude [--global] [--hook]` | `CLAUDE.md` (global: `~/.claude/CLAUDE.md`) | PreToolUse Bash hook + session/per-turn checkpoints in `.claude/settings.json` (global: `~/.claude/settings.json`, absolute binary path) |
+| Codex | `dene init --codex [--global] [--hook]` | `AGENTS.md` (global: `$CODEX_HOME/AGENTS.md` or `~/.codex/AGENTS.md`) | PreToolUse hook + session/per-turn checkpoints in `.codex/hooks.json` (global: `$CODEX_HOME/hooks.json`) |
 | Copilot | `dene init --copilot [--global] [--hook]` | `.github/copilot-instructions.md` (global: `$COPILOT_HOME/copilot-instructions.md` or `~/.copilot/copilot-instructions.md`) | Managed hook file `.github/hooks/dene.json` (global: `$COPILOT_HOME/hooks/dene.json`) |
 | Cursor | `dene init --cursor [--global] [--hook]` | `.cursor/rules/dene.mdc` (project only) | `preToolUse` hook in `.cursor/hooks.json` (global: `~/.cursor/hooks.json`, hook-only) |
 | OpenCode | `dene init --opencode [--global] [--hook]` | `AGENTS.md` (global: `$XDG_CONFIG_HOME/opencode/AGENTS.md` or `~/.config/opencode/AGENTS.md`) | TypeScript plugin `.opencode/plugins/dene.ts` (global: config-dir `plugins/`) |
@@ -346,9 +353,10 @@ the checkpoint state; it asks first unless `--yes` is given. With
 automatically at session start (`session-<id>`), so a whole
 agent session's edits can be rolled back with one restore. The
 same hooks also checkpoint before every turn (`turn-<session>-…`,
-newest 20 kept per session), so `dene undo` rolls back a single
-turn; `dene checkpoint status` shows exactly what changed since
-any checkpoint.
+newest 20 kept per session — only hook-created turn checkpoints
+are pruned, manual and session checkpoints never are), so
+`dene undo` rolls back a single turn; `dene checkpoint status`
+shows exactly what changed since any checkpoint.
 
 ### Exit codes
 

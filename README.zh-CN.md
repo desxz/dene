@@ -58,6 +58,7 @@ $ dene undo base --yes
   - [`dene hammer`](#dene-hammer)
   - [`dene ci`](#dene-ci)
   - [`dene init` / `dene hook`](#dene-init--dene-hook)
+  - [`dene checkpoint`](#dene-checkpoint)
   - [退出码](#退出码)
 - [JSON 输出](#json-输出)
 - [配置](#配置)
@@ -95,6 +96,7 @@ sudo cp dene-v0.1.0-aarch64-apple-darwin/dene /usr/local/bin/
 
 # 校验下载完整性（Linux：sha256sum -c ...）
 shasum -a 256 -c dene-v0.1.0-aarch64-apple-darwin.tar.gz.sha256
+# Windows：解压 dene-v0.1.0-x86_64-pc-windows-msvc.tar.gz，把含 dene.exe 的目录加入 PATH
 ```
 
 或从源码构建：
@@ -127,6 +129,10 @@ dene hammer -n 30 -j 8 -- pytest tests/auth
 
 # 5. 在本地运行 GitHub Actions 工作流，每步都有检查点快照
 dene ci .github/workflows/ci.yml
+
+# 6. 当 agent 把工作区本身弄乱时：查看变化，然后撤销
+dene checkpoint status
+dene undo --yes
 ```
 
 `--` 分隔符推荐但非必需（`dene run cargo test` 也可以），单个带引号的
@@ -141,8 +147,8 @@ shell 片段会通过 `sh -c` 执行：`dene run --apply -- "make && make test"`
 
 | Agent | 安装 | 指令 | 加 `--hook` 时 |
 |---|---|---|---|
-| Claude Code | `dene init --claude [--global] [--hook]` | `CLAUDE.md`（全局：`~/.claude/CLAUDE.md`） | `.claude/settings.json` 中的 PreToolUse Bash 钩子（全局：`~/.claude/settings.json`，绝对二进制路径） |
-| Codex | `dene init --codex [--global] [--hook]` | `AGENTS.md`（全局：`$CODEX_HOME/AGENTS.md` 或 `~/.codex/AGENTS.md`） | `.codex/hooks.json` 中的 PreToolUse 钩子（全局：`$CODEX_HOME/hooks.json`） |
+| Claude Code | `dene init --claude [--global] [--hook]` | `CLAUDE.md`（全局：`~/.claude/CLAUDE.md`） | `.claude/settings.json` 中的 PreToolUse Bash 钩子 + 会话/逐轮检查点（全局：`~/.claude/settings.json`，绝对二进制路径） |
+| Codex | `dene init --codex [--global] [--hook]` | `AGENTS.md`（全局：`$CODEX_HOME/AGENTS.md` 或 `~/.codex/AGENTS.md`） | `.codex/hooks.json` 中的 PreToolUse 钩子 + 会话/逐轮检查点（全局：`$CODEX_HOME/hooks.json`） |
 | Copilot | `dene init --copilot [--global] [--hook]` | `.github/copilot-instructions.md`（全局：`$COPILOT_HOME/copilot-instructions.md` 或 `~/.copilot/copilot-instructions.md`） | 受管理的钩子文件 `.github/hooks/dene.json`（全局：`$COPILOT_HOME/hooks/dene.json`） |
 | Cursor | `dene init --cursor [--global] [--hook]` | `.cursor/rules/dene.mdc`（仅项目） | `.cursor/hooks.json` 中的 `preToolUse` 钩子（全局：`~/.cursor/hooks.json`，仅钩子） |
 | OpenCode | `dene init --opencode [--global] [--hook]` | `AGENTS.md`（全局：`$XDG_CONFIG_HOME/opencode/AGENTS.md` 或 `~/.config/opencode/AGENTS.md`） | TypeScript 插件 `.opencode/plugins/dene.ts`（全局：配置目录 `plugins/`） |
@@ -297,8 +303,9 @@ dene undo [LABEL] [--yes]        # 一词还原：最新（或具名）检查点
 回检查点状态；除非 `--yes`，先询问。加 `--hook` 时，Claude Code 与 Codex
 安装会在会话开始自动拍检查点（`session-<id>`），整个 agent 会话的编辑
 可用一次 restore 回滚。同一钩子还会在每轮对话前拍检查点
-（`turn-<session>-…`，每会话保留最新 20 个），所以 `dene undo` 可回滚
-单轮；`dene checkpoint status` 则精确展示检查点以来的全部变化。
+（`turn-<session>-…`，每会话保留最新 20 个——只修剪钩子创建的逐轮检查点，
+手动与会话检查点永不自动修剪），所以 `dene undo` 可回滚单轮；
+`dene checkpoint status` 则精确展示检查点以来的全部变化。
 
 ### 退出码
 
