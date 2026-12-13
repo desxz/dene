@@ -661,7 +661,116 @@ fn run_keep_sandbox_skips_retention() {
     let out = p.dene(&["checkpoint", "list"], "");
     let list_text = combined(&out);
     assert!(
-        !list_text.lines().any(|l| l.starts_with("run-")),
-        "{list_text}"
+        list_text.lines().any(|l| l.starts_with("run-")),
+        "keep-sandbox no longer blocks retention: {list_text}"
+    );
+}
+
+#[test]
+fn run_retention_delta_preserves_intervening_edits() {
+    #[cfg(target_os = "linux")]
+    let _ = (); // overlay runs also retain via delta (engine-independent)
+    let p = Proj::new("run-delta");
+    p.write("f.txt", "v1\n");
+    p.write("other.txt", "keep me\n");
+    let out = p.dene(
+        &["run", "--apply", "--", "sh", "-c", "printf v2 > f.txt"],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    // Intervening user edit to an untouched file must survive undo.
+    p.write("other.txt", "user edit after run\n");
+    let out = p.dene(&["undo", "--yes"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("f.txt").as_deref(), Some("v1\n"));
+    assert_eq!(
+        p.read("other.txt").as_deref(),
+        Some("user edit after run\n")
+    );
+}
+
+#[test]
+fn run_no_retain_flag_and_env() {
+    let p = Proj::new("run-noretain");
+    p.write("f.txt", "v1\n");
+    let out = p.dene(
+        &[
+            "run",
+            "--apply",
+            "--no-retain",
+            "--",
+            "sh",
+            "-c",
+            "printf v2 > f.txt",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let out = dene_env(
+        &p,
+        &["run", "--apply", "--", "sh", "-c", "printf v3 > f.txt"],
+        &[("DENE_RUN_RETENTION", "0")],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let out = p.dene(&["checkpoint", "list"], "");
+    let text = combined(&out);
+    assert!(!text.lines().any(|l| l.starts_with("run-")), "{text}");
+}
+
+#[test]
+fn run_quiet_retention_default_off_env_force_on() {
+    let p = Proj::new("run-quiet-retain");
+    p.write("f.txt", "v1\n");
+    let out = dene_env(
+        &p,
+        &["run", "--apply", "--", "sh", "-c", "printf v2 > f.txt"],
+        &[("DENE_QUIET", "1")],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let out = p.dene(&["checkpoint", "list"], "");
+    assert!(
+        !combined(&out).lines().any(|l| l.starts_with("run-")),
+        "{}",
+        combined(&out)
+    );
+    let out = dene_env(
+        &p,
+        &["run", "--apply", "--", "sh", "-c", "printf v3 > f.txt"],
+        &[("DENE_QUIET", "1"), ("DENE_RUN_RETENTION", "1")],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let out = p.dene(&["checkpoint", "list"], "");
+    assert!(
+        combined(&out).lines().any(|l| l.starts_with("run-")),
+        "{}",
+        combined(&out)
+    );
+}
+
+#[test]
+fn run_keep_sandbox_still_retains_delta() {
+    let p = Proj::new("run-keep-retains");
+    p.write("f.txt", "v1\n");
+    let out = p.dene(
+        &[
+            "run",
+            "--apply",
+            "--keep-sandbox",
+            "--",
+            "sh",
+            "-c",
+            "printf v2 > f.txt",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let out = p.dene(&["checkpoint", "list"], "");
+    assert!(
+        combined(&out).lines().any(|l| l.starts_with("run-")),
+        "{}",
+        combined(&out)
     );
 }

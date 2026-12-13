@@ -29,10 +29,19 @@ pub(crate) struct Meta {
     pub(crate) label: String,
     pub(crate) workspace: String,
     pub(crate) created: u64,
-    /// Who created this checkpoint: "" (manual/session CLI) or
-    /// "turn" (hook per-turn). Pruning only ever touches "turn".
+    /// Who created this checkpoint: "" (manual/session CLI),
+    /// "turn" (hook per-turn) or "run" (run delta retention).
+    /// Pruning only ever touches its own origin.
     #[serde(default)]
     origin: String,
+    /// Delta checkpoints only: paths the run created (deleted
+    /// again on restore). Empty for full-tree checkpoints.
+    #[serde(default)]
+    pub(crate) added: Vec<String>,
+    #[serde(default)]
+    pub(crate) added_dirs: Vec<String>,
+    #[serde(default)]
+    pub(crate) deleted_dirs: Vec<String>,
 }
 
 pub(crate) fn ensure_store() -> Result<PathBuf, String> {
@@ -176,11 +185,8 @@ fn latest_at(root: &Path, key: &str) -> Option<(String, Meta)> {
 
 /// Resolve a label to its intact tree path (shared by restore
 /// and status; a replaced or missing tree is an error).
-fn tree_for(root: &Path, workspace: &Path, label: &str) -> Result<PathBuf, String> {
-    let key = workspace_key(workspace);
-    let (id, _) = find_meta(root, &key, label)
-        .ok_or_else(|| format!("no checkpoint named {label} for this workspace"))?;
-    let tree = root.join(&id);
+fn intact_tree(root: &Path, id: &str, label: &str) -> Result<PathBuf, String> {
+    let tree = root.join(id);
     let intact = fs::symlink_metadata(&tree)
         .map(|md| md.is_dir() && !md.file_type().is_symlink())
         .unwrap_or(false);
@@ -193,6 +199,13 @@ fn tree_for(root: &Path, workspace: &Path, label: &str) -> Result<PathBuf, Strin
     Ok(tree)
 }
 
+fn tree_for(root: &Path, workspace: &Path, label: &str) -> Result<PathBuf, String> {
+    let key = workspace_key(workspace);
+    let (id, _) = find_meta(root, &key, label)
+        .ok_or_else(|| format!("no checkpoint named {label} for this workspace"))?;
+    intact_tree(root, &id, label)
+}
+
 /// What changed since a checkpoint, from the workspace's point
 /// of view: added = exists now but not in the checkpoint.
 pub(crate) fn status_at(
@@ -200,7 +213,13 @@ pub(crate) fn status_at(
     workspace: &Path,
     label: &str,
 ) -> Result<crate::diff_engine::DiffReport, String> {
-    let tree = tree_for(root, workspace, label)?;
+    let key = workspace_key(workspace);
+    let (id, meta) = find_meta(root, &key, label)
+        .ok_or_else(|| format!("no checkpoint named {label} for this workspace"))?;
+    let tree = intact_tree(root, &id, label)?;
+    if meta.origin == "run" {
+        return status_delta(&meta, &tree, workspace);
+    }
     let excludes = crate::cache_bypass::diff_excludes(workspace, true);
     Ok(crate::diff_engine::compute_diff(
         &tree, workspace, &excludes,
@@ -225,6 +244,9 @@ fn create_at(root: &Path, workspace: &Path, label: &str, origin: &str) -> Result
         workspace: key,
         created: now_secs(),
         origin: origin.to_string(),
+        added: Vec::new(),
+        added_dirs: Vec::new(),
+        deleted_dirs: Vec::new(),
     };
     let sidecar = root.join(format!("{id}.json"));
     let content = serde_json::to_string_pretty(&meta).unwrap();
@@ -317,6 +339,358 @@ fn prune_labeled_at(root: &Path, key: &str, prefix: &str, keep: usize, origin: &
     }
 }
 
+/// Retention policy for automatic checkpoints: how many
+/// `run-`/`turn-` checkpoints to keep per workspace and the
+/// total store budget. Env-tunable; invalid values fall back
+/// to the defaults.
+pub(crate) struct RetentionPolicy {
+    pub(crate) keep_run: usize,
+    pub(crate) keep_turn: usize,
+    pub(crate) budget_bytes: u64,
+}
+
+fn env_num<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name).ok().and_then(|v| v.parse::<T>().ok())
+}
+
+pub(crate) fn retention_policy() -> RetentionPolicy {
+    RetentionPolicy {
+        keep_run: env_num::<usize>("DENE_CHECKPOINT_KEEP_RUN").unwrap_or(20),
+        keep_turn: env_num::<usize>("DENE_CHECKPOINT_KEEP_TURN").unwrap_or(20),
+        budget_bytes: env_num::<u64>("DENE_CHECKPOINT_BUDGET_MB")
+            .map(|mb| mb.saturating_mul(1024 * 1024))
+            .unwrap_or(1024 * 1024 * 1024),
+    }
+}
+
+/// Whether `dene run` should retain a pre-run checkpoint:
+/// explicit `--no-retain` and `DENE_RUN_RETENTION=0` always
+/// disable; hook/quiet mode disables unless explicitly
+/// `DENE_RUN_RETENTION=1`.
+pub(crate) fn retention_allowed(quiet: bool, no_retain: bool) -> bool {
+    if no_retain {
+        return false;
+    }
+    match std::env::var_os("DENE_RUN_RETENTION").as_deref() {
+        Some(v) if v == "0" => false,
+        Some(v) if v == "1" => true,
+        _ => !quiet,
+    }
+}
+
+/// Retention entry point shared by `dene run` and MCP:
+/// policy gate + delta capture, best-effort. Some(label)
+/// when a checkpoint was retained.
+pub(crate) fn try_retain_delta(
+    workspace: &Path,
+    report: &crate::diff_engine::DiffReport,
+    quiet: bool,
+    no_retain: bool,
+) -> Option<String> {
+    if report.is_empty() || !retention_allowed(quiet, no_retain) {
+        return None;
+    }
+    let label = format!("run-{}", now_nanos());
+    create_run_delta(workspace, report, &label)
+        .ok()
+        .map(|m| m.label)
+}
+
+/// Total bytes of regular files under the store (symlinks
+/// counted by link length from metadata, never followed).
+fn store_bytes(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.metadata().ok().map(|md| (e.path(), md)))
+        {
+            if entry.1.is_dir() && !entry.1.file_type().is_symlink() {
+                stack.push(entry.0);
+            } else {
+                total += entry.1.len();
+            }
+        }
+    }
+    total
+}
+
+/// Evict oldest automatic checkpoints (run/turn origins)
+/// until the store fits the budget. Manual checkpoints are
+/// never evicted; with nothing left to evict this stops.
+fn evict_to_budget(root: &Path, budget: u64) {
+    while store_bytes(root) > budget {
+        let oldest = read_metas(root)
+            .into_iter()
+            .filter(|(_, m)| m.origin == "run" || m.origin == "turn")
+            .min_by_key(|(id, m)| sort_key(id, m));
+        match oldest {
+            Some((id, _)) => {
+                remove_tree_guarded(&root.join(&id));
+                let _ = fs::remove_file(root.join(format!("{id}.json")));
+            }
+            None => break,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn symlink_at(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(not(unix))]
+fn symlink_at(_target: &Path, _link: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "symlink capture requires unix",
+    ))
+}
+
+/// Relative paths of all non-directory entries under `dir`
+/// (files and symlinks), recursively.
+fn walk_files(dir: &Path, base: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        let ft = entry.file_type();
+        if ft.as_ref().is_ok_and(|ft| ft.is_dir()) {
+            walk_files(&path, base, out);
+        } else if ft.as_ref().is_ok_and(|ft| ft.is_file() || ft.is_symlink()) {
+            out.push(path.strip_prefix(base).unwrap().to_path_buf());
+        }
+    }
+}
+
+fn path_strings(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Capture a delta checkpoint: pre-images of exactly the
+/// paths the run modified or deleted, plus a manifest of what
+/// it added. Cost is O(changed bytes), independent of tree
+/// size and engine. Call while the workspace still holds the
+/// pre-run state (right before applying).
+pub(crate) fn create_run_delta(
+    workspace: &Path,
+    report: &crate::diff_engine::DiffReport,
+    label: &str,
+) -> Result<Meta, String> {
+    let root = ensure_store()?;
+    create_run_delta_at(&root, workspace, report, label, &new_id())
+}
+
+/// Copy one pre-image (regular file via CoW clone, symlink
+/// recreated as a link) into the retained tree.
+fn capture_one(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let md = fs::symlink_metadata(src)?;
+    if md.file_type().is_symlink() {
+        let target = fs::read_link(src)?;
+        symlink_at(&target, dst)
+    } else {
+        crate::backend::clone_one_file(src, dst)?;
+        let _ = fs::set_permissions(dst, md.permissions());
+        Ok(())
+    }
+}
+
+fn create_run_delta_at(
+    root: &Path,
+    workspace: &Path,
+    report: &crate::diff_engine::DiffReport,
+    label: &str,
+    id: &str,
+) -> Result<Meta, String> {
+    let key = workspace_key(workspace);
+    if find_meta(root, &key, label).is_some() {
+        return Err(format!(
+            "checkpoint {label} already exists for this workspace"
+        ));
+    }
+    let dir = root.join(id);
+    let captured = (|| -> Result<(), String> {
+        fs::create_dir_all(&dir).map_err(|e| format!("cannot create checkpoint: {e}"))?;
+        for rel in report.modified.iter().chain(&report.deleted) {
+            let src = workspace.join(rel);
+            let dst = dir.join(rel);
+            let parent = dst.parent().unwrap_or(&dir);
+            if let Err(e) = fs::create_dir_all(parent) {
+                return Err(format!("cannot create checkpoint: {e}"));
+            }
+            if let Err(e) = capture_one(&src, &dst) {
+                return Err(format!("cannot capture {}: {e}", rel.display()));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = captured {
+        remove_tree_guarded(&dir);
+        return Err(e);
+    }
+    let meta = Meta {
+        label: label.to_string(),
+        workspace: key.clone(),
+        created: now_secs(),
+        origin: "run".to_string(),
+        added: path_strings(&report.added),
+        added_dirs: path_strings(&report.added_dirs),
+        deleted_dirs: path_strings(&report.deleted_dirs),
+    };
+    let sidecar = root.join(format!("{id}.json"));
+    if let Err(e) = fs::write(&sidecar, serde_json::to_string_pretty(&meta).unwrap()) {
+        remove_tree_guarded(&dir);
+        return Err(format!("cannot write {}: {e}", sidecar.display()));
+    }
+    let policy = retention_policy();
+    prune_labeled_at(root, &key, "run-", policy.keep_run, "run");
+    evict_to_budget(root, policy.budget_bytes);
+    Ok(meta)
+}
+
+fn same_content(a: &Path, b: &Path) -> bool {
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => {
+            ma.len() == mb.len()
+                && matches!(
+                    (crate::diff_engine::file_hash(a), crate::diff_engine::file_hash(b)),
+                    (Some(x), Some(y)) if x == y
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Status for delta checkpoints: compare retained pre-images
+/// and the manifest against the current workspace (only the
+/// paths the run touched — intervening edits elsewhere are
+/// not this checkpoint's business).
+fn status_delta(
+    meta: &Meta,
+    tree: &Path,
+    workspace: &Path,
+) -> Result<crate::diff_engine::DiffReport, String> {
+    use crate::diff_engine::DiffReport;
+    let mut report = DiffReport::default();
+    let mut rels = Vec::new();
+    walk_files(tree, tree, &mut rels);
+    for rel in rels {
+        let retained = tree.join(&rel);
+        let current = workspace.join(&rel);
+        let retained_link = fs::symlink_metadata(&retained)
+            .map(|md| md.file_type().is_symlink())
+            .unwrap_or(false);
+        if retained_link {
+            let same = fs::read_link(&current)
+                .is_ok_and(|t| fs::read_link(&retained).is_ok_and(|rt| rt == t));
+            if !same {
+                if fs::symlink_metadata(&current).is_ok() {
+                    report.modified.push(rel);
+                } else {
+                    report.deleted.push(rel);
+                }
+            }
+        } else if fs::symlink_metadata(&current).is_err() {
+            report.deleted.push(rel);
+        } else if !same_content(&retained, &current) {
+            report.modified.push(rel);
+        }
+    }
+    for rel in &meta.added {
+        if fs::symlink_metadata(workspace.join(rel)).is_ok() {
+            report.added.push(PathBuf::from(rel));
+        }
+    }
+    for rel in &meta.added_dirs {
+        if fs::symlink_metadata(workspace.join(rel))
+            .map(|md| md.is_dir())
+            .unwrap_or(false)
+        {
+            report.added_dirs.push(PathBuf::from(rel));
+        }
+    }
+    for rel in &meta.deleted_dirs {
+        if fs::symlink_metadata(workspace.join(rel)).is_err() {
+            report.deleted_dirs.push(PathBuf::from(rel));
+        }
+    }
+    Ok(report)
+}
+
+/// Copy a retained symlink back over whatever sits at dst.
+fn copy_link_back(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let target = fs::read_link(src)?;
+    let _ = fs::remove_file(dst);
+    symlink_at(&target, dst)
+}
+
+/// Restore a delta checkpoint: copy pre-images back, delete
+/// what the run added, recreate what it removed. Paths the
+/// run never touched (including intervening user edits) are
+/// left alone. Returns the inverse of the pre-restore status
+/// as the report (what the restore changed).
+fn restore_delta(
+    meta: &Meta,
+    tree: &Path,
+    workspace: &Path,
+) -> Result<crate::diff_engine::DiffReport, String> {
+    let before = status_delta(meta, tree, workspace)?;
+    let mut rels = Vec::new();
+    walk_files(tree, tree, &mut rels);
+    for rel in &rels {
+        let src = tree.join(rel);
+        let dst = workspace.join(rel);
+        let parent = dst.parent().unwrap_or(workspace);
+        if let Err(e) = fs::create_dir_all(parent) {
+            return Err(format!("cannot restore {}: {e}", rel.display()));
+        }
+        let result = if fs::symlink_metadata(&src)
+            .map(|md| md.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            copy_link_back(&src, &dst)
+        } else {
+            fs::copy(&src, &dst).map(|_| {
+                let _ = fs::metadata(&src).map(|md| fs::set_permissions(&dst, md.permissions()));
+            })
+        };
+        if let Err(e) = result {
+            return Err(format!("cannot restore {}: {e}", rel.display()));
+        }
+    }
+    for rel in &meta.added {
+        let path = workspace.join(rel);
+        if fs::symlink_metadata(&path).is_ok_and(|md| !md.is_dir()) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    for rel in &meta.deleted_dirs {
+        if let Err(e) = fs::create_dir_all(workspace.join(rel)) {
+            return Err(format!("cannot restore {rel}: {e}"));
+        }
+    }
+    let mut added_dirs: Vec<PathBuf> = meta.added_dirs.iter().map(PathBuf::from).collect();
+    added_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for rel in added_dirs {
+        let _ = fs::remove_dir(workspace.join(&rel));
+    }
+    Ok(crate::diff_engine::DiffReport {
+        added: before.deleted,
+        modified: before.modified,
+        deleted: before.added,
+        added_dirs: before.deleted_dirs,
+        deleted_dirs: before.added_dirs,
+    })
+}
+
 /// Hook entry point for per-turn checkpoints: ensure the
 /// store, create, then prune older turns of the same session.
 /// Returns whether the checkpoint was created; every failure
@@ -327,20 +701,17 @@ pub(crate) fn create_turn_checkpoint(workspace: &Path, label: &str, prefix: &str
     };
     let created = create_at(&root, workspace, label, "turn").is_ok();
     if created {
-        prune_labeled_at(&root, &workspace_key(workspace), prefix, 20, "turn");
+        let policy = retention_policy();
+        prune_labeled_at(
+            &root,
+            &workspace_key(workspace),
+            prefix,
+            policy.keep_turn,
+            "turn",
+        );
+        evict_to_budget(&root, policy.budget_bytes);
     }
     created
-}
-
-/// Create an auto-retention checkpoint from the workspace's
-/// current tree (used by `dene run` right before applying, so
-/// the retained tree is the exact pre-run state), then prune
-/// older `run-…` checkpoints beyond the newest 20.
-pub(crate) fn create_run_checkpoint(workspace: &Path, label: &str) -> Result<Meta, String> {
-    let root = ensure_store()?;
-    let meta = create_at(&root, workspace, label, "")?;
-    prune_labeled_at(&root, &workspace_key(workspace), "run-", 20, "");
-    Ok(meta)
 }
 
 pub(crate) fn drop_at(root: &Path, workspace: &Path, label: &str) -> Result<(), String> {
@@ -374,7 +745,10 @@ pub(crate) fn restore_core(
     label: &str,
     assume_yes: bool,
 ) -> Result<crate::diff_engine::DiffReport, String> {
-    let tree = tree_for(root, workspace, label)?;
+    let key = workspace_key(workspace);
+    let (id, meta) = find_meta(root, &key, label)
+        .ok_or_else(|| format!("no checkpoint named {label} for this workspace"))?;
+    let tree = intact_tree(root, &id, label)?;
     if !assume_yes {
         let answer = crate::ui::prompt_line(&format!(
             "Restore checkpoint {label} over {}? previously taken state wins; current changes are lost [y/N] ",
@@ -383,6 +757,9 @@ pub(crate) fn restore_core(
         if answer.as_deref() != Some("y") {
             return Err("restore cancelled".to_string());
         }
+    }
+    if meta.origin == "run" {
+        return restore_delta(&meta, &tree, workspace);
     }
     let excludes = crate::cache_bypass::diff_excludes(workspace, true);
     let report = crate::diff_engine::compute_diff(workspace, &tree, &excludes);
@@ -558,6 +935,9 @@ mod tests {
             workspace: workspace_key(ws),
             created,
             origin: origin.to_string(),
+            added: Vec::new(),
+            added_dirs: Vec::new(),
+            deleted_dirs: Vec::new(),
         };
         fs::write(
             root.join(format!("{id}.json")),
@@ -784,5 +1164,306 @@ mod tests {
             "fresh orphan kept (possible in-flight create)"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delta_capture_restore_and_status() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-delta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("mod.txt"), "v1").unwrap();
+        fs::write(ws.join("del.txt"), "gone-soon").unwrap();
+        fs::write(ws.join("keep.txt"), "stable").unwrap();
+        fs::create_dir_all(ws.join("gone-dir")).unwrap();
+        // Simulated run report: mod.txt modified, del.txt deleted,
+        // new.txt added — captured while ws still holds pre-state.
+        let report = crate::diff_engine::DiffReport {
+            added: vec![PathBuf::from("new.txt")],
+            modified: vec![PathBuf::from("mod.txt")],
+            deleted: vec![PathBuf::from("del.txt")],
+            added_dirs: vec![PathBuf::from("newdir")],
+            deleted_dirs: vec![PathBuf::from("gone-dir")],
+        };
+        let meta = create_run_delta_at(&root, &ws, &report, "run-42", "dene-9-42-0").unwrap();
+        assert_eq!(meta.origin, "run");
+        assert_eq!(meta.added, vec!["new.txt".to_string()]);
+        assert_eq!(meta.deleted_dirs, vec!["gone-dir".to_string()]);
+        let tree = root.join("dene-9-42-0");
+        assert_eq!(fs::read_to_string(tree.join("mod.txt")).unwrap(), "v1");
+        assert_eq!(
+            fs::read_to_string(tree.join("del.txt")).unwrap(),
+            "gone-soon"
+        );
+        assert!(
+            !tree.join("keep.txt").exists(),
+            "unchanged files are not stored"
+        );
+        assert!(
+            !tree.join("new.txt").exists(),
+            "added files have no pre-image"
+        );
+        // Nothing changed yet: status is clean.
+        let clean = status_at(&root, &ws, "run-42").unwrap();
+        assert!(clean.is_empty(), "clean status: {clean:?}");
+
+        // The run happens: workspace moves on.
+        fs::write(ws.join("mod.txt"), "v2").unwrap();
+        fs::remove_file(ws.join("del.txt")).unwrap();
+        fs::write(ws.join("new.txt"), "created").unwrap();
+        fs::create_dir_all(ws.join("newdir")).unwrap();
+        fs::remove_dir(ws.join("gone-dir")).unwrap();
+        fs::write(ws.join("keep.txt"), "user edit after").unwrap();
+
+        // Status reads as changes since the checkpoint.
+        let status = status_at(&root, &ws, "run-42").unwrap();
+        assert_eq!(status.added, vec![PathBuf::from("new.txt")]);
+        assert_eq!(status.modified, vec![PathBuf::from("mod.txt")]);
+        assert_eq!(status.deleted, vec![PathBuf::from("del.txt")]);
+        assert_eq!(status.added_dirs, vec![PathBuf::from("newdir")]);
+        assert_eq!(status.deleted_dirs, vec![PathBuf::from("gone-dir")]);
+        assert!(status_at(&root, &ws, "nope").is_err());
+        // User already removed the added file: restore tolerates it.
+        fs::remove_file(ws.join("new.txt")).unwrap();
+
+        // Restore: delta paths return, intervening edit survives.
+        let back = restore_core(&root, &ws, "run-42", true).unwrap();
+        assert_eq!(back.added, vec![PathBuf::from("del.txt")]);
+        // new.txt was already gone before restore: nothing to delete.
+        assert!(back.deleted.is_empty(), "{:?}", back.deleted);
+        assert_eq!(fs::read_to_string(ws.join("mod.txt")).unwrap(), "v1");
+        assert_eq!(fs::read_to_string(ws.join("del.txt")).unwrap(), "gone-soon");
+        assert!(!ws.join("new.txt").exists());
+        assert!(!ws.join("newdir").exists(), "added dir removed");
+        assert!(ws.join("gone-dir").is_dir(), "deleted dir recreated");
+        assert_eq!(
+            fs::read_to_string(ws.join("keep.txt")).unwrap(),
+            "user edit after"
+        );
+        // A fifo in the retained tree is skipped by both walkers.
+        #[cfg(unix)]
+        {
+            let _ = std::process::Command::new("mkfifo")
+                .arg(tree.join("pipe"))
+                .status();
+            let st = status_at(&root, &ws, "run-42").unwrap();
+            assert!(st.added.is_empty() && st.deleted.is_empty(), "{st:?}");
+            let _ = fs::remove_file(tree.join("pipe"));
+        }
+        // Second added file appears; restore deletes it again.
+        fs::write(ws.join("new.txt"), "again").unwrap();
+        restore_core(&root, &ws, "run-42", true).unwrap();
+        assert!(!ws.join("new.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delta_capture_failure_cleans_up() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-deltaerr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        // Report names a file that does not exist in the workspace.
+        let report = crate::diff_engine::DiffReport {
+            modified: vec![PathBuf::from("ghost.txt")],
+            ..Default::default()
+        };
+        assert!(create_run_delta_at(&root, &ws, &report, "run-1", "dene-9-1-0").is_err());
+        assert!(
+            !root.join("dene-9-1-0").exists(),
+            "partial delta tree removed"
+        );
+        // Duplicate label is rejected before any capture.
+        fs::write(ws.join("real.txt"), "x").unwrap();
+        let report2 = crate::diff_engine::DiffReport {
+            modified: vec![PathBuf::from("real.txt")],
+            ..Default::default()
+        };
+        create_run_delta_at(&root, &ws, &report2, "run-1", "dene-9-2-0").unwrap();
+        assert!(create_run_delta_at(&root, &ws, &report2, "run-1", "dene-9-3-0").is_err());
+        // Parent path blocked by a regular file inside the tree.
+        let blocked_tree = root.join("dene-9-5-0");
+        fs::create_dir_all(&blocked_tree).unwrap();
+        fs::write(blocked_tree.join("blocker"), "file").unwrap();
+        let report_blocked = crate::diff_engine::DiffReport {
+            modified: vec![PathBuf::from("blocker/f.txt")],
+            ..Default::default()
+        };
+        fs::create_dir_all(ws.join("blocker")).unwrap();
+        fs::write(ws.join("blocker/f.txt"), "x").unwrap();
+        assert!(create_run_delta_at(&root, &ws, &report_blocked, "run-5", "dene-9-5-0").is_err());
+        // Sidecar path blocked by a directory: captured tree cleaned up.
+        fs::create_dir_all(root.join("dene-9-4-0.json")).unwrap();
+        assert!(create_run_delta_at(&root, &ws, &report2, "run-4", "dene-9-4-0").is_err());
+        assert!(
+            !root.join("dene-9-4-0").exists(),
+            "dest cleaned on sidecar failure"
+        );
+        // walk_files on a missing dir is empty, not a panic.
+        let mut walked = Vec::new();
+        walk_files(&root.join("missing"), &root, &mut walked);
+        assert!(walked.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delta_symlink_lifecycle() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("mod.txt"), "v1").unwrap();
+        std::os::unix::fs::symlink("mod.txt", ws.join("link.txt")).unwrap();
+        let report = crate::diff_engine::DiffReport {
+            modified: vec![PathBuf::from("link.txt")],
+            ..Default::default()
+        };
+        create_run_delta_at(&root, &ws, &report, "run-7", "dene-9-7-0").unwrap();
+        let retained_link = root.join("dene-9-7-0/link.txt");
+        assert!(
+            fs::symlink_metadata(&retained_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&retained_link).unwrap(), Path::new("mod.txt"));
+        // Unchanged link: clean status.
+        assert!(status_at(&root, &ws, "run-7").unwrap().is_empty());
+        // Retargeted link: modified.
+        fs::remove_file(ws.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink("del.txt", ws.join("link.txt")).unwrap();
+        let st = status_at(&root, &ws, "run-7").unwrap();
+        assert_eq!(st.modified, vec![PathBuf::from("link.txt")], "{st:?}");
+        // Removed link: deleted.
+        fs::remove_file(ws.join("link.txt")).unwrap();
+        let st = status_at(&root, &ws, "run-7").unwrap();
+        assert_eq!(st.deleted, vec![PathBuf::from("link.txt")], "{st:?}");
+        // Restore brings the original target back.
+        restore_core(&root, &ws, "run-7", true).unwrap();
+        assert_eq!(
+            fs::read_link(ws.join("link.txt")).unwrap(),
+            Path::new("mod.txt")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delta_status_broken_symlink_counts_modified() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-broken-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("mod.txt"), "v1").unwrap();
+        let report = crate::diff_engine::DiffReport {
+            modified: vec![PathBuf::from("mod.txt")],
+            ..Default::default()
+        };
+        create_run_delta_at(&root, &ws, &report, "run-8", "dene-9-8-0").unwrap();
+        // Workspace path replaced by a dangling symlink: metadata
+        // follows the link and fails -> counts as modified.
+        fs::remove_file(ws.join("mod.txt")).unwrap();
+        std::os::unix::fs::symlink("nowhere", ws.join("mod.txt")).unwrap();
+        let st = status_at(&root, &ws, "run-8").unwrap();
+        assert_eq!(st.modified, vec![PathBuf::from("mod.txt")], "{st:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_delta_error_paths() {
+        let root =
+            std::env::temp_dir().join(format!("dene-ckpt-restoreerr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::write(ws.join("sub/f.txt"), "v1").unwrap();
+        let report = crate::diff_engine::DiffReport {
+            modified: vec![PathBuf::from("sub/f.txt")],
+            ..Default::default()
+        };
+        create_run_delta_at(&root, &ws, &report, "run-9", "dene-9-9-0").unwrap();
+        // Parent dir replaced by a regular file: copy-back blocked.
+        fs::remove_dir_all(ws.join("sub")).unwrap();
+        fs::write(ws.join("sub"), "blocker").unwrap();
+        let err = restore_core(&root, &ws, "run-9", true).unwrap_err();
+        assert!(err.contains("cannot restore"), "{err}");
+        // Destination replaced by a directory: copy blocked.
+        fs::remove_file(ws.join("sub")).unwrap();
+        fs::create_dir_all(ws.join("sub/f.txt")).unwrap();
+        let err = restore_core(&root, &ws, "run-9", true).unwrap_err();
+        assert!(err.contains("cannot restore"), "{err}");
+        // Deleted-dir recreate blocked by a regular file.
+        let report2 = crate::diff_engine::DiffReport {
+            deleted_dirs: vec![PathBuf::from("blocked")],
+            ..Default::default()
+        };
+        create_run_delta_at(&root, &ws, &report2, "run-10", "dene-9-10-0").unwrap();
+        fs::write(ws.join("blocked"), "not a dir").unwrap();
+        let err = restore_core(&root, &ws, "run-10", true).unwrap_err();
+        assert!(err.contains("cannot restore blocked"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_never_touches_run_origin_manual_labels() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-runorigin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        craft(&root, &ws, "dene-1-10-0", "run-10", 10, "run");
+        craft(&root, &ws, "dene-1-20-0", "run-manual", 20, "");
+        let key = workspace_key(&ws);
+        prune_labeled_at(&root, &key, "run-", 0, "run");
+        let labels: Vec<String> = read_metas(&root)
+            .into_iter()
+            .map(|(_, m)| m.label)
+            .collect();
+        assert!(!labels.contains(&"run-10".to_string()), "{labels:?}");
+        assert!(labels.contains(&"run-manual".to_string()), "{labels:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn budget_eviction_keeps_manual_and_drops_oldest_auto() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-budget-{}", std::process::id()));
+        assert_eq!(store_bytes(&root.join("missing-store")), 0);
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        craft(&root, &ws, "dene-1-100-0", "run-100", 100, "run");
+        craft(&root, &ws, "dene-1-200-0", "run-200", 200, "run");
+        craft(&root, &ws, "dene-1-300-0", "mine", 300, "");
+        // ~2 MB of payload in the oldest run checkpoint.
+        fs::write(root.join("dene-1-100-0/blob.bin"), vec![0u8; 2_000_000]).unwrap();
+        evict_to_budget(&root, 1_000_000);
+        assert!(!root.join("dene-1-100-0").exists(), "oldest auto evicted");
+        assert!(root.join("dene-1-200-0").exists());
+        assert!(root.join("dene-1-300-0").exists(), "manual never evicted");
+        // Nothing left to evict: stops instead of looping.
+        evict_to_budget(&root, 1);
+        assert!(root.join("dene-1-300-0").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retention_policy_env_parsing() {
+        // SAFETY of env races: only this test reads/writes these
+        // vars in-process; other checkpoint tests use explicit roots.
+        unsafe { std::env::remove_var("DENE_CHECKPOINT_KEEP_RUN") };
+        unsafe { std::env::remove_var("DENE_CHECKPOINT_BUDGET_MB") };
+        let p = retention_policy();
+        assert_eq!(p.keep_run, 20);
+        assert_eq!(p.keep_turn, 20);
+        assert_eq!(p.budget_bytes, 1024 * 1024 * 1024);
+        unsafe { std::env::set_var("DENE_CHECKPOINT_KEEP_RUN", "3") };
+        unsafe { std::env::set_var("DENE_CHECKPOINT_BUDGET_MB", "7") };
+        let p = retention_policy();
+        assert_eq!(p.keep_run, 3);
+        assert_eq!(p.budget_bytes, 7 * 1024 * 1024);
+        unsafe { std::env::set_var("DENE_CHECKPOINT_KEEP_RUN", "garbage") };
+        assert_eq!(retention_policy().keep_run, 20);
+        unsafe { std::env::remove_var("DENE_CHECKPOINT_KEEP_RUN") };
+        unsafe { std::env::remove_var("DENE_CHECKPOINT_BUDGET_MB") };
     }
 }

@@ -133,7 +133,7 @@ fn collect_into(
     }
 }
 
-fn file_hash(path: &Path) -> Option<u64> {
+pub(crate) fn file_hash(path: &Path) -> Option<u64> {
     // Streamed hash: consulted only when len+mtime disagree, and never
     // holds a whole (possibly huge) file in memory. None on read error —
     // callers treat that as "changed", which is the safe direction.

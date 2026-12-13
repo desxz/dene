@@ -61,6 +61,9 @@ pub struct RunArgs {
     /// Linux netns; loopback included)
     #[arg(long = "no-network")]
     pub no_network: bool,
+    /// Do not retain a pre-run checkpoint for `dene undo`
+    #[arg(long = "no-retain")]
+    pub no_retain: bool,
     /// Command to run, e.g. dene run -- cargo test
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
     pub command: Vec<String>,

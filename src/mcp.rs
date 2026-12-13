@@ -273,10 +273,16 @@ fn run_snapshot_command(
     .map_err(|e| format!("spawn failed: {e}"))?;
     let mut applied = false;
     let mut failures: Vec<String> = Vec::new();
+    let mut checkpoint_label: Option<String> = None;
     if captured.status.success() && apply {
         if handle.verify_intact().is_ok() {
             let diff_excludes = crate::cache_bypass::diff_excludes(workspace, true);
             let report = crate::diff_engine::compute_diff(workspace, handle.path(), &diff_excludes);
+            // Retain pre-images of exactly the changed paths
+            // before applying (delta checkpoint, pruned to the
+            // retention policy) so this run stays undoable.
+            checkpoint_label =
+                crate::checkpoint::try_retain_delta(workspace, &report, false, false);
             let fails = crate::diff_engine::apply_diff(handle.path(), workspace, &report);
             applied = fails.is_empty();
             failures = fails
@@ -301,6 +307,9 @@ fn run_snapshot_command(
     if has_failures {
         payload["failures"] = json!(failures);
     }
+    payload["checkpoint"] = checkpoint_label
+        .map(|label| json!({ "label": label, "kind": "run" }))
+        .unwrap_or(serde_json::Value::Null);
     Ok((payload, !status_ok || has_failures))
 }
 

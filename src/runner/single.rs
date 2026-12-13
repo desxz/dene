@@ -68,6 +68,7 @@ pub fn run(args: RunArgs) -> i32 {
                         failures: Vec::new(),
                         error: Some(message),
                     },
+                    None,
                 );
                 return code;
             }
@@ -102,6 +103,7 @@ pub fn run(args: RunArgs) -> i32 {
                     failures: Vec::new(),
                     error: None,
                 },
+                None,
             );
         } else if quiet {
             eprintln!("dene: command failed (exit code {code}); workspace untouched");
@@ -117,11 +119,14 @@ pub fn run(args: RunArgs) -> i32 {
 
     let apply_requested = args.apply && !args.discard;
     if args.json {
-        let failures = if apply_requested {
-            maybe_retain(&handle, &source, &report, args.keep_sandbox);
-            apply_and_report(handle.path(), &source, &report)
+        let (failures, checkpoint) = if apply_requested {
+            let checkpoint = maybe_retain(&source, &report, args.no_retain, quiet);
+            (
+                apply_and_report(handle.path(), &source, &report),
+                checkpoint,
+            )
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let complete = failures.is_empty();
         print_json(
@@ -135,13 +140,14 @@ pub fn run(args: RunArgs) -> i32 {
                 failures,
                 error: None,
             },
+            checkpoint,
         );
         return if complete { 0 } else { 1 };
     }
 
     if quiet {
         if args.apply && !args.discard {
-            maybe_retain(&handle, &source, &report, args.keep_sandbox);
+            let _ = maybe_retain(&source, &report, args.no_retain, quiet);
             let failures = apply_and_report(handle.path(), &source, &report);
             return if failures.is_empty() { 0 } else { 1 };
         }
@@ -160,7 +166,7 @@ pub fn run(args: RunArgs) -> i32 {
         return 0;
     }
     if args.apply {
-        return finish_apply(&handle, &source, &report, args.keep_sandbox);
+        return finish_apply(&handle, &source, &report, args.no_retain);
     }
 
     loop {
@@ -171,7 +177,7 @@ pub fn run(args: RunArgs) -> i32 {
             }
             Some(answer) => match answer.to_ascii_lowercase().as_str() {
                 "y" | "yes" => {
-                    return finish_apply(&handle, &source, &report, args.keep_sandbox);
+                    return finish_apply(&handle, &source, &report, args.no_retain);
                 }
                 "d" | "diff" => {
                     let ud = unified_diff(&source, handle.path(), &report);
@@ -192,35 +198,33 @@ pub fn run(args: RunArgs) -> i32 {
 }
 
 /// Keep the pre-run state as an automatically pruned `run-…`
-/// checkpoint, so `dene undo` can roll back a successful-but-
-/// regretted command. Called right before applying: the
-/// workspace still holds the exact pre-run tree, and the
-/// checkpoint clone is metadata-only on CoW engines. OverlayFS
-/// sandbox runs are skipped (a detached copy would double the
-/// snapshot cost there). Best-effort: retention failure never
-/// fails the run.
-fn maybe_retain(_handle: &SnapshotHandle, source: &Path, report: &DiffReport, keep_sandbox: bool) {
-    if keep_sandbox || report.is_empty() {
-        return;
-    }
-    #[cfg(target_os = "linux")]
-    if _handle.is_overlay() {
-        return;
-    }
-    let label = format!("run-{}", crate::checkpoint::now_nanos());
-    let _ = crate::checkpoint::create_run_checkpoint(source, &label);
+/// delta checkpoint, so `dene undo` can roll back a successful-
+/// but-regretted command. Called right before applying: the
+/// workspace still holds the pre-images, and only those paths
+/// are copied (O(changed bytes), engine-independent).
+/// Best-effort: retention failure never fails the run.
+fn maybe_retain(
+    source: &Path,
+    report: &DiffReport,
+    no_retain: bool,
+    quiet: bool,
+) -> Option<String> {
+    crate::checkpoint::try_retain_delta(source, report, quiet, no_retain)
 }
 
 fn finish_apply(
     handle: &SnapshotHandle,
     source: &Path,
     report: &DiffReport,
-    keep_sandbox: bool,
+    no_retain: bool,
 ) -> i32 {
-    maybe_retain(handle, source, report, keep_sandbox);
+    let checkpoint = maybe_retain(source, report, no_retain, false);
     let failures = apply_and_report(handle.path(), source, report);
     if failures.is_empty() {
         println!("{} Applied to workspace.", ui::green("✔"));
+        if let Some(label) = checkpoint {
+            println!("  Pre-run checkpoint {label} kept — dene undo restores it");
+        }
         0
     } else {
         println!(
@@ -245,6 +249,7 @@ fn print_json(
     handle: &SnapshotHandle,
     keep_sandbox: bool,
     outcome: ApplyOutcome,
+    checkpoint: Option<String>,
 ) {
     let mut value = serde_json::json!({
         "command": "run",
@@ -267,5 +272,12 @@ fn print_json(
     if let Some(error) = outcome.error {
         obj.insert("error".to_string(), serde_json::Value::String(error));
     }
+    obj.insert(
+        "checkpoint".to_string(),
+        match &checkpoint {
+            Some(label) => serde_json::json!({ "label": label, "kind": "run" }),
+            None => serde_json::Value::Null,
+        },
+    );
     println!("{value}");
 }

@@ -145,6 +145,19 @@ fn mcp_session_happy_path() {
     assert_eq!(resp["result"]["isError"], false, "{resp}");
     assert!(!p.exists("dry.txt"));
 
+    // The applied run retained exactly one run- checkpoint.
+    let resp = mcp.tool(6, "checkpoint", serde_json::json!({"action": "list"}));
+    let payload = payload_of(&resp["result"]);
+    let run_labels: Vec<&str> = payload["checkpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["label"].as_str())
+        .filter(|l| l.starts_with("run-"))
+        .collect();
+    assert_eq!(run_labels.len(), 1, "{payload}");
+    assert_eq!(resp["result"]["isError"], false);
+
     mcp.finish();
 }
 
