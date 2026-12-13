@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deterministic dene undo demo.
+# Deterministic dene run demo: failure rolls back, success applies.
 # Binary: $DENE_BIN, else <repo>/target/release/dene
 # (build with `cargo build --release` first).
 set -euo pipefail
@@ -16,22 +16,13 @@ trap 'rm -rf "$WORK"' EXIT
 cd "$WORK"
 
 printf 'good code\n' > src.txt
-printf 'port = 8080\n' > app.conf
 
-echo "\$ dene checkpoint create base"
-"$DENE" checkpoint create base
+echo "\$ dene run -- sh -c \"echo BROKEN > src.txt; exit 1\""
+"$DENE" run -- sh -c "echo BROKEN > src.txt; exit 1" || true
+grep -qx 'good code' src.txt || { echo "FAIL: workspace changed after failed command"; exit 1; }
+echo "PASS 1/2: failed command left the workspace untouched"
 
-echo "\$ # the agent goes rogue: overwrites, deletes, adds junk"
-printf 'BROKEN{{$bad syntax\n' > src.txt
-rm app.conf
-printf 'junk\n' > junk.log
-
-echo "\$ dene checkpoint status base"
-"$DENE" checkpoint status base
-
-echo "\$ dene undo base --yes"
-"$DENE" undo base --yes
-
-printf 'port = 8080\n' > expected.conf
-cmp src.txt <(printf 'good code\n') && cmp app.conf expected.conf && [ ! -e junk.log ]
-echo "PASS: workspace restored exactly (src.txt + app.conf back, junk.log gone)"
+echo "\$ dene run --apply -- sh -c \"echo fixed > src.txt\""
+"$DENE" run --apply -- sh -c "echo fixed > src.txt"
+grep -qx 'fixed' src.txt || { echo "FAIL: successful change was not applied"; exit 1; }
+echo "PASS 2/2: successful change applied after review"

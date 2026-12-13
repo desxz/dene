@@ -17,7 +17,7 @@ prints PASS and tells the same story.
 
 ## Show HN
 
-Title: `Show HN: dene – undo for AI coding agents (CoW snapshots)`
+Title: `Show HN: dene – run commands in a snapshot; failures roll back`
 
 Body:
 
@@ -51,12 +51,12 @@ Body:
 > shell wrapping today, per-turn checkpoints are manual there.
 > One binary, no daemon, no Docker. MIT.
 >
-> Would love feedback on the undo UX especially — is one
-> `dene undo` the right shape?
+> Would love feedback on the run UX especially: does
+> auto-rollback on failure match how you work?
 
 ## r/ClaudeAI
 
-Title: `I built an undo button for Claude Code (and Codex): dene checkpoint/undo`
+Title: `dene run: snapshot rollback for Claude Code shell commands (+ undo for its edits)`
 
 Body: same story, shorter. Lead with the gif. Mention:
 `dene init --claude --hook` → session + per-turn checkpoints →
@@ -77,9 +77,9 @@ edits. Don't oversell automatic checkpoints on Cursor.
 
 ## X thread (3 posts)
 
-1. "Your coding agent just deleted your config and overwrote your
-   best file. `git checkout` can't save uncommitted work.
-   Meet dene: undo for AI coding agents. [gif]"
+1. "Your coding agent just ran a command that trashed your tree.
+   `git checkout` can't save uncommitted work. Meet dene: risky
+   commands run in a snapshot; failures roll back untouched. [gif]"
 2. "How it works: hooks rewrite mutating shell commands into CoW
    snapshots (APFS clonefile / Linux reflink, milliseconds).
    Failures roll back untouched, exit code preserved. For the
@@ -87,7 +87,7 @@ edits. Don't oversell automatic checkpoints on Cursor.
 3. "One binary, no daemon, no Docker. macOS/Linux/Windows.
    `dene hammer` catches flaky tests in parallel pristine
    snapshots too. Repo: [link] — feedback welcome, especially
-   on the undo UX."
+   on the run UX."
 
 ## awesome-claude-code PR text
 
@@ -98,7 +98,7 @@ Claude Code/Codex, flaky-test hammering, local CI checkpoints.`
 
 ## Posting checklist
 
-- [ ] Record gif, embed in README hero (EN + ZH)
+- [x] Demo gif recorded (run story) and embedded in README Quick start (EN + ZH)
 - [ ] Post Show HN Tue–Thu, 8–10am Pacific; reply to every
       comment in the first hour; no star-asking in the HN body
 - [ ] Same-day: X thread, r/ClaudeAI, r/Cursor (scoped claims)

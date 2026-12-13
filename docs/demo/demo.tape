@@ -1,6 +1,7 @@
-# VHS tape for the dene undo demo (~20 seconds).
-# Story: the agent destroys uncommitted work git cannot restore;
-# dene checkpoint + undo brings everything back.
+# VHS tape for the dene run demo (~15 seconds).
+# Story: a failing agent command trashes the tree when run plain;
+# inside dene run the same failure leaves the workspace untouched,
+# and a good change still applies after review.
 # Record with:  PATH="$PWD/target/release:$PATH" vhs docs/demo/demo.tape
 # (dene must be on PATH so the tape types plain `dene` commands.)
 # Produces:     docs/demo/demo.gif
@@ -12,45 +13,28 @@ Set FontSize 24
 Set Theme "OneDark"
 Set Padding 24
 
-Type "cd $(mktemp -d) && git init -q"
-Enter
-Sleep 200ms
-
-Type@20ms "echo 'good code' > src.txt && git add src.txt && git -c user.name=d -c user.email=d@d commit -qm good"
+Type "cd $(mktemp -d) && echo 'good code' > src.txt"
 Enter
 Sleep 400ms
 
-Type "echo secret > .env; echo draft > draft.md"
+Type "# the agent runs a failing migration script"
 Enter
-Sleep 250ms
-
-Type "dene checkpoint create base"
-Enter
-Sleep 450ms
-
-Type "# the agent goes rogue"
-Enter
-Sleep 200ms
-Type "echo 'BROKEN{{' > src.txt; rm .env draft.md; echo junk > junk.log"
-Enter
-Sleep 350ms
-
-Type "git status --short"
-Enter
-Sleep 450ms
-
-Type "git checkout -- src.txt; ls"
-Enter
-Sleep 450ms
-
-Type "# git can't restore untracked files"
-Enter
-Sleep 350ms
-
-Type "dene undo base --yes"
-Enter
-Sleep 450ms
-
-Type "ls; cat .env draft.md src.txt"
+Sleep 300ms
+Type@20ms "dene run -- sh -c 'echo BROKEN > src.txt; exit 1'"
 Enter
 Sleep 700ms
+
+Type "cat src.txt"
+Enter
+Sleep 600ms
+
+Type "# untouched. now a change that works:"
+Enter
+Sleep 300ms
+Type@20ms "dene run --apply -- sh -c 'echo fixed > src.txt'"
+Enter
+Sleep 700ms
+
+Type "cat src.txt"
+Enter
+Sleep 800ms
