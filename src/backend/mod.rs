@@ -659,6 +659,11 @@ mod tests {
             clone_one_file(src, &dst).unwrap();
             unsafe { std::env::remove_var("DENE_QUIET") };
             assert_eq!(fs::read(&dst).unwrap(), fs::read(src).unwrap());
+            // Quiet mode returns before consuming the once-flag.
+            unsafe { std::env::set_var("DENE_QUIET", "1") };
+            warn_fallback_once();
+            unsafe { std::env::remove_var("DENE_QUIET") };
+            warn_fallback_once();
             warn_fallback_once(); // already warned: early return
             let _ = fs::remove_dir_all(&root);
         });

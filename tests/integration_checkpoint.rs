@@ -116,6 +116,9 @@ fn checkpoint_default_label_and_corrupt_sidecars() {
     let store = p.tmpdir.join("dene_workspaces/checkpoints");
     fs::write(store.join("broken.json"), "not json").unwrap();
     fs::create_dir(store.join("dirsidecar.json")).unwrap();
+    // Valid-id sidecars that fail at read/parse still skip cleanly.
+    fs::create_dir(store.join("dene-9-9-9.json")).unwrap();
+    fs::write(store.join("dene-9-9-8.json"), "not json").unwrap();
     fs::write(store.join("empty.json"), "{}\n").unwrap();
     let out = p.dene(&["checkpoint", "list"], "");
     assert!(out.status.success(), "{}", combined(&out));
