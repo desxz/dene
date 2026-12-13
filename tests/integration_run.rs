@@ -620,8 +620,10 @@ fn escaping_symlink_is_neutralized() {
         "",
     );
     // The write fails loudly (dangling neutralized link) and the
-    // command's exit code is preserved; nothing reaches outside.
-    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    // command's exit code is preserved (dash: 2, bash-as-sh: 1);
+    // nothing reaches outside.
+    assert_ne!(out.status.code(), Some(0), "{}", combined(&out));
+    assert!(out.status.code().is_some(), "{}", combined(&out));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("escapes the workspace"),
         "{}",
