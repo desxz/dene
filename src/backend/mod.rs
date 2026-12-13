@@ -139,6 +139,18 @@ pub fn ensure_private_sandbox_root(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Remove a tree we created, but never through a planted symlink:
+/// a symlink at `path` is left in place for the caller to reject.
+fn remove_tree_if_real_dir(path: &Path) {
+    let _ = fs::symlink_metadata(path).map(|md| {
+        if md.is_dir() && !md.file_type().is_symlink() {
+            fs::remove_dir_all(path)
+        } else {
+            Ok(())
+        }
+    });
+}
+
 /// Clone `source` into a new sandbox at `target`. A failed copy removes
 /// the partial directory instead of leaving it on disk.
 pub fn create_snapshot(
@@ -178,7 +190,7 @@ pub fn create_snapshot(
         copy_tree(source, source, target, Path::new(""), excludes, target)
     })();
     if let Err(e) = copy {
-        let _ = fs::remove_dir_all(target);
+        remove_tree_if_real_dir(target);
         return Err(e.into());
     }
     Ok(SnapshotHandle {
@@ -258,7 +270,7 @@ fn try_overlay_snapshot(
         let _ = fs::remove_dir_all(&upper);
         let _ = fs::remove_dir_all(&work);
         let _ = fs::remove_dir_all(&lower);
-        let _ = fs::remove_dir_all(target);
+        remove_tree_if_real_dir(target);
         return Err(e.into());
     }
     Ok(SnapshotHandle {
