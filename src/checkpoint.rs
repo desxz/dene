@@ -67,6 +67,23 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+/// Nanos segment of a checkpoint id (`dene-<pid>-<nanos>-<n>`);
+/// 0 for malformed ids. Used to order checkpoints created
+/// within the same `created` second.
+fn id_nanos(id: &str) -> u128 {
+    id.split('-')
+        .nth(2)
+        .and_then(|s| s.parse::<u128>().ok())
+        .unwrap_or(0)
+}
+
 fn new_id() -> String {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let nanos = SystemTime::now()
@@ -107,6 +124,49 @@ fn find_meta(root: &Path, workspace_key: &str, label: &str) -> Option<(String, M
     read_metas(root)
         .into_iter()
         .find(|(_, m)| m.workspace == workspace_key && m.label == label)
+}
+
+/// Newest checkpoint for a workspace key: max by
+/// `(created, id nanos)` so same-second creations order
+/// deterministically.
+fn latest_at(root: &Path, key: &str) -> Option<(String, Meta)> {
+    read_metas(root)
+        .into_iter()
+        .filter(|(_, m)| m.workspace == key)
+        .max_by_key(|(id, m)| (m.created, id_nanos(id)))
+}
+
+/// Resolve a label to its intact tree path (shared by restore
+/// and status; a replaced or missing tree is an error).
+fn tree_for(root: &Path, workspace: &Path, label: &str) -> Result<PathBuf, String> {
+    let key = workspace_key(workspace);
+    let (id, _) = find_meta(root, &key, label)
+        .ok_or_else(|| format!("no checkpoint named {label} for this workspace"))?;
+    let tree = root.join(&id);
+    let intact = fs::symlink_metadata(&tree)
+        .map(|md| md.is_dir() && !md.file_type().is_symlink())
+        .unwrap_or(false);
+    if !intact {
+        return Err(format!(
+            "checkpoint {label} tree was replaced or is missing: {}",
+            tree.display()
+        ));
+    }
+    Ok(tree)
+}
+
+/// What changed since a checkpoint, from the workspace's point
+/// of view: added = exists now but not in the checkpoint.
+fn status_at(
+    root: &Path,
+    workspace: &Path,
+    label: &str,
+) -> Result<crate::diff_engine::DiffReport, String> {
+    let tree = tree_for(root, workspace, label)?;
+    let excludes = crate::cache_bypass::diff_excludes(workspace, true);
+    Ok(crate::diff_engine::compute_diff(
+        &tree, workspace, &excludes,
+    ))
 }
 
 fn create_at(root: &Path, workspace: &Path, label: &str) -> Result<Meta, String> {
@@ -173,6 +233,28 @@ fn remove_tree_guarded(path: &Path) {
     }
 }
 
+/// Drop all but the newest `keep` checkpoints whose label
+/// starts with `prefix` (oldest first). Other labels — session
+/// checkpoints, manual ones — are never touched.
+fn prune_turns_at(root: &Path, key: &str, prefix: &str, keep: usize) {
+    let mut turns: Vec<(String, Meta)> = read_metas(root)
+        .into_iter()
+        .filter(|(_, m)| m.workspace == key && m.label.starts_with(prefix))
+        .collect();
+    turns.sort_by_key(|(id, m)| (m.created, id_nanos(id)));
+    let excess = turns.len().saturating_sub(keep);
+    for (id, _) in turns.into_iter().take(excess) {
+        remove_tree_guarded(&root.join(&id));
+        let _ = fs::remove_file(root.join(format!("{id}.json")));
+    }
+}
+
+pub(crate) fn prune_turns_for(workspace: &Path, prefix: &str, keep: usize) {
+    if let Ok(root) = ensure_store() {
+        prune_turns_at(&root, &workspace_key(workspace), prefix, keep);
+    }
+}
+
 fn drop_at(root: &Path, workspace: &Path, label: &str) -> Result<(), String> {
     let key = workspace_key(workspace);
     let (id, _) = find_meta(root, &key, label)
@@ -183,19 +265,7 @@ fn drop_at(root: &Path, workspace: &Path, label: &str) -> Result<(), String> {
 }
 
 fn restore_at(root: &Path, workspace: &Path, label: &str, assume_yes: bool) -> Result<(), String> {
-    let key = workspace_key(workspace);
-    let (id, _) = find_meta(root, &key, label)
-        .ok_or_else(|| format!("no checkpoint named {label} for this workspace"))?;
-    let tree = root.join(&id);
-    let intact = fs::symlink_metadata(&tree)
-        .map(|md| md.is_dir() && !md.file_type().is_symlink())
-        .unwrap_or(false);
-    if !intact {
-        return Err(format!(
-            "checkpoint {label} tree was replaced or is missing: {}",
-            tree.display()
-        ));
-    }
+    let tree = tree_for(root, workspace, label)?;
     if !assume_yes {
         let answer = crate::ui::prompt_line(&format!(
             "Restore checkpoint {label} over {}? previously taken state wins; current changes are lost [y/N] ",
@@ -310,6 +380,75 @@ mod tests {
         drop_at(&root, &ws, "base").unwrap();
         assert!(list_for(&root, &ws).is_empty());
         assert!(drop_at(&root, &ws, "base").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn craft(root: &Path, ws: &Path, id: &str, label: &str, created: u64) {
+        fs::create_dir_all(root.join(id)).unwrap();
+        let meta = Meta {
+            label: label.to_string(),
+            workspace: workspace_key(ws),
+            created,
+        };
+        fs::write(
+            root.join(format!("{id}.json")),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn latest_prune_and_status_ordering() {
+        assert!(now_nanos() > 0);
+        assert_eq!(id_nanos("dene-42-123456789-0"), 123456789);
+        assert_eq!(id_nanos("junk"), 0);
+        let root = std::env::temp_dir().join(format!("dene-ckpt-core-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        // Same created second: nanos decides.
+        craft(&root, &ws, "dene-1-100-0", "turn-s-100", 1000);
+        craft(&root, &ws, "dene-1-300-0", "turn-s-300", 1000);
+        craft(&root, &ws, "dene-1-200-0", "turn-s-200", 1000);
+        craft(&root, &ws, "dene-2-50-0", "session-s", 900);
+        craft(&root, &ws, "dene-3-9999-0", "mine", 100);
+        let key = workspace_key(&ws);
+        let (id, meta) = latest_at(&root, &key).unwrap();
+        assert_eq!(id, "dene-1-300-0");
+        assert_eq!(meta.label, "turn-s-300");
+        assert!(latest_at(&root, "no-such-workspace").is_none());
+
+        // Prune keeps newest 2 turn checkpoints, spares the rest.
+        prune_turns_at(&root, &key, "turn-s-", 2);
+        let labels: Vec<String> = read_metas(&root)
+            .into_iter()
+            .map(|(_, m)| m.label)
+            .collect();
+        assert!(labels.contains(&"turn-s-300".to_string()), "{labels:?}");
+        assert!(labels.contains(&"turn-s-200".to_string()), "{labels:?}");
+        assert!(!labels.contains(&"turn-s-100".to_string()), "{labels:?}");
+        assert!(labels.contains(&"session-s".to_string()), "{labels:?}");
+        assert!(labels.contains(&"mine".to_string()), "{labels:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_direction_created_after_is_added() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-status-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("keep.txt"), "v1").unwrap();
+        fs::write(ws.join("gone.txt"), "bye").unwrap();
+        create_at(&root, &ws, "base").unwrap();
+        fs::write(ws.join("keep.txt"), "v2").unwrap();
+        fs::write(ws.join("new.txt"), "hi").unwrap();
+        fs::remove_file(ws.join("gone.txt")).unwrap();
+        let report = status_at(&root, &ws, "base").unwrap();
+        assert_eq!(report.added, vec![PathBuf::from("new.txt")]);
+        assert_eq!(report.deleted, vec![PathBuf::from("gone.txt")]);
+        assert_eq!(report.modified, vec![PathBuf::from("keep.txt")]);
+        assert!(status_at(&root, &ws, "nope").is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }
