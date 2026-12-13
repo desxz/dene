@@ -422,9 +422,11 @@ pub fn run(args: crate::cli::HookArgs) -> i32 {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let workspace = hook_workspace(&value);
-        if crate::checkpoint::create_for(&workspace, &turn_label(session_id)).is_ok() {
-            crate::checkpoint::prune_turns_for(&workspace, &turn_prefix(session_id), 20);
-        }
+        let _ = crate::checkpoint::create_turn_checkpoint(
+            &workspace,
+            &turn_label(session_id),
+            &turn_prefix(session_id),
+        );
         return 0;
     }
     // Codex does not support permissionDecision "ask" (it marks the

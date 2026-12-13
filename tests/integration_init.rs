@@ -1894,3 +1894,21 @@ fn init_codex_bad_userprompt_shape_errors() {
     );
     assert!(!p.dir.join("AGENTS.md").exists());
 }
+
+#[test]
+fn init_codex_show_userprompt_only_hook() {
+    let p = Proj::new("init-codex-show-userprompt");
+    fs::create_dir_all(p.dir.join(".codex")).unwrap();
+    fs::write(
+        p.dir.join(".codex/hooks.json"),
+        "{\"hooks\": {\"UserPromptSubmit\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"dene hook codex\"}]}]}}\n",
+    )
+    .unwrap();
+    let out = p.dene(&["init", "--show", "--codex"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("hook: installed"),
+        "{}",
+        combined(&out)
+    );
+}

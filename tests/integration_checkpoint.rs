@@ -434,3 +434,39 @@ fn user_prompt_submit_creates_turn_checkpoint_and_prunes() {
     assert!(out.status.success(), "{}", combined(&out));
     assert!(out.stdout.is_empty(), "{}", combined(&out));
 }
+
+#[test]
+fn user_prompt_submit_broken_store_stays_silent() {
+    let p = Proj::new("turn-broken-store");
+    p.write("f.txt", "x\n");
+    // Store root is a regular file: checkpoint creation must
+    // fail silently inside the hook (no stdout, exit 0).
+    fs::write(p.tmpdir.join("dene_workspaces"), "not a dir").unwrap();
+    let payload = format!(
+        r#"{{"hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": "{}"}}"#,
+        p.dir.display()
+    );
+    let out = p.dene(&["hook", "claude"], &payload);
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(out.stdout.is_empty(), "{}", combined(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn user_prompt_submit_create_failure_stays_silent() {
+    use std::os::unix::fs::PermissionsExt;
+    if common::running_as_root() {
+        return;
+    }
+    let p = Proj::new("turn-create-fails");
+    p.write("locked/f.txt", "x\n");
+    fs::set_permissions(p.dir.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    let payload = format!(
+        r#"{{"hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": "{}"}}"#,
+        p.dir.display()
+    );
+    let out = p.dene(&["hook", "claude"], &payload);
+    fs::set_permissions(p.dir.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(out.stdout.is_empty(), "{}", combined(&out));
+}

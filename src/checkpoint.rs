@@ -249,10 +249,19 @@ fn prune_turns_at(root: &Path, key: &str, prefix: &str, keep: usize) {
     }
 }
 
-pub(crate) fn prune_turns_for(workspace: &Path, prefix: &str, keep: usize) {
-    if let Ok(root) = ensure_store() {
-        prune_turns_at(&root, &workspace_key(workspace), prefix, keep);
+/// Hook entry point for per-turn checkpoints: ensure the
+/// store, create, then prune older turns of the same session.
+/// Returns whether the checkpoint was created; every failure
+/// is silent (hooks must never fail the tool call).
+pub(crate) fn create_turn_checkpoint(workspace: &Path, label: &str, prefix: &str) -> bool {
+    let Ok(root) = ensure_store() else {
+        return false;
+    };
+    let created = create_at(&root, workspace, label).is_ok();
+    if created {
+        prune_turns_at(&root, &workspace_key(workspace), prefix, 20);
     }
+    created
 }
 
 fn drop_at(root: &Path, workspace: &Path, label: &str) -> Result<(), String> {
