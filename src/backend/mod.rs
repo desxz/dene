@@ -487,7 +487,7 @@ fn copy_tree(
         // Preserve hardlinks: files sharing an inode in the source
         // share one in the sandbox too, or in-sandbox edits would
         // silently diverge between the linked names.
-        #[cfg(unix)]
+        #[allow(unused_mut)]
         let mut linked = false;
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;

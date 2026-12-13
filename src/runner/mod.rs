@@ -30,14 +30,25 @@ impl Drop for ChildRegistration {
     }
 }
 
+#[cfg(unix)]
+fn kill_pid(pid: i32) {
+    unsafe {
+        libc::kill(pid, libc::SIGINT);
+    }
+}
+
+/// Windows has no signal-to-process primitive in `libc`; interrupt
+/// handling there degrades to the INTERRUPTED flag checks between
+/// runs (a running child finishes or is reaped by wait paths).
+#[cfg(not(unix))]
+fn kill_pid(_pid: i32) {}
+
 fn register_child(pid: u32) -> ChildRegistration {
     lock_active().push(pid as i32);
     // The signal may have arrived before this child was spawned
     // (e.g. during a slow snapshot): interrupt it immediately.
     if crate::INTERRUPTED.load(Ordering::SeqCst) {
-        unsafe {
-            libc::kill(pid as i32, libc::SIGINT);
-        }
+        kill_pid(pid as i32);
     }
     ChildRegistration(pid as i32)
 }
@@ -55,9 +66,7 @@ pub fn current_workspace() -> std::path::PathBuf {
 pub fn interrupt_children() {
     let _ = ACTIVE_PIDS.try_lock().map(|pids| {
         for &pid in pids.iter() {
-            unsafe {
-                libc::kill(pid, libc::SIGINT);
-            }
+            kill_pid(pid);
         }
     });
 }
