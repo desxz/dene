@@ -222,9 +222,7 @@ Hook behavior (all five agents):
   normal permission flow judge them. Codex and Cursor have no
   working `ask` on this path, so their hooks answer `allow` with the
   rewritten command — installing `--hook` there is explicit opt-in
-  to auto-approval of wrapped commands. Dene still only protects
-  files inside the workspace snapshot; effects outside it (absolute
-  paths, network, system state) are not rolled back.
+  to auto-approval of wrapped commands.
 - Opt out per command with a `DENE_NO_HOOK=1` prefix, or for a whole
   session by exporting `DENE_NO_HOOK=1`.
 - Before writing a settings file, init backs up the previous file
@@ -525,7 +523,8 @@ still read.
 ```
 
 1. **Snapshot.** The workspace is cloned into `$TMPDIR/dene_workspaces`
-   (mode 0700): APFS `clonefile` per file on macOS; Linux tries `FICLONE` reflinks,
+   (mode 0700): one APFS `clonefile` of the whole tree on macOS
+   (per-entry copy fallback); Linux tries `FICLONE` reflinks,
    then a rootless `fuse-overlayfs` mount, then a plain copy. Cache
    dirs (above) are symlinked to the originals instead of cloned; on
    OverlayFS they are shadowed by a synthetic lower layer of symlinks,
@@ -535,9 +534,8 @@ still read.
    (interactive tools work). `hammer` clones each worker from one
    pristine base; `ci` keeps checkpoint snapshots between steps.
 3. **Diff & apply.** Added/modified/deleted files *and* directories
-   are computed (length + mode + streamed content hash; mtime
-   equality is only trusted on filesystems whose timestamp resolution
-   dene probes). Applying writes each file next to its target and
+   are computed (length + mode + streamed content hash). Applying
+   writes each file next to its target and
    renames atomically; failures are reported per path and exit
    non-zero — success is never claimed for a partial apply.
 4. **Cleanup.** Sandboxes remove themselves on drop — including on
@@ -547,7 +545,7 @@ still read.
 
 | Platform | Mechanism | Notes |
 |---|---|---|
-| macOS (APFS) | `clonefile(2)` per file | Primary development platform |
+| macOS (APFS) | `clonefile(2)` whole-tree | Primary development platform |
 | Linux — Btrfs / XFS / bcachefs | `FICLONE` reflink per file | No privileges needed |
 | Linux — other filesystems | OverlayFS via `fuse-overlayfs` if installed, else copy fallback | `DENE_NO_OVERLAY=1` forces copy |
 | Elsewhere | Plain copy | Correct, just slower (one warning line) |
@@ -560,24 +558,21 @@ Linux prebuilt binaries require glibc ≥ 2.35 (Ubuntu 22.04 era).
 - **Filesystem isolation only.** `hammer` workers share the network:
   tests binding the same TCP port can still collide. Opt-in
   `--no-network` (on `run`/`hammer`/`ci`) blocks *all* network
-  access, loopback included — macOS via `sandbox-exec`, Linux via
-  a rootless network namespace.
-- **Special files.** FIFOs are recreated and hardlinks stay linked
-  inside the snapshot (applying a change to one hardlinked name
-  replaces that name, breaking the link). Sockets and device
-  nodes are not cloned or applied.
+  access, loopback included.
+- **Special files.** Sockets and device nodes are not cloned or
+  applied. Applying a change to one name of a hardlinked file
+  replaces that name, breaking the link.
 - **Symlinks escaping the workspace are neutralized** in sandboxes
   (replaced by a dangling link, with a warning) so commands cannot
   write outside the tree through them; set
   `DENE_ALLOW_EXTERNAL_SYMLINKS=1` to keep them verbatim. On Linux,
   workspaces containing such symlinks skip OverlayFS and use the
   copying snapshot instead.
-- **`dene ci` confines steps to the workspace**: `working-directory:`
-  values that resolve outside the sandbox are refused, sandbox roots
-  are integrity-checked between steps, and workflow files over 1 MiB
-  are rejected. Steps inherit your full shell environment — don't run
-  untrusted workflows with secrets exported; use a scrubbed
-  environment (`env -i PATH=$PATH dene ci ...`) for untrusted code.
+- **`dene ci` steps inherit your full shell environment** — don't
+  run untrusted workflows with secrets exported (use a scrubbed
+  environment such as `env -i PATH=$PATH dene ci ...`).
+  `working-directory:` values resolving outside the sandbox are
+  refused, and workflow files over 1 MiB are rejected.
 - **`.git` is never applied back.** It is cloned so git commands work
   in the sandbox, but diffs deliberately exclude it.
 - **Cache sharing is write-through.** With the default bypass,
@@ -589,16 +584,12 @@ Linux prebuilt binaries require glibc ≥ 2.35 (Ubuntu 22.04 era).
 - **Overlay sandboxes run a helper process** (`fuse-overlayfs`) for
   their lifetime. `--keep-sandbox` leaves the mount active;
   unmount with `fusermount3 -u <path>`.
-- **Killing dene with SIGKILL** (or losing power) can orphan the
-  in-flight sandbox under `$TMPDIR/dene_workspaces` — same contract
-  as any temp directory; it is safe to delete.
 
 ## FAQ
 
 **Does dene replace git?**
-No. dene is an ephemeral execution sandbox; git remains your history.
-Inside the sandbox git works normally, but `.git` changes are never
-applied back — committing in a sandbox has no effect on your repo.
+No. Dene is an ephemeral execution sandbox; git remains your history
+(and `.git` changes are never applied back — see Limitations).
 
 **Do I need Docker?**
 No. dene calls host filesystem primitives directly: your compilers,

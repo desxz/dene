@@ -186,8 +186,6 @@ dene init --claude --uninstall
   OpenCode 按其自身权限规则评判；Copilot 替换参数后由其正常权限流程
   评判。Codex 与 Cursor 在此路径上没有可用的 `ask`，其钩子以 `allow`
   返回改写后的命令——在那里安装 `--hook` 即明确同意被包装命令自动放行。
-  dene 仍然只保护工作区快照内的文件；工作区之外的影响（绝对路径、
-  网络、系统状态）不会被回滚。
 - 单条命令可用 `DENE_NO_HOOK=1 <command>` 退出包装，或导出
   `DENE_NO_HOOK=1` 为整个 agent 会话禁用钩子。
 - 写入配置文件前，init 会把原文件备份为 `<文件>.bak`（绝不穿过符号链接
@@ -492,7 +490,7 @@ OpenCode 2.x（`setup` + `execute.before`）与 1.x
 ```
 
 1. **快照。** 工作区被克隆到 `$TMPDIR/dene_workspaces`
-   （模式 0700）：macOS 上逐文件 APFS `clonefile`；Linux 依次尝试
+   （模式 0700）：macOS 上整树 APFS `clonefile`（失败时逐项复制回退）；Linux 依次尝试
    `FICLONE` reflink、无 root 的 `fuse-overlayfs` 挂载、普通复制。
    缓存目录（见上）以符号链接指向原件而非克隆；OverlayFS 上则由
    一层符号链接的合成下层来遮蔽，因此数 GB 的 `target/` 从不被遍历。
@@ -501,8 +499,7 @@ OpenCode 2.x（`setup` + `execute.before`）与 1.x
    `hammer` 从一个干净基础快照为每个 worker 克隆；`ci` 在步骤之间
    保留检查点快照。
 3. **Diff 与应用。** 新增/修改/删除的文件*与*目录都会计算
-   （长度 + 模式 + 流式内容哈希；仅当 dene 探测到文件系统时间戳分辨率
-   可信时才信任 mtime 相等）。应用时先把每个文件写到目标旁的临时名
+   （长度 + 模式 + 流式内容哈希）。应用时先把每个文件写到目标旁的临时名
    再原子重命名；任何无法写入的文件都会逐个报错并以非零退出——
    部分应用绝不宣称成功。
 4. **清理。** 沙盒在 drop 时自删——包括 panic 与 Ctrl+C 时。
@@ -512,7 +509,7 @@ OpenCode 2.x（`setup` + `execute.before`）与 1.x
 
 | 平台 | 机制 | 说明 |
 |---|---|---|
-| macOS (APFS) | 逐文件 `clonefile(2)` | 主要开发平台 |
+| macOS (APFS) | 整树 `clonefile(2)` | 主要开发平台 |
 | Linux — Btrfs / XFS / bcachefs | 逐文件 `FICLONE` reflink | 无需特权 |
 | Linux — 其他文件系统 | 装有 `fuse-overlayfs` 时用 OverlayFS，否则复制回退 | `DENE_NO_OVERLAY=1` 强制复制 |
 | 其他 | 普通复制 | 正确，只是慢（有一行警告） |
@@ -533,18 +530,16 @@ scoop install dene
 
 - **仅文件系统隔离。** `hammer` worker 共享网络：绑定同一 TCP 端口的
   测试仍可能互相冲突。可选的 `--no-network`（`run`/`hammer`/`ci` 均有）
-  阻断全部网络访问（含 loopback）——macOS 用 `sandbox-exec`，Linux 用
-  无特权网络命名空间。
-- **特殊文件。** FIFO 会被重建，硬链接在快照内保持共享（对某个硬链接名
-  应用变更会替换该名称、断开链接）。socket 与设备节点仍不克隆也不应用。
+  阻断全部网络访问（含 loopback）。
+- **特殊文件。** socket 与设备节点不克隆也不应用。应用对某个硬链接
+  名的变更会替换该名称、断开链接。
 - **指向工作区外的符号链接会被中和**：在沙盒中替换为悬空链接（并给出警告），
   这样命令无法经它写到树外；设 `DENE_ALLOW_EXTERNAL_SYMLINKS=1` 可原样保留。
   Linux 上，含此类符号链接的工作区会跳过 OverlayFS、改用复制快照。
-- **`dene ci` 把步骤限制在工作区内**：解析到沙盒外的
-  `working-directory:` 会被拒绝，沙盒根目录会在步骤之间做完整性检查，
-  超过 1 MiB 的工作流文件会被拒绝。步骤继承你完整的 shell 环境——
-  不要在导出了密钥的环境里运行不可信的工作流；不可信代码请用净化环境
-  （`env -i PATH=$PATH dene ci ...`）。
+- **`dene ci` 步骤继承你完整的 shell 环境**——不要在导出了密钥的环境里
+  运行不可信的工作流（请用净化环境，如 `env -i PATH=$PATH dene ci ...`）。
+  解析到沙盒外的 `working-directory:` 会被拒绝，超过 1 MiB 的工作流
+  文件会被拒绝。
 - **`.git` 永不应用回来。** 它被克隆以便沙盒内 git 命令可用，
   但 diff 刻意排除它。
 - **缓存共享是直写穿透。** 默认旁路下，向 `target/`/`node_modules/` 的写入
@@ -553,14 +548,12 @@ scoop install dene
   `[y/N/d]` 提示的输入；脚本里请用 `--apply`/`--discard`。
 - **OverlayFS 沙盒会运行一个辅助进程**（`fuse-overlayfs`）直到结束。
   `--keep-sandbox` 会让挂载保持活动；用 `fusermount3 -u <path>` 卸载。
-- **用 SIGKILL 杀死 dene**（或断电）可能在 `$TMPDIR/dene_workspaces` 下
-  留下在途沙盒——与任何临时目录契约相同；删除它是安全的。
 
 ## 常见问题
 
 **dene 能替代 git 吗？**
-不能。dene 是转瞬即逝的执行沙盒；git 仍是你的历史。沙盒内 git 可正常工作，
-但 `.git` 的变更从不应用回来——在沙盒中 commit 对你的仓库毫无影响。
+不能。dene 是转瞬即逝的执行沙盒；git 仍是你的历史（且 `.git` 变更
+从不应用回来——见限制）。
 
 **需要 Docker 吗？**
 不需要。dene 直接调用主机文件系统原语：你的编译器、测试运行器与脚本
