@@ -142,20 +142,26 @@ fn file_hash(path: &Path) -> Option<u64> {
 /// equality must not be trusted there. Probe failure also means
 /// "do not trust" — hashing is always the safe fallback.
 fn mtime_trusted(root: &Path) -> bool {
+    // Measure with real writes, not set_times: some filesystems store
+    // set times exactly (xattrs) while stamping new writes from a
+    // coarse clock, so a set/read round-trip can look precise while
+    // back-to-back writes share a tick. Eight sequential writes must
+    // land on eight distinct mtimes for equality to be trustworthy.
     fn probe(root: &Path) -> Option<bool> {
-        let probe = root.join(format!(".dene-probe-{}", std::process::id()));
-        let file = fs::File::create(&probe).ok()?;
-        // A fixed instant with a deliberately un-round nanosecond
-        // fraction: probe-at-now can land luckily on a coarse tick
-        // boundary and report false confidence. Any granularity above
-        // 1ns perturbs this value, so trust requires an exact read-back.
-        let target = SystemTime::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456_789);
-        file.set_times(std::fs::FileTimes::new().set_modified(target))
-            .ok()?;
-        drop(file);
-        let read_back = fs::metadata(&probe).ok()?.modified().ok()?;
-        let _ = fs::remove_file(&probe);
-        Some(read_back == target)
+        use std::io::Write;
+        let mut seen: Vec<SystemTime> = Vec::new();
+        for i in 0..8 {
+            let path = root.join(format!(".dene-probe-{}-{i}", std::process::id()));
+            let mut file = fs::File::create(&path).ok()?;
+            file.write_all(b"x").ok()?;
+            drop(file);
+            let mtime = fs::metadata(&path).ok()?.modified().ok()?;
+            let _ = fs::remove_file(&path);
+            seen.push(mtime);
+        }
+        seen.sort();
+        seen.dedup();
+        Some(seen.len() == 8)
     }
     probe(root).unwrap_or(false)
 }
