@@ -277,7 +277,11 @@ fn find_in_path(name: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBu
 
 fn detect_opencode_version() -> Option<(u32, u32, u32)> {
     let bin = find_in_path("opencode", std::env::var_os("PATH").as_deref())?;
-    let out = std::process::Command::new(&bin)
+    version_of_binary(&bin)
+}
+
+fn version_of_binary(bin: &Path) -> Option<(u32, u32, u32)> {
+    let out = std::process::Command::new(bin)
         .arg("--version")
         .output()
         .ok()?;
@@ -435,6 +439,21 @@ mod tests {
         assert!(!opencode_supported((1, 18, 28)));
         assert!(opencode_supported((1, 18, 29)));
         assert!(opencode_supported((2, 0, 0)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn version_of_binary_runs_and_parses() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("dene-ocver-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let script = root.join("opencode");
+        fs::write(&script, "#!/bin/sh\necho 'opencode v1.19.2'\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(version_of_binary(&script), Some((1, 19, 2)));
+        assert_eq!(version_of_binary(&root.join("missing")), None);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
