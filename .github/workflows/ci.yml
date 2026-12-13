@@ -70,3 +70,14 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check
+
+  windows:
+    name: windows (unit)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Unit tests
+        if: runner.os == 'Windows'
+        run: cargo test --locked --bin dene

@@ -107,7 +107,7 @@ pub fn run(args: HammerArgs) -> i32 {
                     let started = Instant::now();
                     let timeout = args.timeout.map(std::time::Duration::from_secs);
                     let (mut code, stdout, mut stderr) =
-                        match run_capture(command, worker.path(), &env, timeout) {
+                        match run_capture(command, worker.path(), &env, timeout, args.no_network) {
                             Ok(cap) => {
                                 let mut stderr = cap.stderr;
                                 if cap.timed_out {

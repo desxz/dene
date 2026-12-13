@@ -1,6 +1,7 @@
 mod agent;
 mod backend;
 mod cache_bypass;
+mod checkpoint;
 mod cli;
 mod diff_engine;
 mod runner;
@@ -38,6 +39,7 @@ fn main() -> ExitCode {
         Commands::Ci(args) => runner::ci_yaml::run(args),
         Commands::Init(args) => agent::run(args),
         Commands::Hook(args) => agent::hook::run(args),
+        Commands::Checkpoint(args) => checkpoint::run(args),
     };
     ExitCode::from(code.clamp(0, 255) as u8)
 }

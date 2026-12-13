@@ -106,14 +106,71 @@ fn resolve_command(command: &[String], cwd: &Path) -> (String, Vec<String>) {
         });
         let is_existing_path = cwd.join(only).exists() || Path::new(only).exists();
         if looks_like_shell && !is_existing_path {
-            return ("/bin/sh".to_string(), vec!["-c".to_string(), only.clone()]);
+            return (
+                default_shell().to_string(),
+                vec!["-c".to_string(), only.clone()],
+            );
         }
     }
     (command[0].clone(), command[1..].to_vec())
 }
 
-fn build_command(command: &[String], cwd: &Path, env: &[(OsString, OsString)]) -> Command {
+/// macOS network isolation via sandbox-exec: deny inbound and
+/// outbound connections (loopback included) for the child only.
+#[cfg(target_os = "macos")]
+fn wrap_platform(program: String, args: Vec<String>) -> (String, Vec<String>) {
+    let profile = "(version 1)(allow default)(deny network-outbound)(deny network-inbound)";
+    let mut wrapped = vec!["-p".to_string(), profile.to_string(), program];
+    wrapped.extend(args);
+    ("sandbox-exec".to_string(), wrapped)
+}
+
+/// Linux network isolation via a rootless network namespace
+/// (`unshare -Urn`): the child gets a private loopback that is
+/// down, so no interface (not even loopback) is reachable.
+#[cfg(target_os = "linux")]
+fn wrap_platform(program: String, args: Vec<String>) -> (String, Vec<String>) {
+    let mut wrapped = vec!["-Urn".to_string(), program];
+    wrapped.extend(args);
+    ("unshare".to_string(), wrapped)
+}
+
+/// No isolation primitive on this platform: --no-network is a
+/// documented no-op (the flag still parses everywhere).
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn wrap_platform(program: String, args: Vec<String>) -> (String, Vec<String>) {
+    (program, args)
+}
+
+fn wrap_no_network(program: String, args: Vec<String>, no_network: bool) -> (String, Vec<String>) {
+    if no_network {
+        wrap_platform(program, args)
+    } else {
+        (program, args)
+    }
+}
+
+/// Shell used for shell snippets and ci's default: absolute on
+/// unix, resolved via PATH on Windows (Git Bash's `sh`).
+pub(crate) fn default_shell() -> &'static str {
+    #[cfg(unix)]
+    {
+        "/bin/sh"
+    }
+    #[cfg(not(unix))]
+    {
+        "sh"
+    }
+}
+
+fn build_command(
+    command: &[String],
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+    no_network: bool,
+) -> Command {
     let (program, args) = resolve_command(command, cwd);
+    let (program, args) = wrap_no_network(program, args, no_network);
     let mut cmd = Command::new(&program);
     cmd.args(&args).current_dir(cwd).envs(env.iter().cloned());
     cmd
@@ -148,8 +205,9 @@ pub fn run_inherit(
     cwd: &Path,
     env: &[(OsString, OsString)],
     timeout: Option<Duration>,
+    no_network: bool,
 ) -> std::io::Result<ExitStatus> {
-    let mut child = build_command(command, cwd, env).spawn()?;
+    let mut child = build_command(command, cwd, env, no_network).spawn()?;
     let _registration = register_child(child.id());
     let (status, _timed_out) = wait_child(&mut child, timeout)?;
     Ok(status)
@@ -229,8 +287,9 @@ pub fn run_capture(
     cwd: &Path,
     env: &[(OsString, OsString)],
     timeout: Option<Duration>,
+    no_network: bool,
 ) -> std::io::Result<Captured> {
-    let mut cmd = build_command(command, cwd, env);
+    let mut cmd = build_command(command, cwd, env, no_network);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -265,12 +324,14 @@ pub fn run_shell_inherit(
     cwd: &Path,
     env: &[(OsString, OsString)],
     timeout: Option<Duration>,
+    no_network: bool,
 ) -> std::io::Result<ExitStatus> {
     run_inherit(
         &[program.to_string(), "-c".to_string(), script.to_string()],
         cwd,
         env,
         timeout,
+        no_network,
     )
 }
 
@@ -281,12 +342,14 @@ pub fn run_shell_capture(
     cwd: &Path,
     env: &[(OsString, OsString)],
     timeout: Option<Duration>,
+    no_network: bool,
 ) -> std::io::Result<Captured> {
     run_capture(
         &[program.to_string(), "-c".to_string(), script.to_string()],
         cwd,
         env,
         timeout,
+        no_network,
     )
 }
 
@@ -335,6 +398,20 @@ pub fn report_error(command: &str, json: bool, code: i32, message: impl std::fmt
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn no_network_wraps_the_launcher() {
+        let cmd = build_command(&["echo".to_string()], Path::new("."), &[], true);
+        let program = cmd.get_program().to_string_lossy().into_owned();
+        #[cfg(target_os = "macos")]
+        assert_eq!(program, "sandbox-exec");
+        #[cfg(target_os = "linux")]
+        assert_eq!(program, "unshare");
+        let plain = build_command(&["echo".to_string()], Path::new("."), &[], false);
+        assert_eq!(plain.get_program().to_string_lossy(), "echo");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn register_child_kills_when_already_interrupted() {
         crate::INTERRUPTED.store(true, Ordering::SeqCst);

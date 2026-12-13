@@ -1,3 +1,4 @@
+#![cfg(unix)]
 mod common;
 
 use std::fs;
@@ -111,6 +112,28 @@ fn interactive_yes_applies_no_discards() {
     assert!(out.status.success(), "{}", combined(&out));
     assert_eq!(p.read("src.txt").as_deref(), Some("hello\n"));
     assert!(!p.exists("added.txt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn prompt_answer_survives_child_reading_stdin_line() {
+    // The prompt reads byte-by-byte (no 8 KiB buffering), so when
+    // the child consumes one stdin line, the [y/N/d] answer queued
+    // after it still reaches the prompt.
+    let p = Proj::new("prompt-after-child-read");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(
+        &[
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "read x; printf 'changed\\n' > src.txt",
+        ],
+        "child-line\ny\n",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("src.txt").as_deref(), Some("changed\n"));
 }
 
 #[test]
@@ -688,4 +711,33 @@ fn sandbox_root_replaced_by_symlink_is_refused() {
         combined(&out)
     );
     assert_eq!(p.read("src.txt").as_deref(), Some("hello\n"));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn no_network_flag_blocks_loopback() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let p = Proj::new("no-network");
+    p.write(
+        "probe.py",
+        &format!("import socket\nsocket.create_connection(('127.0.0.1',{port}),timeout=3)\n"),
+    );
+    // Without the flag the loopback connection succeeds.
+    let out = p.dene(&["run", "--discard", "--", "python3", "probe.py"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    // With --no-network it is blocked by the launcher wrapper.
+    let out = p.dene(
+        &[
+            "run",
+            "--discard",
+            "--no-network",
+            "--",
+            "python3",
+            "probe.py",
+        ],
+        "",
+    );
+    assert!(!out.status.success(), "{}", combined(&out));
 }

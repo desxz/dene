@@ -45,7 +45,7 @@ pub fn run(args: RunArgs) -> i32 {
     let env = command_env(&source, handle.path(), bypass);
     let started = Instant::now();
     let timeout = args.timeout.map(Duration::from_secs);
-    let status = match run_inherit(&args.command, handle.path(), &env, timeout) {
+    let status = match run_inherit(&args.command, handle.path(), &env, timeout, args.no_network) {
         Ok(s) => s,
         Err(e) => {
             // Conventional codes: 127 when the executable does not exist.

@@ -1,3 +1,4 @@
+#![cfg(unix)]
 mod common;
 
 use common::{Proj, combined, wait_timeout};
@@ -867,4 +868,25 @@ jobs:
     // combo writes linux.txt: runner.os follows the matrix, not the host.
     assert_eq!(p.read("mac.txt").as_deref(), Some("mac\n"));
     assert_eq!(p.read("linux.txt").as_deref(), Some("linux\n"));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ci_no_network_flag_blocks_step_connect() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let p = Proj::new("ci-no-network");
+    p.write(
+        "probe.py",
+        &format!("import socket\nsocket.create_connection(('127.0.0.1',{port}),timeout=3)\n"),
+    );
+    p.write(
+        "ci.yml",
+        "jobs:\n  build:\n    steps:\n      - run: python3 probe.py\n",
+    );
+    let out = p.dene(&["ci", "--no-network", "--discard", "ci.yml"], "");
+    assert!(!out.status.success(), "{}", combined(&out));
+    let out = p.dene(&["ci", "--discard", "ci.yml"], "");
+    assert!(out.status.success(), "{}", combined(&out));
 }

@@ -376,11 +376,21 @@ fn confined_cwd(ws: &Path, wd: Option<&str>) -> Result<PathBuf, String> {
 /// path is used as-is, anything else (pwsh on a POSIX box) falls back to sh.
 fn shell_program(shell: Option<&str>) -> String {
     match shell {
-        Some("bash") => "/bin/bash".to_string(),
-        Some("sh") | None => "/bin/sh".to_string(),
+        Some("bash") => bash_path().to_string(),
+        Some("sh") | None => super::default_shell().to_string(),
         Some(other) if Path::new(other).exists() => other.to_string(),
-        Some(_) => "/bin/sh".to_string(),
+        Some(_) => super::default_shell().to_string(),
     }
+}
+
+#[cfg(unix)]
+fn bash_path() -> &'static str {
+    "/bin/bash"
+}
+
+#[cfg(not(unix))]
+fn bash_path() -> &'static str {
+    "bash"
 }
 
 /// Effective `runner.os` for a job: when the matrix carries an
@@ -418,8 +428,14 @@ fn runner_os_name() -> &'static str {
 }
 
 fn spawn_shell(cwd: &std::path::Path, env: &[(std::ffi::OsString, std::ffi::OsString)]) {
-    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
-    let _ = run_inherit(&[shell.to_string_lossy().into_owned()], cwd, env, None);
+    let shell = std::env::var_os("SHELL").unwrap_or_else(|| super::default_shell().into());
+    let _ = run_inherit(
+        &[shell.to_string_lossy().into_owned()],
+        cwd,
+        env,
+        None,
+        false,
+    );
 }
 
 pub fn run(args: CiArgs) -> i32 {
@@ -612,7 +628,15 @@ pub fn run(args: CiArgs) -> i32 {
                     )),
                     Ok(cwd) => {
                         if args.json {
-                            run_shell_capture(script, &program, cwd, &envs, timeout).map(|c| {
+                            run_shell_capture(
+                                script,
+                                &program,
+                                cwd,
+                                &envs,
+                                timeout,
+                                args.no_network,
+                            )
+                            .map(|c| {
                                 let mut stderr = c.stderr;
                                 if c.timed_out {
                                     stderr.push_str(&format!(
@@ -623,8 +647,15 @@ pub fn run(args: CiArgs) -> i32 {
                                 (c.status, c.stdout, stderr)
                             })
                         } else {
-                            run_shell_inherit(script, &program, cwd, &envs, timeout)
-                                .map(|s| (s, String::new(), String::new()))
+                            run_shell_inherit(
+                                script,
+                                &program,
+                                cwd,
+                                &envs,
+                                timeout,
+                                args.no_network,
+                            )
+                            .map(|s| (s, String::new(), String::new()))
                         }
                     }
                 };
@@ -1120,12 +1151,14 @@ jobs:
 
     #[test]
     fn shell_program_mapping() {
-        assert_eq!(shell_program(None), "/bin/sh");
-        assert_eq!(shell_program(Some("sh")), "/bin/sh");
-        assert_eq!(shell_program(Some("bash")), "/bin/bash");
-        assert_eq!(shell_program(Some("/bin/sh")), "/bin/sh");
-        assert_eq!(shell_program(Some("pwsh")), "/bin/sh");
-        assert_eq!(shell_program(Some("/nonexistent-shell-xyz")), "/bin/sh");
+        assert_eq!(shell_program(None), crate::runner::default_shell());
+        assert_eq!(shell_program(Some("sh")), crate::runner::default_shell());
+        assert_eq!(shell_program(Some("bash")), bash_path());
+        assert_eq!(shell_program(Some("pwsh")), crate::runner::default_shell());
+        assert_eq!(
+            shell_program(Some("/nonexistent-shell-xyz")),
+            crate::runner::default_shell()
+        );
     }
 
     #[test]

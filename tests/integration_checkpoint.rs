@@ -1,0 +1,294 @@
+#![cfg(unix)]
+mod common;
+
+use std::fs;
+
+use common::{Proj, combined, dene_env};
+
+#[test]
+fn checkpoint_create_list_restore_drop() {
+    let p = Proj::new("checkpoint-basic");
+    p.write("f.txt", "original\n");
+    let out = p.dene(&["checkpoint", "create", "before"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+
+    // Duplicate label is an error.
+    let out = p.dene(&["checkpoint", "create", "before"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("already exists"),
+        "{}",
+        combined(&out)
+    );
+
+    p.write("f.txt", "changed\n");
+    p.write("added.txt", "new\n");
+
+    let out = p.dene(&["checkpoint", "list"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(combined(&out).contains("before"), "{}", combined(&out));
+
+    let out = p.dene(&["checkpoint", "restore", "before", "--yes"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("f.txt").as_deref(), Some("original\n"));
+    assert!(!p.exists("added.txt"));
+
+    let out = p.dene(&["checkpoint", "drop", "before"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    let out = p.dene(&["checkpoint", "list"], "");
+    assert!(
+        combined(&out).contains("no checkpoints"),
+        "{}",
+        combined(&out)
+    );
+
+    // Unknown labels error for both restore and drop.
+    let out = p.dene(&["checkpoint", "restore", "before", "--yes"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("no checkpoint"),
+        "{}",
+        combined(&out)
+    );
+    let out = p.dene(&["checkpoint", "drop", "before"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+}
+
+#[test]
+fn checkpoint_restore_prompts_without_yes() {
+    let p = Proj::new("checkpoint-prompt");
+    p.write("f.txt", "original\n");
+    assert!(
+        p.dene(&["checkpoint", "create", "base"], "")
+            .status
+            .success()
+    );
+    p.write("f.txt", "changed\n");
+
+    // "n" cancels: exit 1, workspace untouched.
+    let out = p.dene(&["checkpoint", "restore", "base"], "n\n");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("cancelled"), "{}", combined(&out));
+    assert_eq!(p.read("f.txt").as_deref(), Some("changed\n"));
+
+    // "y" confirms.
+    let out = p.dene(&["checkpoint", "restore", "base"], "y\n");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("f.txt").as_deref(), Some("original\n"));
+}
+
+#[test]
+fn checkpoint_scoped_to_workspace() {
+    let p = Proj::new("checkpoint-scope");
+    let other = Proj::new("checkpoint-scope-other");
+    p.write("f.txt", "a\n");
+    assert!(
+        p.dene(&["checkpoint", "create", "mine"], "")
+            .status
+            .success()
+    );
+
+    // Same store (shared TMPDIR), different workspace: not found here.
+    let shared = p.tmpdir.to_str().unwrap().to_string();
+    let out = dene_env(
+        &other,
+        &["checkpoint", "restore", "mine", "--yes"],
+        &[("TMPDIR", &shared)],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let out = dene_env(&other, &["checkpoint", "list"], &[("TMPDIR", &shared)], "");
+    assert!(
+        combined(&out).contains("no checkpoints"),
+        "{}",
+        combined(&out)
+    );
+}
+
+#[test]
+fn checkpoint_default_label_and_corrupt_sidecars() {
+    let p = Proj::new("checkpoint-default");
+    p.write("f.txt", "x\n");
+    let out = p.dene(&["checkpoint", "create"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+
+    // Corrupt sidecars are skipped, valid ones still list.
+    let store = p.tmpdir.join("dene_workspaces/checkpoints");
+    fs::write(store.join("broken.json"), "not json").unwrap();
+    fs::create_dir(store.join("dirsidecar.json")).unwrap();
+    fs::write(store.join("empty.json"), "{}\n").unwrap();
+    let out = p.dene(&["checkpoint", "list"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(combined(&out).contains("checkpoint-"), "{}", combined(&out));
+}
+
+#[test]
+fn session_start_hook_creates_checkpoint() {
+    let p = Proj::new("checkpoint-session");
+    p.write("f.txt", "x\n");
+    for agent in ["claude", "codex"] {
+        let payload = format!(
+            r#"{{"hook_event_name": "SessionStart", "session_id": "s/1", "source": "startup", "cwd": "{}"}}"#,
+            p.dir.display()
+        );
+        let out = p.dene(&["hook", agent], &payload);
+        assert!(out.status.success(), "{}", combined(&out));
+        assert!(
+            out.stdout.is_empty(),
+            "hook stdout stays clean: {}",
+            combined(&out)
+        );
+    }
+    let out = p.dene(&["checkpoint", "list"], "");
+    assert!(combined(&out).contains("session-s-1"), "{}", combined(&out));
+
+    // No cwd field: falls back to the process working directory,
+    // and a duplicate session checkpoint is silently ignored.
+    let payload = r#"{"hook_event_name": "SessionStart", "session_id": "s/1", "source": "resume"}"#;
+    let out = p.dene(&["hook", "claude"], payload);
+    assert!(out.status.success(), "{}", combined(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn checkpoint_replaced_tree_errors_and_drop_removes_link_only() {
+    let p = Proj::new("checkpoint-replaced");
+    p.write("f.txt", "x\n");
+    assert!(
+        p.dene(&["checkpoint", "create", "base"], "")
+            .status
+            .success()
+    );
+    let store = p.tmpdir.join("dene_workspaces/checkpoints");
+    let victim = p.tmpdir.join("victim");
+    fs::create_dir_all(&victim).unwrap();
+    fs::write(victim.join("keep.txt"), "keep\n").unwrap();
+    let tree = fs::read_dir(&store)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|path| path.is_dir() && !path.is_symlink())
+        .expect("checkpoint tree");
+    fs::remove_dir_all(&tree).unwrap();
+    std::os::unix::fs::symlink(&victim, &tree).unwrap();
+
+    let out = p.dene(&["checkpoint", "restore", "base", "--yes"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("replaced"), "{}", combined(&out));
+
+    let out = p.dene(&["checkpoint", "drop", "base"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(
+        fs::read_to_string(victim.join("keep.txt")).unwrap(),
+        "keep\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn checkpoint_store_symlink_refused() {
+    let p = Proj::new("checkpoint-store-link");
+    p.write("f.txt", "x\n");
+    let workspaces = p.tmpdir.join("dene_workspaces");
+    fs::create_dir_all(&workspaces).unwrap();
+    let victim = p.tmpdir.join("victim-store");
+    fs::create_dir_all(&victim).unwrap();
+    std::os::unix::fs::symlink(&victim, workspaces.join("checkpoints")).unwrap();
+    let out = p.dene(&["checkpoint", "create", "base"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("checkpoint store"),
+        "{}",
+        combined(&out)
+    );
+    assert!(fs::read_dir(&victim).unwrap().next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn checkpoint_restore_apply_failure_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    if common::running_as_root() {
+        return;
+    }
+    let p = Proj::new("checkpoint-restore-fail");
+    p.write("sub/f.txt", "original\n");
+    assert!(
+        p.dene(&["checkpoint", "create", "base"], "")
+            .status
+            .success()
+    );
+    p.write("sub/f.txt", "changed\n");
+    fs::set_permissions(p.dir.join("sub"), fs::Permissions::from_mode(0o500)).unwrap();
+    let out = p.dene(&["checkpoint", "restore", "base", "--yes"], "");
+    fs::set_permissions(p.dir.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("restore incomplete"),
+        "{}",
+        combined(&out)
+    );
+}
+
+#[test]
+fn checkpoint_store_as_file_refused() {
+    let p = Proj::new("checkpoint-store-file");
+    p.write("f.txt", "x\n");
+    fs::write(p.tmpdir.join("dene_workspaces"), "not a dir").unwrap();
+    let out = p.dene(&["checkpoint", "create", "base"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("checkpoint store"),
+        "{}",
+        combined(&out)
+    );
+    let out = p.dene(&["checkpoint", "list"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn checkpoint_create_unreadable_workspace_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    if common::running_as_root() {
+        return;
+    }
+    let p = Proj::new("checkpoint-unreadable");
+    p.write("locked/f.txt", "x\n");
+    fs::set_permissions(p.dir.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    let out = p.dene(&["checkpoint", "create", "base"], "");
+    fs::set_permissions(p.dir.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("cannot create checkpoint"),
+        "{}",
+        combined(&out)
+    );
+}
+
+#[test]
+fn checkpoint_drop_with_missing_tree() {
+    let p = Proj::new("checkpoint-drop-missing-tree");
+    p.write("f.txt", "x\n");
+    assert!(
+        p.dene(&["checkpoint", "create", "base"], "")
+            .status
+            .success()
+    );
+    let store = p.tmpdir.join("dene_workspaces/checkpoints");
+    let tree = fs::read_dir(&store)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|path| path.is_dir() && !path.is_symlink())
+        .expect("checkpoint tree");
+    fs::remove_dir_all(&tree).unwrap();
+    let out = p.dene(&["checkpoint", "drop", "base"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    let out = p.dene(&["checkpoint", "list"], "");
+    assert!(
+        combined(&out).contains("no checkpoints"),
+        "{}",
+        combined(&out)
+    );
+}

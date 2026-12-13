@@ -91,7 +91,7 @@ Two recurring pains in local development and AI-assisted coding:
 
 ## Install
 
-Prebuilt binaries for macOS and Linux are on
+Prebuilt binaries for macOS, Linux and Windows are on
 [GitHub Releases](https://github.com/desxz/dene/releases):
 
 ```sh
@@ -205,6 +205,14 @@ Hook behavior (all five agents):
   writes nothing — no half-installed state. Project-scoped writes
   refuse symlinked paths; global dotfiles may be symlinks.
 
+- Agent *file-edit tools* (`Edit`/`Write`/`apply_patch`) never pass
+  through a shell, so `run` wrapping cannot protect them. Claude
+  Code and Codex `--hook` installs therefore also checkpoint the
+  whole workspace at session start: `dene checkpoint restore
+  session-<id>` rolls back everything the agent edited during the
+  session. `dene checkpoint create` works manually for other
+  agents (see [Commands](#dene-checkpoint)).
+
 The OpenCode plugin is a thin TypeScript shim (both the 1.x
 `tool.execute.before` and 2.x `execute.before` entrypoints); all
 decisions stay in the binary (`dene hook opencode`). It resolves dene
@@ -242,6 +250,7 @@ workspace is guaranteed untouched.
 | `--keep-sandbox` | Keep the sandbox after exit and print its path (debugging) |
 | `--timeout <s>` | Kill the command after N seconds (exit code 137) |
 | `--json` | One JSON report on stdout; never prompts unless `--apply` is also given |
+| `--no-network` | Block all network access for the command, loopback included (macOS `sandbox-exec` / Linux network namespace) |
 
 ### `dene hammer`
 
@@ -255,6 +264,7 @@ pristine base snapshot, with bounded parallelism.
 | `--fail-fast` | Stop launching new runs after the first failure |
 | `--no-cache-bypass` | Fully isolate cache dirs per worker |
 | `--timeout <s>` | Kill each run after N seconds |
+| `--no-network` | Block network access for every worker, loopback included |
 | `--json` | JSON report (output included for failing runs only) |
 
 Outcomes are reported as `Deterministic` (all passed),
@@ -276,6 +286,7 @@ steps succeed, the accumulated changes are applied to the workspace
 | `--discard` | Never apply the accumulated changes at the end |
 | `--no-cache-bypass` | Disable cache sharing |
 | `--timeout <s>` | Kill each step attempt after N seconds |
+| `--no-network` | Block network access for every step, loopback included (recovery shells stay open) |
 | `--json` | JSON report; failures abort without prompting |
 
 Supported workflow features: full YAML (serde_yaml_ng) including
@@ -300,6 +311,29 @@ entry point those integrations call — you never run it by hand.
 `dene hook claude|codex|copilot|cursor` speaks each host's PreToolUse
 JSON protocol on stdin/stdout; `dene hook opencode <command>` answers
 `{"command": "..."}` or `{}` on stdout for the OpenCode plugin.
+
+### `dene checkpoint`
+
+Named whole-workspace snapshots that outlive a single command —
+the rollback primitive for changes that never pass through a shell
+(an agent's own `Edit`/`Write` tool calls):
+
+```sh
+dene checkpoint create [LABEL]   # snapshot now (generated label if omitted)
+dene checkpoint list             # this workspace's checkpoints
+dene checkpoint restore LABEL    # roll the workspace back (asks; --yes skips)
+dene checkpoint drop LABEL       # delete the snapshot
+```
+
+Checkpoints live under `$TMPDIR/dene_workspaces/checkpoints/`
+(mode 0700) and are scoped to the workspace they were taken from.
+Shared cache dirs (`target/`, `node_modules/`, …) are not
+snapshotted or restored — they are write-through by design, as
+with `run`. Restore overwrites current workspace changes back to
+the checkpoint state; it asks first unless `--yes` is given. With
+`--hook`, Claude Code and Codex installs also take a checkpoint
+automatically at session start (`session-<id>`), so a whole
+agent session's edits can be rolled back with one restore.
 
 ### Exit codes
 
@@ -439,17 +473,21 @@ still read.
 | Linux — Btrfs / XFS / bcachefs | `FICLONE` reflink per file | No privileges needed |
 | Linux — other filesystems | OverlayFS via `fuse-overlayfs` if installed, else copy fallback | `DENE_NO_OVERLAY=1` forces copy |
 | Elsewhere | Plain copy | Correct, just slower (one warning line) |
-| Windows | — | Not supported |
+| Windows | Plain copy | Needs `sh` on `PATH` for shell snippets; agent hooks target POSIX shells |
 
 Linux prebuilt binaries require glibc ≥ 2.35 (Ubuntu 22.04 era).
 
 ## Limitations
 
 - **Filesystem isolation only.** `hammer` workers share the network:
-  tests binding the same TCP port can still collide.
-- **No network/device special files.** FIFOs, sockets and device
-  nodes are not cloned or applied; hardlinks become independent
-  files inside the sandbox.
+  tests binding the same TCP port can still collide. Opt-in
+  `--no-network` (on `run`/`hammer`/`ci`) blocks *all* network
+  access, loopback included — macOS via `sandbox-exec`, Linux via
+  a rootless network namespace.
+- **Special files.** FIFOs are recreated and hardlinks stay linked
+  inside the snapshot (applying a change to one hardlinked name
+  replaces that name, breaking the link). Sockets and device
+  nodes are not cloned or applied.
 - **Symlinks escaping the workspace are neutralized** in sandboxes
   (replaced by a dangling link, with a warning) so commands cannot
   write outside the tree through them; set
@@ -542,7 +580,7 @@ Dogfood it — run dene's own CI workflow inside dene:
 dene ci --discard .github/workflows/ci.yml
 ```
 
-Releases: push a `v*` tag; the release workflow builds macOS/Linux
+Releases: push a `v*` tag; the release workflow builds macOS/Linux/Windows
 binaries for four targets, checksums them, and publishes a GitHub
 Release with notes.
 

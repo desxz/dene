@@ -1,3 +1,4 @@
+#![cfg(unix)]
 mod common;
 
 use std::fs;
@@ -1822,4 +1823,46 @@ fn init_copilot_uninstall_legacy_is_directory_is_noop() {
     let out = p.dene(&["init", "--copilot", "--uninstall"], "");
     assert!(out.status.success(), "{}", combined(&out));
     assert!(p.dir.join(".github/muse-instructions.md").is_dir());
+}
+
+#[test]
+fn init_codex_bad_sessionstart_shape_errors() {
+    let p = Proj::new("init-codex-bad-sessionstart");
+    fs::create_dir_all(p.dir.join(".codex")).unwrap();
+    fs::write(
+        p.dir.join(".codex/hooks.json"),
+        "{\"hooks\": {\"SessionStart\": 42}}\n",
+    )
+    .unwrap();
+    let out = p.dene(&["init", "--codex", "--hook"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("SessionStart"),
+        "{}",
+        combined(&out)
+    );
+    // Nothing was written: merge happens before any file write.
+    assert_eq!(
+        fs::read_to_string(p.dir.join(".codex/hooks.json")).unwrap(),
+        "{\"hooks\": {\"SessionStart\": 42}}\n"
+    );
+    assert!(!p.dir.join("AGENTS.md").exists());
+}
+
+#[test]
+fn init_codex_show_sessionstart_only_hook() {
+    let p = Proj::new("init-codex-show-session");
+    fs::create_dir_all(p.dir.join(".codex")).unwrap();
+    fs::write(
+        p.dir.join(".codex/hooks.json"),
+        "{\"hooks\": {\"SessionStart\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"dene hook codex\"}]}]}}\n",
+    )
+    .unwrap();
+    let out = p.dene(&["init", "--show", "--codex"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("hook: installed"),
+        "{}",
+        combined(&out)
+    );
 }

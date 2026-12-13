@@ -151,6 +151,20 @@ fn remove_tree_if_real_dir(path: &Path) {
     });
 }
 
+/// Create a FIFO at `path` with `mode` (unix only).
+#[cfg(unix)]
+pub(crate) fn make_fifo(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let rc = unsafe { libc::mkfifo(c.as_ptr(), mode as libc::mode_t) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Clone `source` into a new sandbox at `target`. A failed copy removes
 /// the partial directory instead of leaving it on disk.
 pub fn create_snapshot(
@@ -158,13 +172,35 @@ pub fn create_snapshot(
     target: &Path,
     excludes: &[PathBuf],
 ) -> Result<SnapshotHandle> {
+    create_snapshot_inner(source, target, excludes, true)
+}
+
+/// Like `create_snapshot`, but never an OverlayFS mount: the result
+/// is a detached tree that stays valid after this process exits
+/// (used for checkpoints, which must outlive the creating command).
+pub fn create_snapshot_detached(
+    source: &Path,
+    target: &Path,
+    excludes: &[PathBuf],
+) -> Result<SnapshotHandle> {
+    create_snapshot_inner(source, target, excludes, false)
+}
+
+#[allow(unused_variables)]
+fn create_snapshot_inner(
+    source: &Path,
+    target: &Path,
+    excludes: &[PathBuf],
+    allow_overlay: bool,
+) -> Result<SnapshotHandle> {
     let parent = target
         .parent()
         .ok_or("sandbox path has no parent directory")?;
     ensure_private_sandbox_root(parent)?;
 
     #[cfg(target_os = "linux")]
-    if std::env::var_os("DENE_NO_OVERLAY").is_none()
+    if allow_overlay
+        && std::env::var_os("DENE_NO_OVERLAY").is_none()
         && std::env::var_os("SNAP_NO_OVERLAY").is_none()
         && let Ok(handle) = try_overlay_snapshot(source, target, excludes)
     {
@@ -187,7 +223,15 @@ pub fn create_snapshot(
             }
             Err(e) => return Err(e),
         }
-        copy_tree(source, source, target, Path::new(""), excludes, target)
+        copy_tree(
+            source,
+            source,
+            target,
+            Path::new(""),
+            excludes,
+            target,
+            &mut std::collections::HashMap::new(),
+        )
     })();
     if let Err(e) = copy {
         remove_tree_if_real_dir(target);
@@ -362,6 +406,7 @@ fn has_escaping_symlink(dir: &Path, root: &Path) -> bool {
     false
 }
 
+#[allow(unused_variables, unused_mut)]
 fn copy_tree(
     src_root: &Path,
     src_dir: &Path,
@@ -369,6 +414,7 @@ fn copy_tree(
     rel_base: &Path,
     excludes: &[PathBuf],
     sandbox_root: &Path,
+    links: &mut std::collections::HashMap<(u64, u64), PathBuf>,
 ) -> io::Result<()> {
     let mut entries: Vec<_> = fs::read_dir(src_dir)?.filter_map(|e| e.ok()).collect();
     entries.sort_by_key(|e| e.file_name());
@@ -416,7 +462,7 @@ fn copy_tree(
         }
         if ft.is_dir() {
             fs::create_dir(&dst)?;
-            copy_tree(src_root, &src, &dst, &rel, excludes, sandbox_root)?;
+            copy_tree(src_root, &src, &dst, &rel, excludes, sandbox_root, links)?;
             // Apply directory permissions AFTER the children are in place:
             // a read-only source dir must still receive its cloned contents.
             let _ = entry
@@ -424,11 +470,40 @@ fn copy_tree(
                 .map(|md| fs::set_permissions(&dst, md.permissions()));
             continue;
         }
-        // FIFOs/sockets/devices are skipped on purpose.
+        #[cfg(unix)]
+        use std::os::unix::fs::FileTypeExt as _;
+        #[cfg(unix)]
+        if ft.is_fifo() {
+            make_fifo(&dst, 0o666)?;
+            let _ = entry
+                .metadata()
+                .map(|md| fs::set_permissions(&dst, md.permissions()));
+            continue;
+        }
+        // Sockets/devices cannot be recreated; skipped on purpose.
         if !ft.is_file() {
             continue;
         }
-        clone_one_file(&src, &dst)?;
+        // Preserve hardlinks: files sharing an inode in the source
+        // share one in the sandbox too, or in-sandbox edits would
+        // silently diverge between the linked names.
+        #[cfg(unix)]
+        let mut linked = false;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        #[cfg(unix)]
+        if let Some(md) = entry.metadata().ok().filter(|md| md.nlink() > 1) {
+            let key = (md.dev(), md.ino());
+            if let Some(first) = links.get(&key).cloned() {
+                fs::hard_link(&first, &dst)?;
+                linked = true;
+            } else {
+                links.insert(key, dst.clone());
+            }
+        }
+        if !linked {
+            clone_one_file(&src, &dst)?;
+        }
         let _ = entry
             .metadata()
             .map(|md| fs::set_permissions(&dst, md.permissions()));
@@ -768,5 +843,57 @@ mod tests {
             assert!(!dst.exists(), "partial sandbox left on disk");
             let _ = fs::remove_dir_all(&root);
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_preserves_fifo_and_hardlinks() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let root = std::env::temp_dir().join(format!("dene-fifo-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "one").unwrap();
+        fs::hard_link(src.join("a.txt"), src.join("b.txt")).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(src.join("pipe"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let _listener = std::os::unix::net::UnixListener::bind(src.join("sock")).unwrap();
+
+        let dst = root.join("dst");
+        let handle = create_snapshot(&src, &dst, &[]).unwrap();
+        let md = fs::symlink_metadata(dst.join("pipe")).unwrap();
+        assert!(md.file_type().is_fifo(), "fifo recreated in sandbox");
+        assert!(!dst.join("sock").exists(), "sockets are not cloned");
+        let ma = fs::metadata(dst.join("a.txt")).unwrap();
+        let mb = fs::metadata(dst.join("b.txt")).unwrap();
+        assert_eq!(
+            (ma.dev(), ma.ino()),
+            (mb.dev(), mb.ino()),
+            "hardlinked files share one inode in the sandbox"
+        );
+        fs::write(dst.join("a.txt"), "two").unwrap();
+        assert_eq!(fs::read_to_string(dst.join("b.txt")).unwrap(), "two");
+        drop(handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn make_fifo_errors_surface() {
+        let root = std::env::temp_dir().join(format!("dene-mkfifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let p = root.join("pipe");
+        make_fifo(&p, 0o666).unwrap();
+        assert!(make_fifo(&p, 0o666).is_err(), "existing path errors");
+        let mut raw = std::ffi::OsString::from("a");
+        raw.push("\0");
+        raw.push("b");
+        let nul = PathBuf::from(raw);
+        assert!(make_fifo(&nul, 0o666).is_err(), "NUL in path errors");
+        let _ = fs::remove_dir_all(&root);
     }
 }

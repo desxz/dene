@@ -53,6 +53,17 @@ fn entry(command: &str) -> Value {
     })
 }
 
+/// SessionStart counterpart (no matcher): `dene hook codex` turns
+/// it into a whole-workspace checkpoint for rolling back edits.
+fn session_entry(command: &str) -> Value {
+    serde_json::json!({
+        "hooks": [{
+            "type": "command",
+            "command": command,
+        }],
+    })
+}
+
 /// Project-scope writes refuse a symlinked path under `guard_root`:
 /// registering a hook through a link would run commands from a
 /// directory the user never named. Global installs pass no guard
@@ -83,6 +94,16 @@ pub(crate) fn install_hook(path: &Path, command: &str, guard_root: Option<&Path>
         &existing,
         "PreToolUse",
         entry(command),
+        &is_ours,
+        "hooks.json",
+    ) {
+        Ok(m) => m,
+        Err(m) => return report_error("init", false, 1, m),
+    };
+    let merged = match files::merge_group_entry(
+        &merged,
+        "SessionStart",
+        session_entry(command),
         &is_ours,
         "hooks.json",
     ) {
@@ -125,6 +146,7 @@ pub(crate) fn remove_hook(path: &Path, guard_root: Option<&Path>) -> i32 {
         return 0;
     }
     let Ok(cleaned) = files::remove_group_entry(&existing, "PreToolUse", &is_ours, "hooks.json")
+        .and_then(|c| files::remove_group_entry(&c, "SessionStart", &is_ours, "hooks.json"))
     else {
         return 0;
     };
@@ -148,7 +170,10 @@ pub(crate) fn hook_present(path: &Path) -> bool {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|c| files::parse_root(&c, "hooks.json").ok())
-        .is_some_and(|root| files::group_has(&root, "PreToolUse", &is_ours))
+        .is_some_and(|root| {
+            files::group_has(&root, "PreToolUse", &is_ours)
+                || files::group_has(&root, "SessionStart", &is_ours)
+        })
 }
 
 #[cfg(test)]

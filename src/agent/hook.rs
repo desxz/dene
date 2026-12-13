@@ -298,6 +298,28 @@ fn cursor_transform(input: &serde_json::Value, dene_path: &str) -> Option<serde_
     })
 }
 
+/// Checkpoint label for a hook session id: filesystem-safe,
+/// truncated, and stable across resume so re-firing is a duplicate
+/// the checkpoint store rejects (and the hook ignores).
+fn session_label(session_id: &str) -> String {
+    let cleaned: String = session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        "session".to_string()
+    } else {
+        format!("session-{cleaned}")
+    }
+}
+
 fn env_is_one(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| v == "1")
 }
@@ -343,6 +365,26 @@ pub fn run(args: crate::cli::HookArgs) -> i32 {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&input) else {
         return 0;
     };
+    // SessionStart (Claude/Codex): take a whole-workspace checkpoint
+    // so the agent's own file edits this session can be rolled back
+    // with `dene checkpoint restore`. Best-effort and silent: hook
+    // stdout must stay clean, and a duplicate (resume) is ignored.
+    if matches!(args.agent.as_str(), "claude" | "codex")
+        && value.get("hook_event_name").and_then(|v| v.as_str()) == Some("SessionStart")
+    {
+        let session_id = value
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let label = session_label(session_id);
+        let workspace = value
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(crate::runner::current_workspace);
+        let _ = crate::checkpoint::create_for(&workspace, &label);
+        return 0;
+    }
     // Codex does not support permissionDecision "ask" (it marks the
     // hook failed and continues); its only rewrite path is allow +
     // updatedInput, so Codex gets "allow" while Claude gets "ask"
@@ -434,6 +476,15 @@ mod tests {
         assert!(!decision("ansible all -m shell -a id"));
         assert!(!decision("dd if=/dev/zero of=/dev/sda bs=1M"));
         assert!(!decision("install -m 644 a /usr/local/bin/a"));
+    }
+
+    #[test]
+    fn session_label_sanitizes_and_truncates() {
+        assert_eq!(session_label("abc-123_X"), "session-abc-123_X");
+        assert_eq!(session_label("a/b c"), "session-a-b-c");
+        assert_eq!(session_label(""), "session");
+        let long = session_label(&"x".repeat(100));
+        assert_eq!(long.len(), "session-".len() + 48);
     }
 
     #[test]

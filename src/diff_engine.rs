@@ -49,6 +49,9 @@ enum EntryKind {
         mode: u32,
     },
     Symlink(PathBuf),
+    Fifo {
+        mode: u32,
+    },
 }
 
 fn collect(
@@ -94,6 +97,18 @@ fn collect_into(
             let dir_mode = 0;
             out.1.insert(rel.clone(), dir_mode);
             collect_into(&entry.path(), &rel, excludes, out);
+            continue;
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::FileTypeExt as _;
+        #[cfg(unix)]
+        if ft.is_fifo() {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = entry
+                .metadata()
+                .map(|md| md.permissions().mode())
+                .unwrap_or(0);
+            out.0.insert(rel, EntryKind::Fifo { mode });
             continue;
         }
         if !ft.is_file() {
@@ -177,6 +192,7 @@ fn same_entry(
 ) -> bool {
     match (a, b) {
         (EntryKind::Symlink(x), EntryKind::Symlink(y)) => x == y,
+        (EntryKind::Fifo { mode: a }, EntryKind::Fifo { mode: b }) => a == b,
         (
             EntryKind::File {
                 len: la,
@@ -263,6 +279,9 @@ fn place_entry(src_root: &Path, dst_root: &Path, rel: &Path) -> Result<(), Strin
         Ok(md) if md.file_type().is_symlink() => fs::read_link(&src)
             .and_then(|target| symlink_entry(&target, &tmp))
             .map_err(|e| format!("cannot read symlink: {e}")),
+        Ok(md) if is_fifo_md(&md) => {
+            fifo_entry(&tmp, fifo_mode_of(&src)).map_err(|e| format!("cannot create fifo: {e}"))
+        }
         Ok(_) => {
             crate::backend::clone_one_file(&src, &tmp).map_err(|e| format!("cannot copy: {e}"))
         }
@@ -288,6 +307,37 @@ fn rename_into_place(tmp: &Path, dst: &Path) -> Result<(), String> {
         let _ = fs::remove_file(tmp);
         format!("cannot write {}: {e}", dst.display())
     })
+}
+
+#[cfg(unix)]
+fn is_fifo_md(md: &fs::Metadata) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    md.file_type().is_fifo()
+}
+#[cfg(not(unix))]
+fn is_fifo_md(_md: &fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn fifo_mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|md| md.permissions().mode())
+        .unwrap_or(0o666)
+}
+#[cfg(not(unix))]
+fn fifo_mode_of(_path: &Path) -> u32 {
+    0o666
+}
+
+#[cfg(unix)]
+fn fifo_entry(path: &Path, mode: u32) -> std::io::Result<()> {
+    crate::backend::make_fifo(path, mode)
+}
+#[cfg(not(unix))]
+fn fifo_entry(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -759,19 +809,45 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn mkfifo_at(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo {path:?}");
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn fifo_entries_are_skipped() {
+    fn fifo_add_delete_and_type_change_roundtrip() {
+        use std::os::unix::fs::FileTypeExt;
         let (base, modified) = setup("fifo");
-        for root in [&base, &modified] {
-            let status = std::process::Command::new("mkfifo")
-                .arg(root.join("pipe"))
-                .status()
-                .unwrap();
-            assert!(status.success());
-        }
-        fs::write(modified.join("real.txt"), "x").unwrap();
+        mkfifo_at(&base.join("pipe"));
+        mkfifo_at(&base.join("swap"));
+        mkfifo_at(&modified.join("newpipe"));
+        fs::write(modified.join("swap"), "now a file").unwrap();
         let report = compute_diff(&base, &modified, &[]);
-        assert_eq!(report.added, vec![PathBuf::from("real.txt")]);
+        assert_eq!(report.added, vec![PathBuf::from("newpipe")]);
+        assert_eq!(report.deleted, vec![PathBuf::from("pipe")]);
+        assert_eq!(report.modified, vec![PathBuf::from("swap")]);
+        let failures = apply_diff(&modified, &base, &report);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(!base.join("pipe").exists());
+        let md = fs::symlink_metadata(base.join("newpipe")).unwrap();
+        assert!(md.file_type().is_fifo(), "newpipe recreated as fifo");
+        assert_eq!(fs::read_to_string(base.join("swap")).unwrap(), "now a file");
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_entries_are_skipped() {
+        let (base, modified) = setup("sock");
+        let _a = std::os::unix::net::UnixListener::bind(base.join("s")).unwrap();
+        let _b = std::os::unix::net::UnixListener::bind(modified.join("s")).unwrap();
+        let report = compute_diff(&base, &modified, &[]);
+        assert!(report.is_empty(), "{report:?}");
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&modified);
     }

@@ -77,7 +77,7 @@ Step 3 "Run integration tests" failed. [r]ollback & retry | [s]hell in snapshot 
 
 ## 安装
 
-macOS 与 Linux 的预编译二进制发布在
+macOS、Linux 与 Windows 的预编译二进制发布在
 [GitHub Releases](https://github.com/desxz/dene/releases)：
 
 ```sh
@@ -174,6 +174,12 @@ dene init --claude --uninstall
   链接），init 报错且不写入任何内容——没有半安装状态。项目级写入拒绝
   符号链接路径；全局 dotfile 可以是符号链接。
 
+- agent 的*文件编辑工具*（`Edit`/`Write`/`apply_patch`）从不经过 shell，
+  `run` 包装无法保护它们。Claude Code 与 Codex 的 `--hook` 安装因此还会在
+  会话开始时对整个工作区拍检查点：`dene checkpoint restore session-<id>`
+  可回滚 agent 整个会话的编辑。其他 agent 可用 `dene checkpoint create`
+  手动拍摄（见[命令](#dene-checkpoint)）。
+
 OpenCode 插件是极薄的 TypeScript 垫片（同时注册 1.x
 `tool.execute.before` 与 2.x `execute.before` 入口）。所有决策保留在
 二进制中（`dene hook opencode`）；插件先按 `PATH`、再 `$DENE_BIN`
@@ -207,6 +213,7 @@ OpenCode 插件是极薄的 TypeScript 垫片（同时注册 1.x
 | `--keep-sandbox` | 退出后保留沙盒并打印其路径（调试用） |
 | `--timeout <s>` | 在 N 秒后终止命令（退出码 137） |
 | `--json` | stdout 输出一份 JSON 报告；除非同时给出 `--apply`，否则从不提示 |
+| `--no-network` | 阻断该命令的全部网络访问（含 loopback；macOS `sandbox-exec` / Linux 网络命名空间） |
 
 ### `dene hammer`
 
@@ -219,6 +226,7 @@ OpenCode 插件是极薄的 TypeScript 垫片（同时注册 1.x
 | `--fail-fast` | 首次失败后停止启动新运行 |
 | `--no-cache-bypass` | 每个 worker 都完全隔离缓存目录 |
 | `--timeout <s>` | 每轮在 N 秒后终止 |
+| `--no-network` | 阻断每个 worker 的网络访问（含 loopback） |
 | `--json` | JSON 报告（仅失败轮次包含输出） |
 
 结果报告为 `Deterministic`（全部通过）、`FLAKY DETECTED`（结果混合，
@@ -237,6 +245,7 @@ OpenCode 插件是极薄的 TypeScript 垫片（同时注册 1.x
 | `--discard` | 结束时永不应用累计变更 |
 | `--no-cache-bypass` | 禁用缓存共享 |
 | `--timeout <s>` | 每步尝试在 N 秒后终止 |
+| `--no-network` | 阻断每个步骤的网络访问（含 loopback；恢复 shell 保持开放） |
 | `--json` | JSON 报告；失败时不提示直接中止 |
 
 支持的工作流特性：完整 YAML（serde_yaml_ng），含**锚点/别名**；
@@ -258,6 +267,25 @@ OpenCode 插件是极薄的 TypeScript 垫片（同时注册 1.x
 `dene hook claude|codex|copilot|cursor` 通过 stdin/stdout 使用各宿主的
 PreToolUse JSON 协议；`dene hook opencode <command>` 在 stdout 以
 `{"command": "..."}` 或 `{}` 回答，供 OpenCode 插件使用。
+
+### `dene checkpoint`
+
+具名整工作区快照，存活于单条命令之外——用于回滚从不经过 shell 的变更
+（如 agent 自身的 `Edit`/`Write` 工具调用）：
+
+```sh
+dene checkpoint create [LABEL]   # 现在拍快照（省略时自动生成标签）
+dene checkpoint list             # 本工作区的检查点
+dene checkpoint restore LABEL    # 回滚工作区（会询问；--yes 跳过）
+dene checkpoint drop LABEL       # 删除快照
+```
+
+检查点位于 `$TMPDIR/dene_workspaces/checkpoints/`（模式 0700），
+且只属于拍摄它的工作区。共享缓存目录（`target/`、`node_modules/` 等）
+不快照也不还原——与 `run` 一致它们是直写共享的。还原会把当前变更覆盖
+回检查点状态；除非 `--yes`，先询问。加 `--hook` 时，Claude Code 与 Codex
+安装会在会话开始自动拍检查点（`session-<id>`），整个 agent 会话的编辑
+可用一次 restore 回滚。
 
 ### 退出码
 
@@ -430,16 +458,18 @@ OpenCode 2.x（`setup` + `execute.before`）与 1.x
 | Linux — Btrfs / XFS / bcachefs | 逐文件 `FICLONE` reflink | 无需特权 |
 | Linux — 其他文件系统 | 装有 `fuse-overlayfs` 时用 OverlayFS，否则复制回退 | `DENE_NO_OVERLAY=1` 强制复制 |
 | 其他 | 普通复制 | 正确，只是慢（有一行警告） |
-| Windows | — | 不支持 |
+| Windows | 普通复制 | shell 片段需要 `PATH` 上有 `sh`；agent 钩子面向 POSIX shell |
 
 Linux 预编译二进制需 glibc ≥ 2.35（Ubuntu 22.04 时代）。
 
 ## 限制
 
 - **仅文件系统隔离。** `hammer` worker 共享网络：绑定同一 TCP 端口的
-  测试仍可能互相冲突。
-- **无网络/设备特殊文件。** FIFO、socket 与设备节点不被克隆或应用；
-  硬链接在沙盒中成为独立文件。
+  测试仍可能互相冲突。可选的 `--no-network`（`run`/`hammer`/`ci` 均有）
+  阻断全部网络访问（含 loopback）——macOS 用 `sandbox-exec`，Linux 用
+  无特权网络命名空间。
+- **特殊文件。** FIFO 会被重建，硬链接在快照内保持共享（对某个硬链接名
+  应用变更会替换该名称、断开链接）。socket 与设备节点仍不克隆也不应用。
 - **指向工作区外的符号链接会被中和**：在沙盒中替换为悬空链接（并给出警告），
   这样命令无法经它写到树外；设 `DENE_ALLOW_EXTERNAL_SYMLINKS=1` 可原样保留。
   Linux 上，含此类符号链接的工作区会跳过 OverlayFS、改用复制快照。

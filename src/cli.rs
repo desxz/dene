@@ -29,6 +29,8 @@ pub enum Commands {
     Init(InitArgs),
     /// Agent hook entry point (invoked by agent hook settings, not by hand)
     Hook(HookArgs),
+    /// Named whole-workspace snapshots for rolling back agent edits
+    Checkpoint(CheckpointArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -51,6 +53,10 @@ pub struct RunArgs {
     /// Emit a single JSON report (never prompts unless --apply is also given)
     #[arg(long = "json")]
     pub json: bool,
+    /// Block network access for the command (macOS sandbox-exec /
+    /// Linux netns; loopback included)
+    #[arg(long = "no-network")]
+    pub no_network: bool,
     /// Command to run, e.g. dene run -- cargo test
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
     pub command: Vec<String>,
@@ -73,6 +79,10 @@ pub struct HammerArgs {
     /// Kill each run after N seconds
     #[arg(long = "timeout", value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout: Option<u64>,
+    /// Block network access for every worker (macOS sandbox-exec /
+    /// Linux netns; loopback included)
+    #[arg(long = "no-network")]
+    pub no_network: bool,
     /// Emit a JSON report
     #[arg(long = "json")]
     pub json: bool,
@@ -100,6 +110,10 @@ pub struct CiArgs {
     /// Kill each step attempt after N seconds
     #[arg(long = "timeout", value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout: Option<u64>,
+    /// Block network access for every step (macOS sandbox-exec /
+    /// Linux netns; loopback included). Recovery shells stay open.
+    #[arg(long = "no-network")]
+    pub no_network: bool,
     /// Emit a JSON report; failures abort without prompting
     #[arg(long = "json")]
     pub json: bool,
@@ -134,6 +148,35 @@ pub struct InitArgs {
     /// Print install status for the selected agents and exit
     #[arg(long = "show")]
     pub show: bool,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct CheckpointArgs {
+    #[command(subcommand)]
+    pub command: CheckpointCommands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CheckpointCommands {
+    /// Snapshot the workspace under LABEL (default: generated)
+    Create {
+        #[arg(value_name = "LABEL")]
+        label: Option<String>,
+    },
+    /// List this workspace's checkpoints
+    List,
+    /// Restore the workspace to LABEL's state (asks unless --yes)
+    Restore {
+        #[arg(value_name = "LABEL")]
+        label: String,
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
+    },
+    /// Delete LABEL's snapshot
+    Drop {
+        #[arg(value_name = "LABEL")]
+        label: String,
+    },
 }
 
 #[derive(clap::Args, Debug)]
