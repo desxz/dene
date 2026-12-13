@@ -142,22 +142,24 @@ fn file_hash(path: &Path) -> Option<u64> {
 /// equality must not be trusted there. Probe failure also means
 /// "do not trust" — hashing is always the safe fallback.
 fn mtime_trusted(root: &Path) -> bool {
-    // Measure with real writes, not set_times: some filesystems store
-    // set times exactly (xattrs) while stamping new writes from a
-    // coarse clock, so a set/read round-trip can look precise while
-    // back-to-back writes share a tick. Eight sequential writes must
-    // land on eight distinct mtimes for equality to be trustworthy.
+    // Measure with real, back-to-back writes (no metadata calls in
+    // between): some filesystems stamp writes from a coarse cached
+    // clock (identical tv_nsec for writes microseconds apart) while
+    // slower probe loops straddle tick boundaries and look precise.
+    // Eight fast writes must land on eight distinct mtimes.
     fn probe(root: &Path) -> Option<bool> {
-        use std::io::Write;
-        let mut seen: Vec<SystemTime> = Vec::new();
+        let mut paths: Vec<PathBuf> = Vec::new();
         for i in 0..8 {
             let path = root.join(format!(".dene-probe-{}-{i}", std::process::id()));
-            let mut file = fs::File::create(&path).ok()?;
-            file.write_all(b"x").ok()?;
-            drop(file);
-            let mtime = fs::metadata(&path).ok()?.modified().ok()?;
-            let _ = fs::remove_file(&path);
-            seen.push(mtime);
+            fs::write(&path, b"x").ok()?;
+            paths.push(path);
+        }
+        let mut seen: Vec<SystemTime> = Vec::new();
+        for path in &paths {
+            seen.push(fs::metadata(path).ok()?.modified().ok()?);
+        }
+        for path in &paths {
+            let _ = fs::remove_file(path);
         }
         seen.sort();
         seen.dedup();
@@ -190,7 +192,7 @@ fn same_entry(
             if la != lb || oa != ob {
                 return false;
             }
-            if ma == mb && trust_mtime {
+            if ma.is_some() && ma == mb && trust_mtime {
                 return true;
             }
             matches!(
