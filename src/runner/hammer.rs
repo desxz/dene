@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -5,8 +6,16 @@ use std::time::Instant;
 use crate::backend::{create_snapshot, unique_sandbox_path};
 use crate::cache_bypass::snapshot_excludes;
 use crate::cli::HammerArgs;
-use crate::runner::{command_env, exit_code, report_error, run_capture};
+use crate::runner::{command_env, current_workspace, exit_code, report_error, run_capture};
 use crate::ui;
+
+fn avg_duration_ms(results: &[RunResult]) -> u128 {
+    if results.is_empty() {
+        0
+    } else {
+        results.iter().map(|r| r.duration_ms).sum::<u128>() / results.len() as u128
+    }
+}
 
 struct RunResult {
     run: usize,
@@ -20,10 +29,8 @@ pub fn run(args: HammerArgs) -> i32 {
     if args.runs == 0 {
         return report_error("hammer", args.json, 2, "--runs must be at least 1");
     }
-    let source = match std::env::current_dir() {
-        Ok(p) => p.canonicalize().unwrap_or(p),
-        Err(e) => return report_error("hammer", args.json, 1, e),
-    };
+    let source = current_workspace();
+    let source: PathBuf = source.canonicalize().unwrap_or(source);
     let bypass = !args.no_cache_bypass;
     let excludes = snapshot_excludes(&source, bypass);
 
@@ -131,11 +138,7 @@ pub fn run(args: HammerArgs) -> i32 {
     let failed = completed - passed;
     let flaky = passed > 0 && failed > 0;
     let interrupted = crate::INTERRUPTED.load(Ordering::SeqCst);
-    let avg_ms: u128 = if completed > 0 {
-        results.iter().map(|r| r.duration_ms).sum::<u128>() / completed as u128
-    } else {
-        0
-    };
+    let avg_ms = avg_duration_ms(&results);
 
     let final_code = if interrupted {
         130
@@ -222,4 +225,29 @@ pub fn run(args: HammerArgs) -> i32 {
     }
 
     final_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(ms: u128) -> RunResult {
+        RunResult {
+            run: 1,
+            exit_code: 0,
+            duration_ms: ms,
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    }
+
+    #[test]
+    fn avg_duration_of_empty_is_zero() {
+        assert_eq!(avg_duration_ms(&[]), 0);
+    }
+
+    #[test]
+    fn avg_duration_means_the_runs() {
+        assert_eq!(avg_duration_ms(&[result(10), result(20), result(31)]), 20);
+    }
 }

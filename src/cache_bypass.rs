@@ -111,6 +111,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn glob_match_middle_segment_must_exist() {
+        assert!(glob_match("a*b*c", "axbyc"));
+        assert!(!glob_match("a*b*c", "ac"));
+        assert!(!glob_match("a*b*c", "axby"));
+        assert!(!glob_match("a*b*c", "xaxbyc"));
+    }
+
+    #[test]
     fn bare_name_matches_at_any_depth() {
         let ex = excludes_for(Path::new("/nonexistent"));
         assert!(is_excluded(Path::new("target"), &ex));

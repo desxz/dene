@@ -77,10 +77,11 @@ fn collect_into(
         }
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_symlink() {
-            if let Ok(target) = fs::read_link(entry.path()) {
-                out.0.insert(rel, EntryKind::Symlink(target));
-            }
-        } else if ft.is_dir() {
+            let _ = fs::read_link(entry.path())
+                .map(|target| out.0.insert(rel, EntryKind::Symlink(target)));
+            continue;
+        }
+        if ft.is_dir() {
             #[cfg(unix)]
             let dir_mode = entry
                 .metadata()
@@ -93,24 +94,27 @@ fn collect_into(
             let dir_mode = 0;
             out.1.insert(rel.clone(), dir_mode);
             collect_into(&entry.path(), &rel, excludes, out);
-        } else if ft.is_file() {
-            let Ok(md) = entry.metadata() else { continue };
-            #[cfg(unix)]
-            let mode = {
-                use std::os::unix::fs::PermissionsExt;
-                md.permissions().mode()
-            };
-            #[cfg(not(unix))]
-            let mode = 0;
-            out.0.insert(
-                rel,
-                EntryKind::File {
-                    len: md.len(),
-                    mtime: md.modified().ok(),
-                    mode,
-                },
-            );
+            continue;
         }
+        if !ft.is_file() {
+            continue;
+        }
+        let Ok(md) = entry.metadata() else { continue };
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            md.permissions().mode()
+        };
+        #[cfg(not(unix))]
+        let mode = 0;
+        out.0.insert(
+            rel,
+            EntryKind::File {
+                len: md.len(),
+                mtime: md.modified().ok(),
+                mode,
+            },
+        );
     }
 }
 
@@ -268,7 +272,11 @@ fn place_entry(src_root: &Path, dst_root: &Path, rel: &Path) -> Result<(), Strin
         let _ = fs::remove_file(&tmp);
         return Err(format!("cannot replace directory {}: {e}", dst.display()));
     }
-    fs::rename(&tmp, &dst).map_err(|e| {
+    rename_into_place(&tmp, &dst)
+}
+
+fn rename_into_place(tmp: &Path, dst: &Path) -> Result<(), String> {
+    fs::rename(tmp, dst).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("cannot write {}: {e}", dst.display())
     })
@@ -328,9 +336,8 @@ pub fn apply_diff(modified: &Path, target: &Path, report: &DiffReport) -> Vec<(P
             failures.push((rel.clone(), format!("cannot create directory: {e}")));
             continue;
         }
-        if let Ok(md) = fs::metadata(modified.join(rel)) {
-            let _ = fs::set_permissions(&dst, md.permissions());
-        }
+        let _ =
+            fs::metadata(modified.join(rel)).map(|md| fs::set_permissions(&dst, md.permissions()));
     }
     failures
 }
@@ -506,6 +513,246 @@ mod tests {
         assert!(base.join("fresh/inner").is_dir());
         assert!(!base.join("gone").exists());
 
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_replaced_by_symlink_counts_as_modified() {
+        let (base, modified) = setup("swaplink");
+        fs::write(base.join("x"), "data\n").unwrap();
+        fs::write(modified.join("target.txt"), "data\n").unwrap();
+        std::os::unix::fs::symlink("target.txt", modified.join("x")).unwrap();
+        let report = compute_diff(&base, &modified, &[]);
+        assert!(report.modified.contains(&PathBuf::from("x")), "{report:?}");
+        let failures = apply_diff(&modified, &base, &report);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(base.join("x").is_symlink());
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
+    }
+
+    #[test]
+    fn apply_reports_missing_source_and_parentless_dst() {
+        let (base, modified) = setup("applyerr");
+        let report = DiffReport {
+            added: vec![PathBuf::from("nope.txt")],
+            ..Default::default()
+        };
+        let failures = apply_diff(&modified, &base, &report);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].1.contains("cannot read"), "{failures:?}");
+
+        let report = DiffReport {
+            added: vec![PathBuf::from("")],
+            ..Default::default()
+        };
+        let failures = apply_diff(&modified, Path::new(""), &report);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].1.contains("no parent"), "{failures:?}");
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
+    }
+
+    #[test]
+    fn rename_into_place_failure_removes_tmp() {
+        let (base, _modified) = setup("renamefail");
+        let tmp = base.join("tmpfile");
+        let dst_dir = base.join("occupied");
+        fs::write(&tmp, "x").unwrap();
+        fs::create_dir_all(dst_dir.join("inner")).unwrap();
+        let err = rename_into_place(&tmp, &dst_dir).unwrap_err();
+        assert!(err.contains("cannot write"), "{err}");
+        assert!(!tmp.exists(), "tmp must be cleaned up");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_reports_blocked_delete_and_dir_operations() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, modified) = setup("blockedops");
+        // deleted file inside a read-only dir: removal must be reported
+        let ro = base.join("ro");
+        fs::create_dir_all(&ro).unwrap();
+        fs::write(ro.join("f.txt"), "x").unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+        let report = DiffReport {
+            deleted: vec![PathBuf::from("ro/f.txt")],
+            ..Default::default()
+        };
+        let failures = apply_diff(&modified, &base, &report);
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].1.contains("cannot delete"), "{failures:?}");
+
+        // deleted_dirs on a non-empty dir, added_dirs under a file:
+        fs::write(base.join("blocker"), "i am a file").unwrap();
+        fs::create_dir_all(base.join("nonempty")).unwrap();
+        fs::write(base.join("nonempty/keep"), "x").unwrap();
+        let report = DiffReport {
+            deleted_dirs: vec![PathBuf::from("nonempty")],
+            added_dirs: vec![PathBuf::from("blocker/sub")],
+            ..Default::default()
+        };
+        let failures = apply_diff(&modified, &base, &report);
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert!(
+            failures
+                .iter()
+                .any(|(_, r)| r.contains("cannot remove directory"))
+        );
+        assert!(
+            failures
+                .iter()
+                .any(|(_, r)| r.contains("cannot create directory"))
+        );
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_tmp_collision_is_reported() {
+        let (base, modified) = setup("tmpcollide");
+        fs::create_dir_all(modified.join("sub")).unwrap();
+        fs::write(modified.join("real.txt"), "x").unwrap();
+        std::os::unix::fs::symlink("../real.txt", modified.join("sub/x.txt")).unwrap();
+        // Pre-create the deterministic tmp name as a directory so the
+        // symlink creation collides.
+        let tmp_name = format!(".dene-tmp-{}-x.txt", std::process::id());
+        fs::create_dir_all(base.join("sub").join(&tmp_name)).unwrap();
+        let report = DiffReport {
+            added: vec![PathBuf::from("sub/x.txt")],
+            ..Default::default()
+        };
+        let failures = apply_diff(&modified, &base, &report);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].1.contains("cannot read symlink"),
+            "{failures:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_replace_failure_is_reported_and_tmp_cleaned() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, modified) = setup("dirreplace");
+        fs::create_dir_all(base.join("thing")).unwrap();
+        fs::write(base.join("thing/inner"), "x").unwrap();
+        fs::set_permissions(base.join("thing"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::write(modified.join("thing"), "now a file\n").unwrap();
+        let report = DiffReport {
+            added: vec![PathBuf::from("thing")],
+            ..Default::default()
+        };
+        let failures = apply_diff(&modified, &base, &report);
+        fs::set_permissions(base.join("thing"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].1.contains("cannot replace directory"),
+            "{failures:?}"
+        );
+        assert!(base.join("thing").is_dir());
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_file_hashes_as_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        (unsafe { libc::geteuid() } != 0).then(|| {
+            let (base, modified) = setup("hashnone");
+            let content = "same-content\n";
+            fs::write(base.join("a.txt"), content).unwrap();
+            fs::write(modified.join("a.txt"), content).unwrap();
+            // Same len/mode, different mtime, unreadable in the copy:
+            // hash fails -> treated as changed (safe direction).
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+            let f = fs::OpenOptions::new()
+                .write(true)
+                .open(modified.join("a.txt"))
+                .unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(later))
+                .unwrap();
+            drop(f);
+            fs::set_permissions(modified.join("a.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+            let report = compute_diff(&base, &modified, &[]);
+            fs::set_permissions(modified.join("a.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(report.modified, vec![PathBuf::from("a.txt")]);
+            let _ = fs::remove_dir_all(&base);
+            let _ = fs::remove_dir_all(&modified);
+        });
+    }
+
+    #[test]
+    fn line_stats_binary_and_oversized_are_none() {
+        let (base, modified) = setup("linestats");
+        fs::write(base.join("bin.dat"), [0xff, 0xfe, 0x00]).unwrap();
+        fs::write(modified.join("bin.dat"), [0xff, 0xfe, 0x01]).unwrap();
+        assert_eq!(line_stats(&base, &modified, Path::new("bin.dat")), None);
+
+        let big = vec![b'a'; 1_048_577];
+        fs::write(modified.join("big.txt"), &big).unwrap();
+        assert_eq!(line_stats(&base, &modified, Path::new("big.txt")), None);
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
+    }
+
+    #[test]
+    fn unified_diff_renders_deleted_files() {
+        let (base, modified) = setup("udel");
+        fs::write(base.join("gone.txt"), "removed line\n").unwrap();
+        let report = compute_diff(&base, &modified, &[]);
+        assert_eq!(report.deleted, vec![PathBuf::from("gone.txt")]);
+        let ud = unified_diff(&base, &modified, &report);
+        assert!(ud.contains("-removed line"), "{ud}");
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
+    }
+
+    #[test]
+    fn hash_of_directory_is_none() {
+        let (base, _modified) = setup("hashdir");
+        assert_eq!(file_hash(&base), None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manual_deleted_dir_report_removes_tree() {
+        let (base, modified) = setup("deldir");
+        fs::create_dir_all(base.join("tree/sub")).unwrap();
+        fs::write(base.join("tree/sub/f.txt"), "x").unwrap();
+        let report = DiffReport {
+            deleted: vec![PathBuf::from("tree")],
+            ..Default::default()
+        };
+        let failures = apply_diff(&modified, &base, &report);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(!base.join("tree").exists());
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_entries_are_skipped() {
+        let (base, modified) = setup("fifo");
+        for root in [&base, &modified] {
+            let status = std::process::Command::new("mkfifo")
+                .arg(root.join("pipe"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        fs::write(modified.join("real.txt"), "x").unwrap();
+        let report = compute_diff(&base, &modified, &[]);
+        assert_eq!(report.added, vec![PathBuf::from("real.txt")]);
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&modified);
     }

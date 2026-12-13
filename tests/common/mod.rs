@@ -115,3 +115,23 @@ pub fn spawn_dene(p: &Proj, args: &[&str]) -> std::process::Child {
         .spawn()
         .unwrap()
 }
+
+pub fn running_as_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+pub fn lock_dir(p: &Proj, rel: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(p.dir.join(rel), fs::Permissions::from_mode(0o000)).unwrap();
+}
+
+#[cfg(unix)]
+pub fn unlock_dir(p: &Proj, rel: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(p.dir.join(rel), fs::Permissions::from_mode(0o755)).unwrap();
+}

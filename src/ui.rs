@@ -1,12 +1,16 @@
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 
-fn color(code: &str, text: &str) -> String {
-    if std::io::stdout().is_terminal() {
+fn styled(code: &str, text: &str, enabled: bool) -> String {
+    if enabled {
         format!("\x1b[{code}m{text}\x1b[0m")
     } else {
         text.to_string()
     }
+}
+
+fn color(code: &str, text: &str) -> String {
+    styled(code, text, std::io::stdout().is_terminal())
 }
 
 pub fn green(text: &str) -> String {
@@ -21,6 +25,33 @@ pub fn yellow(text: &str) -> String {
 
 /// Print a prompt to stdout, flush, and read one line.
 /// Returns None on EOF (closed stdin) so callers can abort/discard.
+///
+/// Reads byte-by-byte from fd 0 on Unix: `Stdin::read_line` buffers up
+/// to 8 KiB, which would swallow pipe input later meant for child
+/// processes (e.g. a shell opened from the ci recovery menu).
+#[cfg(unix)]
+pub fn prompt_line(prompt: &str) -> Option<String> {
+    print!("{prompt}");
+    let _ = std::io::stdout().flush();
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        let n = unsafe { libc::read(0, byte.as_mut_ptr().cast::<libc::c_void>(), 1) };
+        if n <= 0 {
+            if buf.is_empty() {
+                return None;
+            }
+            break;
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        buf.push(byte[0]);
+    }
+    Some(String::from_utf8_lossy(&buf).trim().to_string())
+}
+
+#[cfg(not(unix))]
 pub fn prompt_line(prompt: &str) -> Option<String> {
     print!("{prompt}");
     let _ = std::io::stdout().flush();
@@ -63,5 +94,42 @@ pub fn print_change_list(report: &crate::diff_engine::DiffReport, base: &Path, m
     }
     for rel in &report.deleted_dirs {
         println!("  D  {}/", rel.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn change_list_covers_binary_and_empty() {
+        let root = std::env::temp_dir().join(format!("dene-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let base = root.join("base");
+        let modified = root.join("mod");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&modified).unwrap();
+        std::fs::write(base.join("bin.dat"), [0xff, 0xfe]).unwrap();
+        std::fs::write(modified.join("bin.dat"), [0xff, 0xfd]).unwrap();
+        let report = crate::diff_engine::DiffReport {
+            modified: vec![std::path::PathBuf::from("bin.dat")],
+            ..Default::default()
+        };
+        // Binary files get the "(binary)" suffix; empty reports the
+        // "(no changes)" placeholder. Output goes to stdout (visible
+        // in test logs); the assertions are on the pure helpers.
+        print_change_list(&report, &base, &modified);
+        print_change_list(&crate::diff_engine::DiffReport::default(), &base, &modified);
+        assert!(
+            change_line("M", std::path::Path::new("bin.dat"), &base, &modified)
+                .contains("(binary)")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn styled_wraps_only_when_enabled() {
+        assert_eq!(styled("32", "ok", true), "\x1b[32mok\x1b[0m");
+        assert_eq!(styled("32", "ok", false), "ok");
     }
 }

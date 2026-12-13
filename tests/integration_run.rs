@@ -4,7 +4,8 @@ use std::fs;
 use std::path::Path;
 
 use common::{
-    Proj, combined, send_sigint, spawn_dene, wait_for_workspaces, wait_timeout, workspace_entries,
+    Proj, combined, lock_dir, running_as_root, send_sigint, spawn_dene, unlock_dir,
+    wait_for_workspaces, wait_timeout, workspace_entries,
 };
 
 fn modify_script() -> &'static str {
@@ -397,4 +398,197 @@ fn ctrl_c_cleans_up_sandbox() {
     let leftovers = workspace_entries(&p.tmpdir);
     assert!(leftovers.is_empty(), "orphaned sandboxes: {leftovers:?}");
     assert_eq!(p.read("src.txt").as_deref(), Some("hello\n"));
+}
+
+#[test]
+fn json_failure_report_includes_discarded_diff() {
+    let p = Proj::new("jsonfail");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(
+        &[
+            "run",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "printf 'bad\n' > src.txt; exit 3",
+        ],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", combined(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["success"], serde_json::json!(false));
+    assert_eq!(v["applied"], serde_json::json!(false));
+    assert!(
+        v["modified"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "src.txt")
+    );
+}
+
+#[test]
+fn json_apply_success_applies() {
+    let p = Proj::new("jsonapply");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(
+        &[
+            "run",
+            "--json",
+            "--apply",
+            "--",
+            "sh",
+            "-c",
+            modify_script(),
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["applied"], serde_json::json!(true));
+    assert_eq!(p.read("src.txt").as_deref(), Some("changed\n"));
+}
+
+#[test]
+fn json_keep_sandbox_reports_path() {
+    let p = Proj::new("jsonkeep");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(
+        &["run", "--json", "--keep-sandbox", "--discard", "--", "true"],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let path = v["sandbox"].as_str().expect("sandbox path in JSON");
+    assert!(std::path::Path::new(path).exists());
+    let _ = fs::remove_dir_all(path);
+}
+
+#[test]
+fn json_spawn_permission_error_exits_1() {
+    let p = Proj::new("jsonspawnperm");
+    let out = p.dene(&["run", "--json", "--", "."], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["exit_code"], serde_json::json!(1));
+    assert!(v["error"].as_str().unwrap().contains("cannot execute"));
+}
+
+#[test]
+fn prompt_eof_discards_and_invalid_reprompts() {
+    let p = Proj::new("prompteof");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(&["run", "--", "sh", "-c", modify_script()], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(combined(&out).contains("Changes discarded."));
+    assert_eq!(p.read("src.txt").as_deref(), Some("hello\n"));
+
+    let p = Proj::new("promptinvalid");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(&["run", "--", "sh", "-c", modify_script()], "x\ny\n");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("Please answer"),
+        "{}",
+        combined(&out)
+    );
+    assert_eq!(p.read("src.txt").as_deref(), Some("changed\n"));
+}
+
+#[test]
+fn binary_summary_and_diff_prompt() {
+    let p = Proj::new("bindiff");
+    fs::write(p.dir.join("bin.dat"), [0xff, 0x00]).unwrap();
+    let out = p.dene(
+        &["run", "--", "sh", "-c", "printf '\\xff\\x01' > bin.dat"],
+        "d\nn\n",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("(binary)"), "{text}");
+    assert!(text.contains("(no textual diff"), "{text}");
+}
+
+#[test]
+fn no_changes_summary() {
+    let p = Proj::new("nochanges");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(&["run", "--discard", "--", "true"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("(no changes)"),
+        "{}",
+        combined(&out)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_in_workspace_is_skipped() {
+    let p = Proj::new("fifo-ws");
+    p.write("src.txt", "hello\n");
+    let status = std::process::Command::new("mkfifo")
+        .arg(p.dir.join("pipe"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let out = p.dene(&["run", "--discard", "--", "true"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("(no changes)"),
+        "{}",
+        combined(&out)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshot_failure_is_json_error() {
+    if running_as_root() {
+        return;
+    }
+    let p = Proj::new("snapfail");
+    p.write("locked/f.txt", "x\n").write("src.txt", "hello\n");
+    lock_dir(&p, "locked");
+    let out = p.dene(&["run", "--json", "--", "true"], "");
+    unlock_dir(&p, "locked");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["success"], serde_json::json!(false));
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot create sandbox"),
+        "{v}"
+    );
+}
+
+#[test]
+fn spawn_permission_error_nonjson() {
+    let p = Proj::new("spawnperm");
+    let out = p.dene(&["run", "--", "."], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot execute '.'"),
+        "{}",
+        combined(&out)
+    );
+}
+
+#[test]
+fn timeout_not_triggered_fast_command_succeeds() {
+    let p = Proj::new("timeout-ok");
+    let out = p.dene(&["run", "--timeout", "5", "--discard", "--", "true"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+}
+
+#[test]
+fn prompt_without_trailing_newline_still_applies() {
+    let p = Proj::new("prompteofpartial");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(&["run", "--", "sh", "-c", modify_script()], "y");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("src.txt").as_deref(), Some("changed\n"));
 }

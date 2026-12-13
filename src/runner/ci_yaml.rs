@@ -3,8 +3,8 @@ use crate::cache_bypass::{diff_excludes, snapshot_excludes};
 use crate::cli::CiArgs;
 use crate::diff_engine::{compute_diff, sync_dir};
 use crate::runner::{
-    apply_and_report, command_env, exit_code, report_error, run_inherit, run_shell_capture,
-    run_shell_inherit,
+    apply_and_report, command_env, current_workspace, exit_code, report_error, run_inherit,
+    run_shell_capture, run_shell_inherit,
 };
 use crate::ui;
 
@@ -135,12 +135,17 @@ fn expand_matrix(job_id: &str, strategy: Option<&Value>) -> Vec<(String, Vec<(St
         })
         .filter(|(_, values)| !values.is_empty())
         .collect();
-    if axes.is_empty() {
-        return single;
-    }
+    // With no axes, combinations come solely from `include` entries
+    // below (an axis-less include merges into the single empty combo).
     let axis_keys: Vec<String> = axes.iter().map(|(k, _)| k.clone()).collect();
 
-    let mut combos: Vec<Vec<(String, String)>> = vec![Vec::new()];
+    // With axes, start from one empty combo and take the cartesian
+    // product; with none, combinations come only from `include`.
+    let mut combos: Vec<Vec<(String, String)>> = if axes.is_empty() {
+        Vec::new()
+    } else {
+        vec![Vec::new()]
+    };
     for (key, values) in &axes {
         let mut next = Vec::new();
         for combo in &combos {
@@ -167,6 +172,12 @@ fn expand_matrix(job_id: &str, strategy: Option<&Value>) -> Vec<(String, Vec<(St
     if let Some(includes) = matrix.get("include").and_then(Value::as_sequence) {
         for inc in includes.iter().filter_map(as_map) {
             let pairs = pairs_of(inc);
+            if axes.is_empty() {
+                // No cartesian base to merge into: each include entry
+                // is a combination of its own.
+                combos.push(pairs);
+                continue;
+            }
             let (axis_pairs, extra_pairs): (Vec<_>, Vec<_>) =
                 pairs.iter().partition(|(k, _)| axis_keys.contains(k));
             // GitHub applies include pairs to *every* combination whose
@@ -199,6 +210,9 @@ fn expand_matrix(job_id: &str, strategy: Option<&Value>) -> Vec<(String, Vec<(St
         }
     }
 
+    if combos.is_empty() {
+        combos.push(Vec::new());
+    }
     combos
         .into_iter()
         .map(|vars| {
@@ -385,10 +399,8 @@ pub fn run(args: CiArgs) -> i32 {
         );
     }
 
-    let source = match std::env::current_dir() {
-        Ok(p) => p.canonicalize().unwrap_or(p),
-        Err(e) => return report_error("ci", args.json, 1, e),
-    };
+    let source = current_workspace();
+    let source: PathBuf = source.canonicalize().unwrap_or(source);
     let bypass = !args.no_cache_bypass;
     let excludes = snapshot_excludes(&source, bypass);
     let diff_excludes = diff_excludes(&source, bypass);
@@ -875,6 +887,131 @@ jobs:
         let wf = parse_workflow("jobs:\n  b: [unclosed\n");
         assert!(wf.parse_error.is_some());
         assert!(wf.jobs.is_empty());
+    }
+
+    #[test]
+    fn scalar_covers_all_value_kinds() {
+        assert_eq!(scalar(&Value::Null), None);
+        assert_eq!(scalar(&Value::Bool(true)).as_deref(), Some("true"));
+        assert_eq!(scalar(&Value::Number(42.into())).as_deref(), Some("42"));
+        assert_eq!(scalar(&Value::Mapping(serde_yaml::Mapping::new())), None);
+        assert_eq!(scalar(&Value::Sequence(vec![])), None);
+    }
+
+    #[test]
+    fn env_of_non_map_is_empty() {
+        let wf = parse_workflow("env: not-a-map\njobs:\n  b:\n    steps:\n      - run: echo hi\n");
+        assert!(wf.env.is_empty());
+        assert_eq!(wf.jobs.len(), 1);
+    }
+
+    #[test]
+    fn matrix_scalar_axis_and_include_only_matrix() {
+        let wf = parse_workflow(
+            r#"
+jobs:
+  one:
+    strategy:
+      matrix:
+        os: ubuntu
+    steps:
+      - run: echo single
+  two:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu
+          - os: macos
+    steps:
+      - run: echo incl
+  three:
+    strategy:
+      matrix:
+        include:
+          - {}
+    steps:
+      - run: echo empty
+"#,
+        );
+        let names: Vec<&str> = wf.jobs.iter().map(|j| j.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "one (os=ubuntu)",
+                "two (os=ubuntu)",
+                "two (os=macos)",
+                "three",
+            ]
+        );
+        assert_eq!(wf.jobs[3].id, "three");
+    }
+
+    #[test]
+    fn matrix_include_overwrites_earlier_extra_value() {
+        let wf = parse_workflow(
+            r#"
+jobs:
+  build:
+    strategy:
+      matrix:
+        node: [20]
+        include:
+          - node: 20
+            experimental: true
+          - node: 20
+            experimental: false
+    steps:
+      - run: echo ${{ matrix.experimental }}
+"#,
+        );
+        assert_eq!(wf.jobs.len(), 1);
+        assert_eq!(wf.jobs[0].steps[0].run.as_deref(), Some("echo false"));
+    }
+
+    #[test]
+    fn parse_edge_shapes() {
+        // Sequence root: no mapping -> default workflow.
+        let wf = parse_workflow("- just\n- a\n");
+        assert!(wf.jobs.is_empty() && wf.parse_error.is_none());
+        // No jobs key.
+        let wf = parse_workflow("name: nothing\n");
+        assert!(wf.jobs.is_empty());
+        // Non-map job value is skipped, other jobs survive.
+        let wf = parse_workflow("jobs:\n  broken: 42\n  ok:\n    steps:\n      - run: echo hi\n");
+        assert_eq!(wf.jobs.len(), 1);
+        assert_eq!(wf.jobs[0].id, "ok");
+    }
+
+    #[test]
+    fn shell_program_mapping() {
+        assert_eq!(shell_program(None), "/bin/sh");
+        assert_eq!(shell_program(Some("sh")), "/bin/sh");
+        assert_eq!(shell_program(Some("bash")), "/bin/bash");
+        assert_eq!(shell_program(Some("/bin/sh")), "/bin/sh");
+        assert_eq!(shell_program(Some("pwsh")), "/bin/sh");
+        assert_eq!(shell_program(Some("/nonexistent-shell-xyz")), "/bin/sh");
+    }
+
+    #[test]
+    fn step_title_uses_fallback_and_empty_matrix_single_job() {
+        let uses_step = Step {
+            uses: Some("actions/checkout@v4".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(step_title(&uses_step), "actions/checkout@v4");
+        let bare = Step::default();
+        assert_eq!(step_title(&bare), "");
+
+        let wf = parse_workflow(
+            "jobs:\n  b:\n    strategy:\n      matrix:\n        os: []\n    steps:\n      - run: echo hi\n",
+        );
+        assert_eq!(wf.jobs.len(), 1);
+        assert_eq!(wf.jobs[0].name, "b");
+
+        // Job without steps key: parse_steps(None) path.
+        let wf = parse_workflow("jobs:\n  b:\n    runs-on: ubuntu-latest\n");
+        assert_eq!(wf.jobs.len(), 1);
+        assert!(wf.jobs[0].steps.is_empty());
     }
 
     #[test]

@@ -28,3 +28,24 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --locked
+      - name: Install cargo-llvm-cov
+        if: runner.os == 'macOS'
+        uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Coverage gate (100% lines, macOS)
+        if: runner.os == 'macOS'
+        run: |
+          rustup component add llvm-tools-preview
+          rm -rf target/llvm-cov-target
+          cargo llvm-cov --locked --lcov --output-path target/coverage.lcov
+          python3 - <<'PYEOF'
+          import sys
+          hit = miss = 0
+          for line in open("target/coverage.lcov"):
+              if line.startswith("DA:"):
+                  h = int(line.strip()[3:].split(",")[1])
+                  hit += h > 0
+                  miss += h == 0
+          total = hit + miss
+          print(f"line coverage: {hit}/{total} = {100 * hit / total:.2f}%")
+          sys.exit(0 if miss == 0 else 1)
+          PYEOF

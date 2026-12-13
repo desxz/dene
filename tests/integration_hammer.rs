@@ -1,7 +1,8 @@
 mod common;
 
 use common::{
-    Proj, combined, send_sigint, spawn_dene, wait_for_workspaces, wait_timeout, workspace_entries,
+    Proj, combined, lock_dir, running_as_root, send_sigint, spawn_dene, unlock_dir,
+    wait_for_workspaces, wait_timeout, workspace_entries,
 };
 
 #[test]
@@ -191,4 +192,130 @@ fn ctrl_c_stops_hammer_and_cleans_up() {
     assert!(combined(&out).contains("Interrupted"), "{}", combined(&out));
     let leftovers = workspace_entries(&p.tmpdir);
     assert!(leftovers.is_empty(), "orphaned sandboxes: {leftovers:?}");
+}
+
+#[test]
+fn usage_error_without_json_is_plain_stderr_exit_2() {
+    let p = Proj::new("hammer-usage-plain");
+    let out = p.dene(&["hammer", "-n", "0", "--", "true"], "");
+    assert_eq!(out.status.code(), Some(2), "{}", combined(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--runs must be at least 1"),
+        "{}",
+        combined(&out)
+    );
+}
+
+#[test]
+fn default_jobs_without_flag() {
+    let p = Proj::new("hammer-default-jobs");
+    p.write("src.txt", "hello\n");
+    let out = p.dene(&["hammer", "-n", "2", "--", "true"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(combined(&out).contains("Deterministic: 2/2"));
+}
+
+#[test]
+fn spawn_failure_is_deterministic_failure() {
+    let p = Proj::new("hammer-spawnfail");
+    let out = p.dene(
+        &[
+            "hammer",
+            "-n",
+            "2",
+            "-j",
+            "1",
+            "--",
+            "definitely-not-a-real-binary-snapxyz",
+        ],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("Deterministic failure: 0/2"), "{text}");
+    assert!(text.contains("spawn failed"), "{text}");
+}
+
+#[test]
+fn fail_fast_stops_early() {
+    let p = Proj::new("hammer-failfast");
+    let out = p.dene(
+        &[
+            "hammer",
+            "-n",
+            "10",
+            "-j",
+            "1",
+            "--fail-fast",
+            "--",
+            "false",
+        ],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("stopped early"),
+        "{}",
+        combined(&out)
+    );
+}
+
+#[test]
+fn failure_output_without_trailing_newline() {
+    let p = Proj::new("hammer-nonewline");
+    let out = p.dene(
+        &[
+            "hammer",
+            "-n",
+            "1",
+            "-j",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "printf out; printf err >&2; exit 1",
+        ],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("outerr"), "{}", combined(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_snapshot_failure_is_reported() {
+    let p = Proj::new("hammer-workerfail");
+    p.write("src.txt", "hello\n");
+    // First worker deletes every sandbox incl. the shared base; the
+    // next worker's clone then fails and is reported per-run.
+    let script = "rm -rf \"$TMPDIR\"/dene_workspaces/dene-*; sleep 0.2";
+    let out = p.dene(
+        &["hammer", "-n", "3", "-j", "1", "--", "sh", "-c", script],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("snapshot failed"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn base_snapshot_failure_is_json_error() {
+    if running_as_root() {
+        return;
+    }
+    let p = Proj::new("hammer-snapfail");
+    p.write("locked/f.txt", "x\n");
+    lock_dir(&p, "locked");
+    let out = p.dene(&["hammer", "-n", "2", "--json", "--", "true"], "");
+    unlock_dir(&p, "locked");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot create base snapshot"),
+        "{v}"
+    );
 }

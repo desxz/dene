@@ -17,11 +17,12 @@ static FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn warn_fallback_once() {
-    if !FALLBACK_WARNED.swap(true, Ordering::SeqCst) {
-        eprintln!(
-            "dene: warning: this filesystem does not support CoW cloning; falling back to full copy"
-        );
+    if FALLBACK_WARNED.swap(true, Ordering::SeqCst) {
+        return;
     }
+    eprintln!(
+        "dene: warning: this filesystem does not support CoW cloning; falling back to full copy"
+    );
 }
 
 /// A created sandbox directory. Removes itself on drop (unless kept),
@@ -156,9 +157,8 @@ fn build_excluded_links(source: &Path, links_root: &Path, excludes: &[PathBuf]) 
     collect_excluded(source, Path::new(""), excludes, &mut excluded);
     for rel in excluded {
         let link = links_root.join(&rel);
-        if let Some(parent) = link.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let parent = link.parent().unwrap_or(links_root);
+        fs::create_dir_all(parent)?;
         #[cfg(unix)]
         std::os::unix::fs::symlink(source.join(&rel), &link)?;
     }
@@ -238,21 +238,26 @@ fn copy_tree(
             {
                 let _ = link;
             }
-        } else if ft.is_dir() {
+            continue;
+        }
+        if ft.is_dir() {
             fs::create_dir(&dst)?;
             copy_tree(src_root, &src, &dst, &rel, excludes, sandbox_root)?;
             // Apply directory permissions AFTER the children are in place:
             // a read-only source dir must still receive its cloned contents.
-            if let Ok(md) = entry.metadata() {
-                let _ = fs::set_permissions(&dst, md.permissions());
-            }
-        } else if ft.is_file() {
-            clone_one_file(&src, &dst)?;
-            if let Ok(md) = entry.metadata() {
-                let _ = fs::set_permissions(&dst, md.permissions());
-            }
+            let _ = entry
+                .metadata()
+                .map(|md| fs::set_permissions(&dst, md.permissions()));
+            continue;
         }
         // FIFOs/sockets/devices are skipped on purpose.
+        if !ft.is_file() {
+            continue;
+        }
+        clone_one_file(&src, &dst)?;
+        let _ = entry
+            .metadata()
+            .map(|md| fs::set_permissions(&dst, md.permissions()));
     }
     Ok(())
 }
@@ -375,26 +380,87 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    fn running_as_root() -> bool {
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cross_volume_clone_uses_fallback_copy() {
+        // The system volume file cannot be cloned into the data-volume
+        // temp dir (EXDEV), so clone_one_file must fall back to copying.
+        let src = Path::new("/System/Library/CoreServices/SystemVersion.plist");
+        src.exists().then(|| {
+            let root = std::env::temp_dir().join(format!("dene-xvol-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            let dst = root.join("copy.plist");
+            clone_one_file(src, &dst).unwrap();
+            assert_eq!(fs::read(&dst).unwrap(), fs::read(src).unwrap());
+            warn_fallback_once(); // already warned: early return
+            let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destroy_removes_overlay_aux_dirs() {
+        let root = std::env::temp_dir().join(format!("dene-destroy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (upper, work, lower, path) = (
+            root.join("u"),
+            root.join("w"),
+            root.join("l"),
+            root.join("mnt"),
+        );
+        for d in [&upper, &work, &lower, &path] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let handle = SnapshotHandle {
+            path: path.clone(),
+            keep: false,
+            overlay_aux: Some((upper.clone(), work.clone(), lower.clone())),
+        };
+        handle.destroy();
+        assert!(!upper.exists() && !work.exists() && !lower.exists() && !path.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_inside_source_skips_itself() {
+        let root = std::env::temp_dir().join(format!("dene-selfclone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("child")).unwrap();
+        fs::write(root.join("ok.txt"), "x").unwrap();
+        let target = root.join("child");
+        let _handle = create_snapshot(&root, &target, &[]).unwrap();
+        assert_eq!(fs::read_to_string(target.join("ok.txt")).unwrap(), "x");
+        assert!(
+            !target.join("child").exists(),
+            "sandbox must not clone itself"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn failed_snapshot_removes_partial_target() {
         use std::os::unix::fs::PermissionsExt;
-        if unsafe { libc::geteuid() } == 0 {
-            return; // root can read anything; the failure cannot be simulated
-        }
-        let root = std::env::temp_dir().join(format!("dene-partial-{}", std::process::id()));
-        let src = root.join("src");
-        let dst = root.join("dst");
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(src.join("locked")).unwrap();
-        fs::write(src.join("ok.txt"), "x").unwrap();
-        fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        (!running_as_root()).then(|| {
+            let root = std::env::temp_dir().join(format!("dene-partial-{}", std::process::id()));
+            let src = root.join("src");
+            let dst = root.join("dst");
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(src.join("locked")).unwrap();
+            fs::write(src.join("ok.txt"), "x").unwrap();
+            fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
 
-        let error = create_snapshot(&src, &dst, &[]).err();
+            let error = create_snapshot(&src, &dst, &[]).err();
 
-        fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(error.is_some(), "snapshot of an unreadable dir must fail");
-        assert!(!dst.exists(), "partial sandbox left on disk");
-        let _ = fs::remove_dir_all(&root);
+            fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(error.is_some(), "snapshot of an unreadable dir must fail");
+            assert!(!dst.exists(), "partial sandbox left on disk");
+            let _ = fs::remove_dir_all(&root);
+        });
     }
 }

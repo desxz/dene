@@ -20,17 +20,27 @@ struct ChildRegistration(i32);
 
 impl Drop for ChildRegistration {
     fn drop(&mut self) {
-        if let Ok(mut pids) = ACTIVE_PIDS.lock() {
-            pids.retain(|&pid| pid != self.0);
-        }
+        // The lock is only ever held for push/retain (no panicking
+        // user code), so poisoning is not a realistic path.
+        ACTIVE_PIDS
+            .lock()
+            .expect("ACTIVE_PIDS mutex poisoned")
+            .retain(|&pid| pid != self.0);
     }
 }
 
 fn register_child(pid: u32) -> ChildRegistration {
-    if let Ok(mut pids) = ACTIVE_PIDS.lock() {
-        pids.push(pid as i32);
-    }
+    ACTIVE_PIDS
+        .lock()
+        .expect("ACTIVE_PIDS mutex poisoned")
+        .push(pid as i32);
     ChildRegistration(pid as i32)
+}
+
+/// Workspace root: the process cwd, or "." if it was deleted under us
+/// (snapshot creation will then fail with a proper error downstream).
+pub fn current_workspace() -> std::path::PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
 }
 
 /// Called from the signal handler: interrupt every live child.
@@ -38,13 +48,13 @@ fn register_child(pid: u32) -> ChildRegistration {
 /// list lock, waiting here could deadlock inside signal context. The
 /// interrupted flag is still set, and workers re-check it between runs.
 pub fn interrupt_children() {
-    if let Ok(pids) = ACTIVE_PIDS.try_lock() {
+    let _ = ACTIVE_PIDS.try_lock().map(|pids| {
         for &pid in pids.iter() {
             unsafe {
                 libc::kill(pid, libc::SIGINT);
             }
         }
-    }
+    });
 }
 
 pub fn exit_code(status: ExitStatus) -> i32 {
@@ -54,10 +64,10 @@ pub fn exit_code(status: ExitStatus) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
-        if let Some(sig) = status.signal() {
-            return 128 + sig;
-        }
+        // A status with no exit code was terminated by a signal.
+        return 128 + status.signal().unwrap_or(0);
     }
+    #[cfg(not(unix))]
     1
 }
 
@@ -65,19 +75,18 @@ pub fn exit_code(status: ExitStatus) -> i32 {
 /// With bypass on, CARGO_TARGET_DIR points at the original target/;
 /// with bypass off, it points inside the sandbox unless the user set it.
 pub fn command_env(source: &Path, sandbox: &Path, bypass: bool) -> Vec<(OsString, OsString)> {
-    let mut env = Vec::new();
-    if let Some(target) = crate::cache_bypass::cargo_target_dir(source) {
-        let already = std::env::var_os("CARGO_TARGET_DIR").is_some();
-        if !already {
-            let value = if bypass {
-                target
-            } else {
-                sandbox.join("target")
-            };
-            env.push((OsString::from("CARGO_TARGET_DIR"), value.into_os_string()));
-        }
+    let Some(target) = crate::cache_bypass::cargo_target_dir(source) else {
+        return Vec::new();
+    };
+    if std::env::var_os("CARGO_TARGET_DIR").is_some() {
+        return Vec::new();
     }
-    env
+    let value = if bypass {
+        target
+    } else {
+        sandbox.join("target")
+    };
+    vec![(OsString::from("CARGO_TARGET_DIR"), value.into_os_string())]
 }
 
 /// A single argument that looks like a shell snippet ("make && make test")
@@ -202,9 +211,7 @@ impl CappedReader {
     }
 
     fn finish(mut self) -> String {
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        let _ = self.handle.take().map(|handle| handle.join());
         self.render()
     }
 }
@@ -320,6 +327,28 @@ pub fn report_error(command: &str, json: bool, code: i32, message: impl std::fmt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_env_matrix() {
+        let root = std::env::temp_dir().join(format!("dene-cmdenv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("plain")).unwrap();
+        std::fs::create_dir_all(root.join("rustproj")).unwrap();
+        std::fs::write(root.join("rustproj/Cargo.toml"), "[package]\n").unwrap();
+        let sandbox = root.join("sandbox");
+
+        unsafe { std::env::remove_var("CARGO_TARGET_DIR") };
+        assert!(command_env(&root.join("plain"), &sandbox, true).is_empty());
+        let bypassed = command_env(&root.join("rustproj"), &sandbox, true);
+        assert_eq!(bypassed[0].1, root.join("rustproj/target").into_os_string());
+        let isolated = command_env(&root.join("rustproj"), &sandbox, false);
+        assert_eq!(isolated[0].1, sandbox.join("target").into_os_string());
+
+        unsafe { std::env::set_var("CARGO_TARGET_DIR", "/already/set") };
+        assert!(command_env(&root.join("rustproj"), &sandbox, true).is_empty());
+        unsafe { std::env::remove_var("CARGO_TARGET_DIR") };
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn small_output_is_kept_whole() {

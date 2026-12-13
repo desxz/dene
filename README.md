@@ -3,7 +3,12 @@
 [![CI](https://github.com/desxz/dene/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/desxz/dene/actions/workflows/ci.yml)
 [![Release](https://github.com/desxz/dene/actions/workflows/release.yml/badge.svg)](https://github.com/desxz/dene/releases)
 [![Latest release](https://img.shields.io/github/v/release/desxz/dene)](https://github.com/desxz/dene/releases)
+[![Coverage](https://img.shields.io/badge/coverage-100%25-brightgreen)](https://github.com/desxz/dene/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+<p align="center">
+  <img src="assets/dene-banner.jpg" alt="dene — try it safely" width="860">
+</p>
 
 **Try it safely.** Run any command, test suite, or local CI step inside
 a millisecond Copy-on-Write (CoW) snapshot of your workspace. Review
@@ -385,6 +390,12 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+CI enforces **100% line coverage** on the macOS build (the coverage
+badge above links to that job): the suite must keep every line of the
+host-platform code covered, including error paths — new branches need
+tests. Linux-specific modules are compiled and exercised by the
+Ubuntu job but are outside the 100% gate.
 
 Project layout:
 

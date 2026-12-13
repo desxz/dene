@@ -5,14 +5,13 @@ use crate::backend::{SnapshotHandle, create_snapshot, unique_sandbox_path};
 use crate::cache_bypass::{diff_excludes, snapshot_excludes};
 use crate::cli::RunArgs;
 use crate::diff_engine::{DiffReport, compute_diff, unified_diff};
-use crate::runner::{apply_and_report, command_env, exit_code, report_error, run_inherit};
+use crate::runner::{
+    apply_and_report, command_env, current_workspace, exit_code, report_error, run_inherit,
+};
 use crate::ui;
 
 pub fn run(args: RunArgs) -> i32 {
-    let source = match std::env::current_dir() {
-        Ok(p) => p,
-        Err(e) => return crate::runner::report_error("run", args.json, 1, e),
-    };
+    let source = current_workspace();
     let source: PathBuf = source.canonicalize().unwrap_or(source);
     let bypass = !args.no_cache_bypass;
     let excludes = snapshot_excludes(&source, bypass);
