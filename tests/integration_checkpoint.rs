@@ -292,3 +292,96 @@ fn checkpoint_drop_with_missing_tree() {
         combined(&out)
     );
 }
+
+#[test]
+fn undo_restores_latest_and_labeled() {
+    let p = Proj::new("undo-basic");
+    p.write("f.txt", "v1\n");
+    assert!(
+        p.dene(&["checkpoint", "create", "first"], "")
+            .status
+            .success()
+    );
+    p.write("f.txt", "v2\n");
+    assert!(
+        p.dene(&["checkpoint", "create", "second"], "")
+            .status
+            .success()
+    );
+    p.write("f.txt", "v3\n");
+
+    // No label: latest checkpoint wins.
+    let out = p.dene(&["undo", "--yes"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(combined(&out).contains("second"), "{}", combined(&out));
+    assert_eq!(p.read("f.txt").as_deref(), Some("v2\n"));
+
+    // Labeled undo goes to the named checkpoint.
+    let out = p.dene(&["undo", "first", "--yes"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("f.txt").as_deref(), Some("v1\n"));
+
+    // Prompt path (no --yes) reads the answer like restore does;
+    // without a label it again resolves the latest ("second").
+    p.write("f.txt", "v9\n");
+    let out = p.dene(&["undo"], "y\n");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("f.txt").as_deref(), Some("v2\n"));
+}
+
+#[test]
+fn undo_and_status_without_checkpoints_error() {
+    let p = Proj::new("undo-empty");
+    let out = p.dene(&["undo", "--yes"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("no checkpoints"),
+        "{}",
+        combined(&out)
+    );
+    let out = p.dene(&["checkpoint", "status"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+}
+
+#[test]
+fn checkpoint_status_direction_and_clean() {
+    let p = Proj::new("status-basic");
+    p.write("keep.txt", "v1\n");
+    p.write("gone.txt", "bye\n");
+    assert!(
+        p.dene(&["checkpoint", "create", "base"], "")
+            .status
+            .success()
+    );
+
+    // Clean tree: explicit no-changes line.
+    let out = p.dene(&["checkpoint", "status", "base"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(combined(&out).contains("no changes"), "{}", combined(&out));
+
+    p.write("keep.txt", "v2\n");
+    p.write("new.txt", "hi\n");
+    fs::remove_file(p.dir.join("gone.txt")).unwrap();
+    let out = p.dene(&["checkpoint", "status", "base"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("new.txt"), "{text}");
+    assert!(text.contains("gone.txt"), "{text}");
+    assert!(text.contains("keep.txt"), "{text}");
+    // Additions/deletions carry their A/D markers.
+    assert!(text.contains("A  new.txt"), "{text}");
+    assert!(text.contains("D  gone.txt"), "{text}");
+
+    // Default status resolves the latest checkpoint too.
+    let out = p.dene(&["checkpoint", "status"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+
+    // Unknown label errors.
+    let out = p.dene(&["checkpoint", "status", "nope"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("no checkpoint named"),
+        "{}",
+        combined(&out)
+    );
+}

@@ -291,6 +291,40 @@ fn restore_at(root: &Path, workspace: &Path, label: &str, assume_yes: bool) -> R
     }
 }
 
+/// A label as given, or the latest checkpoint's label for
+/// this workspace when none was given.
+fn resolve_label(root: &Path, workspace: &Path, label: Option<&str>) -> Result<String, String> {
+    match label {
+        Some(label) => Ok(label.to_string()),
+        None => latest_at(root, &workspace_key(workspace))
+            .map(|(_, m)| m.label)
+            .ok_or_else(|| {
+                format!(
+                    "no checkpoints for this workspace ({})",
+                    workspace.display()
+                )
+            }),
+    }
+}
+
+pub(crate) fn run_undo(args: crate::cli::UndoArgs) -> i32 {
+    let workspace = current_workspace();
+    let result = ensure_store().and_then(|root| {
+        let label = resolve_label(&root, &workspace, args.label.as_deref())?;
+        restore_at(&root, &workspace, &label, args.yes).map(|()| label)
+    });
+    match result {
+        Ok(label) => {
+            println!(
+                "{} dene: workspace restored from checkpoint {label}",
+                crate::ui::green("✔")
+            );
+            0
+        }
+        Err(m) => report_error("checkpoint", false, 1, m),
+    }
+}
+
 pub fn run(args: CheckpointArgs) -> i32 {
     use crate::cli::CheckpointCommands;
     let workspace = current_workspace();
@@ -304,6 +338,25 @@ pub fn run(args: CheckpointArgs) -> i32 {
                         meta.label,
                         workspace.display()
                     );
+                    0
+                }
+                Err(m) => report_error("checkpoint", false, 1, m),
+            }
+        }
+        CheckpointCommands::Status { label } => {
+            let result = ensure_store().and_then(|root| {
+                let label = resolve_label(&root, &workspace, label.as_deref())?;
+                let tree = tree_for(&root, &workspace, &label)?;
+                let report = status_at(&root, &workspace, &label)?;
+                Ok((label, tree, report))
+            });
+            match result {
+                Ok((label, tree, report)) => {
+                    if report.is_empty() {
+                        println!("dene: no changes since checkpoint {label}");
+                    } else {
+                        crate::ui::print_change_list(&report, &tree, &workspace);
+                    }
                     0
                 }
                 Err(m) => report_error("checkpoint", false, 1, m),

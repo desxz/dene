@@ -40,6 +40,7 @@ fn main() -> ExitCode {
         Commands::Init(args) => agent::run(args),
         Commands::Hook(args) => agent::hook::run(args),
         Commands::Checkpoint(args) => checkpoint::run(args),
+        Commands::Undo(args) => checkpoint::run_undo(args),
     };
     ExitCode::from(code.clamp(0, 255) as u8)
 }

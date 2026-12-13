@@ -31,6 +31,8 @@ pub enum Commands {
     Hook(HookArgs),
     /// Named whole-workspace snapshots for rolling back agent edits
     Checkpoint(CheckpointArgs),
+    /// Restore the latest checkpoint (or a named one) — undo for agents
+    Undo(UndoArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -177,6 +179,21 @@ pub enum CheckpointCommands {
         #[arg(value_name = "LABEL")]
         label: String,
     },
+    /// Show what changed since LABEL (default: latest checkpoint)
+    Status {
+        #[arg(value_name = "LABEL")]
+        label: Option<String>,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+pub struct UndoArgs {
+    /// Checkpoint to restore (default: latest for this workspace)
+    #[arg(value_name = "LABEL")]
+    pub label: Option<String>,
+    /// Skip the confirmation prompt
+    #[arg(short = 'y', long = "yes")]
+    pub yes: bool,
 }
 
 #[derive(clap::Args, Debug)]
