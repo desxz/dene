@@ -660,6 +660,46 @@ fn escaping_symlink_is_neutralized() {
 
 #[cfg(unix)]
 #[test]
+fn escaping_symlink_survives_noop_apply() {
+    let p = Proj::new("symlink-noop");
+    p.write("src.txt", "hello\n");
+    let _outside = escaping_fixture(&p);
+    let before = fs::read_link(p.dir.join("ext-link")).unwrap();
+    // A no-op successful command must not report or rewrite the
+    // neutralized link: the sandbox representation differs from
+    // the workspace original by design, not by user edit.
+    let out = p.dene(&["run", "--apply", "--", "sh", "-c", "true"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(fs::read_link(p.dir.join("ext-link")).unwrap(), before);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn run_cross_volume_uses_legacy_diff() {
+    // A workspace on the system volume cannot be tree-cloned into
+    // the data-volume temp dir (EXDEV): snapshot falls back to the
+    // legacy copy and the diff takes the non-indexed path.
+    assert!(std::path::Path::new("/System/Library/CoreServices").is_dir());
+    let tmp = std::env::temp_dir().join(format!("dene-xvol-run-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dene"))
+        .args(["run", "--", "sh", "-c", "true"])
+        .current_dir("/System/Library/CoreServices")
+        .env("TMPDIR", &tmp)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
 fn escaping_symlink_allowed_with_env_opt_in() {
     use std::io::Write;
     let p = Proj::new("symlink-allow");

@@ -518,7 +518,7 @@ fn undo_duplicate_label_picks_newest_tree() {
         &fs::read_to_string(store.join(format!("{orig_id}.manifest.json"))).unwrap(),
     )
     .unwrap();
-    let hash = manifest["upserts"][0]["hash"].as_str().unwrap().to_string();
+    let hash = manifest["upserts"][0][2].as_str().unwrap().to_string();
     let blob = store.join("blobs").join(&hash[..2]).join(&hash);
     fs::remove_file(&blob).unwrap();
     fs::write(&blob, "v2-newer\n").unwrap();

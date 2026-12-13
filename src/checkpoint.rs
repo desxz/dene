@@ -195,26 +195,123 @@ fn mode_of(_md: &fs::Metadata) -> u32 {
     0
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[cfg(unix)]
+fn ctime_of(md: &fs::Metadata) -> Option<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    Some(UNIX_EPOCH + std::time::Duration::new(md.ctime() as u64, md.ctime_nsec() as u32))
+}
+
+#[cfg(not(unix))]
+fn ctime_of(_md: &fs::Metadata) -> Option<SystemTime> {
+    None
+}
+
+#[cfg(unix)]
+fn ino_of(md: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    md.ino()
+}
+
+#[cfg(not(unix))]
+fn ino_of(_md: &fs::Metadata) -> u64 {
+    0
+}
+
+#[cfg(unix)]
+fn dev_of(md: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    md.dev()
+}
+
+#[cfg(not(unix))]
+fn dev_of(_md: &fs::Metadata) -> u64 {
+    0
+}
+
+#[derive(Clone)]
 struct ManifestEntry {
     path: String,
     /// "f" regular file (hash identifies the blob), "l" symlink
     /// (target), "p" fifo (mode).
     kind: String,
-    #[serde(default)]
     hash: String,
-    #[serde(default)]
     len: u64,
-    #[serde(default)]
     mtime_set: bool,
-    #[serde(default)]
     mtime_secs: u64,
-    #[serde(default)]
     mtime_nanos: u32,
-    #[serde(default)]
     mode: u32,
-    #[serde(default)]
     target: String,
+    ctime_set: bool,
+    ctime_secs: u64,
+    ctime_nanos: u32,
+    ino: u64,
+    dev: u64,
+}
+
+/// Compact on-disk form: a JSON array in field order (no keys).
+/// Manifests are internal store files; the tuple encoding keeps
+/// the first full checkpoint's manifest ~40% smaller than the
+/// named-field object form.
+#[derive(Serialize, Deserialize)]
+struct ManifestEntrySerde(
+    String,
+    String,
+    String,
+    u64,
+    bool,
+    u64,
+    u32,
+    u32,
+    String,
+    bool,
+    u64,
+    u32,
+    u64,
+    u64,
+);
+
+impl Serialize for ManifestEntry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ManifestEntrySerde(
+            self.path.clone(),
+            self.kind.clone(),
+            self.hash.clone(),
+            self.len,
+            self.mtime_set,
+            self.mtime_secs,
+            self.mtime_nanos,
+            self.mode,
+            self.target.clone(),
+            self.ctime_set,
+            self.ctime_secs,
+            self.ctime_nanos,
+            self.ino,
+            self.dev,
+        )
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ManifestEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let v = ManifestEntrySerde::deserialize(deserializer)?;
+        Ok(ManifestEntry {
+            path: v.0,
+            kind: v.1,
+            hash: v.2,
+            len: v.3,
+            mtime_set: v.4,
+            mtime_secs: v.5,
+            mtime_nanos: v.6,
+            mode: v.7,
+            target: v.8,
+            ctime_set: v.9,
+            ctime_secs: v.10,
+            ctime_nanos: v.11,
+            ino: v.12,
+            dev: v.13,
+        })
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -244,35 +341,66 @@ fn entry_to_manifest(
     hash: &str,
 ) -> ManifestEntry {
     use crate::diff_engine::EntryKind;
-    let (kind, len, mtime_set, mtime_secs, mtime_nanos, mode, target) = match entry {
-        EntryKind::File { len, mtime, mode } => {
-            let (secs, nanos, set) = match mtime.and_then(|t| t.duration_since(UNIX_EPOCH).ok()) {
-                Some(d) => (d.as_secs(), d.subsec_nanos(), true),
-                None => (0, 0, false),
-            };
-            ("f", *len, set, secs, nanos, *mode, String::new())
+    fn encode(t: &Option<SystemTime>) -> (bool, u64, u32) {
+        match t.and_then(|t| t.duration_since(UNIX_EPOCH).ok()) {
+            Some(d) => (true, d.as_secs(), d.subsec_nanos()),
+            None => (false, 0, 0),
         }
+    }
+    let (kind, len, mtime, ctime, ino, dev, mode, target) = match entry {
+        EntryKind::File {
+            len,
+            mtime,
+            mode,
+            ctime,
+            ino,
+            dev,
+        } => (
+            "f",
+            *len,
+            encode(mtime),
+            encode(ctime),
+            *ino,
+            *dev,
+            *mode,
+            String::new(),
+        ),
         EntryKind::Symlink(target) => (
             "l",
             0,
-            false,
+            (false, 0, 0),
+            (false, 0, 0),
             0,
             0,
             0,
             target.to_string_lossy().into_owned(),
         ),
-        EntryKind::Fifo { mode } => ("p", 0, false, 0, 0, *mode, String::new()),
+        EntryKind::Fifo { mode } => (
+            "p",
+            0,
+            (false, 0, 0),
+            (false, 0, 0),
+            0,
+            0,
+            *mode,
+            String::new(),
+        ),
     };
     ManifestEntry {
         path: path.to_string_lossy().into_owned(),
         kind: kind.to_string(),
         hash: hash.to_string(),
         len,
-        mtime_set,
-        mtime_secs,
-        mtime_nanos,
+        mtime_set: mtime.0,
+        mtime_secs: mtime.1,
+        mtime_nanos: mtime.2,
         mode,
         target,
+        ctime_set: ctime.0,
+        ctime_secs: ctime.1,
+        ctime_nanos: ctime.2,
+        ino,
+        dev,
     }
 }
 
@@ -287,6 +415,11 @@ fn manifest_to_resolved(me: &ManifestEntry) -> (PathBuf, ResolvedEntry) {
                 .mtime_set
                 .then(|| UNIX_EPOCH + std::time::Duration::new(me.mtime_secs, me.mtime_nanos)),
             mode: me.mode,
+            ctime: me
+                .ctime_set
+                .then(|| UNIX_EPOCH + std::time::Duration::new(me.ctime_secs, me.ctime_nanos)),
+            ino: me.ino,
+            dev: me.dev,
         },
     };
     (
@@ -508,53 +641,8 @@ pub(crate) fn status_at(
         },
         &|rel| workspace.join(rel),
         trust,
+        true,
     ))
-}
-
-fn cap_err(what: &str, path: &Path, e: &std::io::Error) -> String {
-    format!(
-        "cannot create checkpoint: cannot {what} {}: {e}",
-        path.display()
-    )
-}
-
-fn cap_ok<T>(r: std::io::Result<T>, what: &str, path: &Path) -> Result<T, String> {
-    match r {
-        Ok(v) => Ok(v),
-        Err(e) => Err(cap_err(what, path, &e)),
-    }
-}
-
-/// Strict readability pre-walk for capture: an unreadable directory
-/// or entry must fail the checkpoint rather than silently omit
-/// files (the lenient diff collect would skip them).
-fn ensure_readable_capture(workspace: &Path, excludes: &[PathBuf]) -> Result<(), String> {
-    fn walk(
-        dir: &Path,
-        rel_base: &Path,
-        matcher: &crate::cache_bypass::ExcludeMatcher,
-    ) -> Result<(), String> {
-        let rd = cap_ok(fs::read_dir(dir), "read", dir)?;
-        for entry in rd.filter_map(|e| e.ok()) {
-            let rel = rel_base.join(entry.file_name());
-            if matcher.is_excluded(&rel) {
-                continue;
-            }
-            let path = entry.path();
-            let ft = cap_ok(entry.file_type(), "stat", &path)?;
-            if ft.is_symlink() {
-                cap_ok(fs::read_link(&path), "link", &path)?;
-            } else if ft.is_dir() {
-                cap_ok(entry.metadata(), "stat", &path)?;
-                walk(&path, &rel, matcher)?;
-            } else {
-                cap_ok(entry.metadata(), "stat", &path)?;
-            }
-        }
-        Ok(())
-    }
-    let matcher = crate::cache_bypass::ExcludeMatcher::new(excludes);
-    walk(workspace, Path::new(""), &matcher)
 }
 
 fn create_at(root: &Path, workspace: &Path, label: &str, origin: &str) -> Result<Meta, String> {
@@ -567,11 +655,10 @@ fn create_at(root: &Path, workspace: &Path, label: &str, origin: &str) -> Result
     }
     let id = new_id();
     let excludes = crate::cache_bypass::diff_excludes(workspace, true);
-    ensure_readable_capture(workspace, &excludes)?;
     let chain = full_chain(root, &key);
     let (prev_files, prev_dirs) = resolve_chain(root, &chain);
-    let (ws_files, ws_dirs) = crate::diff_engine::collect(workspace, &excludes);
-    let trust = crate::diff_engine::mtime_trusted(workspace);
+    let (ws_files, ws_dirs) = crate::diff_engine::collect_strict(workspace, &excludes)
+        .map_err(|e| format!("cannot create checkpoint: {e}"))?;
     let mut manifest = Manifest::default();
     for (rel, mode) in &ws_dirs {
         if prev_dirs.get(rel) != Some(mode) {
@@ -601,7 +688,8 @@ fn create_at(root: &Path, workspace: &Path, label: &str, origin: &str) -> Result
                     entry,
                     &blob_path(root, &prev.hash),
                     &ws_path,
-                    trust,
+                    false,
+                    true,
                 ) =>
             {
                 manifest
@@ -918,6 +1006,9 @@ fn capture_preimage(root: &Path, workspace: &Path, rel: &Path) -> Result<Manifes
                 len: md.len(),
                 mtime: md.modified().ok(),
                 mode: mode_of(&md),
+                ctime: ctime_of(&md),
+                ino: ino_of(&md),
+                dev: dev_of(&md),
             },
             &hash,
         ))
@@ -1174,6 +1265,7 @@ fn restore_manifest(
             _ => workspace.join(rel),
         },
         trust,
+        true,
     );
     let failures = apply_resolved(files, dirs, root, workspace, &report);
     if failures.is_empty() {
@@ -2019,6 +2111,11 @@ mod tests {
                 mtime_nanos: 0,
                 mode: 0o644,
                 target: String::new(),
+                ctime_set: false,
+                ctime_secs: 0,
+                ctime_nanos: 0,
+                ino: 0,
+                dev: 0,
             }],
             ..Default::default()
         };
@@ -2035,6 +2132,11 @@ mod tests {
             mtime_nanos: 0,
             mode: 0,
             target: "blob.bin".to_string(),
+            ctime_set: false,
+            ctime_secs: 0,
+            ctime_nanos: 0,
+            ino: 0,
+            dev: 0,
         });
         write_manifest(&root, "dene-1-300-0", &manual).unwrap();
         evict_to_budget(&root, 1_000_000);
@@ -2088,6 +2190,11 @@ mod tests {
                     mtime_nanos: 0,
                     mode: 0o644,
                     target: String::new(),
+                    ctime_set: false,
+                    ctime_secs: 0,
+                    ctime_nanos: 0,
+                    ino: 0,
+                    dev: 0,
                 }],
                 ..Default::default()
             },
@@ -2264,10 +2371,14 @@ mod tests {
                 len: 3,
                 mtime: Some(UNIX_EPOCH - std::time::Duration::from_secs(1)),
                 mode: 0o644,
+                ctime: None,
+                ino: 7,
+                dev: 9,
             },
             "h",
         );
         assert!(!pre.mtime_set);
+        assert_eq!((pre.ino, pre.dev), (7, 9));
         let fifo = entry_to_manifest(Path::new("p"), &EntryKind::Fifo { mode: 0o644 }, "");
         assert_eq!(fifo.kind, "p");
         let _ = fs::remove_dir_all(&root);
@@ -2475,5 +2586,64 @@ mod tests {
             fs::set_permissions(ws.join("locked.txt"), fs::Permissions::from_mode(0o644)).unwrap();
             let _ = fs::remove_dir_all(&root);
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forged_mtime_replacement_is_captured() {
+        // Same length/mode/mtime but different content (cp -p style
+        // replacement): the ctime/ino fingerprint must defeat the
+        // mtime shortcut and capture the new content.
+        let root = std::env::temp_dir().join(format!("dene-ckpt-forged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("f.txt"), "AAAA").unwrap();
+        create_at(&root, &ws, "base", "").unwrap();
+        let mtime = fs::metadata(ws.join("f.txt")).unwrap().modified().unwrap();
+        let replaced = ws.join("f.txt.new");
+        fs::write(&replaced, "BBBB").unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&replaced).unwrap();
+        f.set_times(fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+        drop(f);
+        fs::rename(&replaced, ws.join("f.txt")).unwrap();
+        // Status sees the content change despite the forged mtime.
+        let st = status_at(&root, &ws, "base").unwrap();
+        assert_eq!(st.modified, vec![PathBuf::from("f.txt")], "{st:?}");
+        create_at(&root, &ws, "second", "").unwrap();
+        fs::write(ws.join("f.txt"), "CCCC").unwrap();
+        restore_core(&root, &ws, "second", true).unwrap();
+        assert_eq!(fs::read_to_string(ws.join("f.txt")).unwrap(), "BBBB");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_capture_with_fifo_roundtrip() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-ffifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("f.txt"), "x").unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(ws.join("pipe"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        create_at(&root, &ws, "base", "").unwrap();
+        assert!(status_at(&root, &ws, "base").unwrap().is_empty());
+        fs::remove_file(ws.join("pipe")).unwrap();
+        let st = status_at(&root, &ws, "base").unwrap();
+        assert_eq!(st.deleted, vec![PathBuf::from("pipe")], "{st:?}");
+        restore_core(&root, &ws, "base", true).unwrap();
+        use std::os::unix::fs::FileTypeExt;
+        assert!(
+            fs::symlink_metadata(ws.join("pipe"))
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

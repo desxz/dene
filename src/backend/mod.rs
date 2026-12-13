@@ -10,8 +10,15 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::UNIX_EPOCH as UNIX_EPOCH_FALLBACK;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Dangling target neutralized escaping symlinks point at (inside
+/// the sandbox root). Diffing normalizes both the original escaping
+/// target and this blocked target to one sentinel so a no-op run
+/// never reports (or applies) a rewritten link.
+pub(crate) const BLOCKED_SYMLINK_TARGET: &str = ".dene-blocked-symlink-target";
 
 static FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 static SYMLINK_WARNED: AtomicBool = AtomicBool::new(false);
@@ -37,6 +44,9 @@ fn warn_fallback_once() {
 pub struct SnapshotHandle {
     path: PathBuf,
     keep: bool,
+    /// Source stat index from the snapshot scan (fast path only);
+    /// `dene run` reuses it as the diff base.
+    base_index: Option<crate::diff_engine::Collected>,
     /// (upper, work, lower) of an OverlayFS mount (Linux); None for
     /// copy snapshots.
     overlay_aux: Option<(PathBuf, PathBuf, PathBuf)>,
@@ -45,6 +55,9 @@ pub struct SnapshotHandle {
 impl SnapshotHandle {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+    pub fn base_index(&self) -> Option<&crate::diff_engine::Collected> {
+        self.base_index.as_ref()
     }
     pub fn keep_sandbox(&mut self) {
         self.keep = true;
@@ -156,23 +169,79 @@ pub(crate) fn remove_tree_fast(path: &Path) {
 }
 
 fn remove_dir_fast(path: &Path) {
-    let mut files: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<(PathBuf, std::ffi::OsString)> = Vec::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
     collect_delete_entries(path, &mut files, &mut dirs);
+    remove_files(&mut files);
+    dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for dir in &dirs {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+/// Unlink collected (parent, name) pairs in parallel, partitioned
+/// into contiguous chunks. On Unix each worker caches an open
+/// dirfd per parent directory and unlinks by name (`unlinkat`),
+/// skipping the full-path walk per file; elsewhere plain
+/// path-based `remove_file`.
+#[cfg(unix)]
+fn remove_files(files: &mut [(PathBuf, std::ffi::OsString)]) {
+    use std::os::unix::ffi::OsStrExt;
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let workers = (files.len().div_ceil(1024)).clamp(1, 8);
+    let chunk = files.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for part in files.chunks(chunk) {
+            handles.push(scope.spawn(move || {
+                let mut fd: libc::c_int = -1;
+                let mut cur = Path::new("");
+                for (parent, name) in part {
+                    if parent != cur {
+                        if fd >= 0 {
+                            unsafe { libc::close(fd) };
+                        }
+                        fd = std::ffi::CString::new(parent.as_os_str().as_bytes())
+                            .map(|c| unsafe {
+                                libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY)
+                            })
+                            .unwrap_or(-1);
+                        cur = parent;
+                    }
+                    let _unlinked = fd >= 0
+                        && std::ffi::CString::new(name.as_os_str().as_bytes()).is_ok_and(|c| {
+                            unsafe { libc::unlinkat(fd, c.as_ptr(), 0) };
+                            true
+                        });
+                }
+                let _closed = fd >= 0 && {
+                    unsafe { libc::close(fd) };
+                    true
+                };
+            }));
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+}
+
+#[cfg(not(unix))]
+fn remove_files(files: &mut [(PathBuf, std::ffi::OsString)]) {
     let workers = (files.len().div_ceil(1024)).clamp(1, 8);
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for _ in 0..workers {
             let next = &next;
-            let files = &files;
+            let files = &*files;
             handles.push(scope.spawn(move || {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if i >= files.len() {
                         break;
                     }
-                    let _ = fs::remove_file(&files[i]);
+                    let _ = fs::remove_file(files[i].0.join(&files[i].1));
                 }
             }));
         }
@@ -180,13 +249,13 @@ fn remove_dir_fast(path: &Path) {
             let _ = handle.join();
         }
     });
-    dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-    for dir in &dirs {
-        let _ = fs::remove_dir(dir);
-    }
 }
 
-fn collect_delete_entries(dir: &Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
+fn collect_delete_entries(
+    dir: &Path,
+    files: &mut Vec<(PathBuf, std::ffi::OsString)>,
+    dirs: &mut Vec<PathBuf>,
+) {
     dirs.push(dir.to_path_buf());
     let Ok(rd) = fs::read_dir(dir) else { return };
     for entry in rd.filter_map(|e| e.ok()) {
@@ -194,7 +263,7 @@ fn collect_delete_entries(dir: &Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<P
         if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             collect_delete_entries(&path, files, dirs);
         } else {
-            files.push(path);
+            files.push((dir.to_path_buf(), entry.file_name()));
         }
     }
 }
@@ -268,12 +337,13 @@ fn create_snapshot_inner(
             ))
         } else {
             plan_snapshot(source, target, excludes)
-                .and_then(|plan| execute_plan(source, target, &plan))
+                .and_then(|plan| execute_plan(source, target, &plan).map(|()| plan))
         };
-        if fast.is_ok() {
+        if let Ok(plan) = fast {
             return Ok(SnapshotHandle {
                 path: target.to_path_buf(),
                 keep: false,
+                base_index: Some((plan.index_files, plan.index_dirs)),
                 overlay_aux: None,
             });
         }
@@ -301,6 +371,7 @@ fn create_snapshot_inner(
     Ok(SnapshotHandle {
         path: target.to_path_buf(),
         keep: false,
+        base_index: None,
         overlay_aux: None,
     })
 }
@@ -347,6 +418,11 @@ struct SnapshotPlan {
     skip: std::collections::HashSet<PathBuf>,
     escaping: Vec<PathBuf>,
     hardlink_groups: Vec<Vec<PathBuf>>,
+    /// Stat index of the source tree recorded during the scan
+    /// (git-index style), reused as the diff base so `dene run`
+    /// does not re-walk the workspace after the command.
+    index_files: std::collections::BTreeMap<PathBuf, crate::diff_engine::EntryKind>,
+    index_dirs: std::collections::BTreeMap<PathBuf, u32>,
 }
 
 #[cfg(target_os = "macos")]
@@ -374,6 +450,8 @@ fn plan_snapshot(source: &Path, target: &Path, excludes: &[PathBuf]) -> io::Resu
         skip: std::collections::HashSet::new(),
         escaping: Vec::new(),
         hardlink_groups: Vec::new(),
+        index_files: std::collections::BTreeMap::new(),
+        index_dirs: std::collections::BTreeMap::new(),
     };
     let target_abs = absolute_of(target);
     let skip_dir_abs = target.parent().map(absolute_of);
@@ -440,6 +518,10 @@ fn plan_walk(
         let ft = entry.file_type()?;
         if ft.is_symlink() {
             let link = fs::read_link(&src)?;
+            plan.index_files.insert(
+                rel.clone(),
+                crate::diff_engine::EntryKind::Symlink(link.clone()),
+            );
             let allowed = std::env::var_os("DENE_ALLOW_EXTERNAL_SYMLINKS").is_some();
             if !allowed && symlink_escapes(src_dir, &link, src_root) {
                 plan.escaping.push(rel);
@@ -447,10 +529,23 @@ fn plan_walk(
             continue;
         }
         if ft.is_dir() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = entry
+                .metadata()
+                .map(|md| md.permissions().mode())
+                .unwrap_or(0);
+            plan.index_dirs.insert(rel.clone(), dir_mode);
             plan_walk(&src, src_root, &rel, matcher, plan, groups)?;
             continue;
         }
         if ft.is_fifo() {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = entry
+                .metadata()
+                .map(|md| md.permissions().mode())
+                .unwrap_or(0);
+            plan.index_files
+                .insert(rel, crate::diff_engine::EntryKind::Fifo { mode });
             continue;
         }
         if !ft.is_file() {
@@ -458,11 +553,28 @@ fn plan_walk(
             mark_descend(plan, &rel);
             continue;
         }
-        if let Ok(md) = entry.metadata()
-            && md.nlink() > 1
-        {
-            groups.entry((md.dev(), md.ino())).or_default().push(rel);
-        }
+        let _ = entry.metadata().map(|md| {
+            plan.index_files.insert(
+                rel.clone(),
+                crate::diff_engine::EntryKind::File {
+                    len: md.len(),
+                    mtime: md.modified().ok(),
+                    mode: {
+                        use std::os::unix::fs::PermissionsExt;
+                        md.permissions().mode()
+                    },
+                    ctime: Some(
+                        UNIX_EPOCH_FALLBACK
+                            + std::time::Duration::new(md.ctime() as u64, md.ctime_nsec() as u32),
+                    ),
+                    ino: md.ino(),
+                    dev: md.dev(),
+                },
+            );
+            if md.nlink() > 1 {
+                groups.entry((md.dev(), md.ino())).or_default().push(rel);
+            }
+        });
     }
     Ok(())
 }
@@ -472,7 +584,7 @@ fn execute_plan(source: &Path, target: &Path, plan: &SnapshotPlan) -> io::Result
     exec_contents(source, source, target, Path::new(""), plan)?;
     // Whole-subtree clones copied escaping symlinks verbatim;
     // neutralize them now (per-entry copies get the same fix).
-    let blocked = target.join(".dene-blocked-symlink-target");
+    let blocked = target.join(BLOCKED_SYMLINK_TARGET);
     for rel in &plan.escaping {
         let dst = target.join(rel);
         let _ = fs::remove_file(&dst);
@@ -628,6 +740,7 @@ fn try_overlay_snapshot(
     Ok(SnapshotHandle {
         path: target.to_path_buf(),
         keep: false,
+        base_index: None,
         overlay_aux: Some((upper, work, lower)),
     })
 }
@@ -655,7 +768,7 @@ pub fn normalize_lexically(path: &Path) -> PathBuf {
 
 /// Does `target` (as written in a symlink at `link_dir`) escape `root`?
 #[cfg(unix)]
-fn symlink_escapes(link_dir: &Path, target: &Path, root: &Path) -> bool {
+pub(crate) fn symlink_escapes(link_dir: &Path, target: &Path, root: &Path) -> bool {
     let joined = if target.is_absolute() {
         target.to_path_buf()
     } else {
@@ -759,7 +872,7 @@ fn copy_tree(
                 let allowed = std::env::var_os("DENE_ALLOW_EXTERNAL_SYMLINKS").is_some();
                 if !allowed && symlink_escapes(src_dir, &link, src_root) {
                     warn_blocked_symlink_once();
-                    let blocked = sandbox_root.join(".dene-blocked-symlink-target");
+                    let blocked = sandbox_root.join(BLOCKED_SYMLINK_TARGET);
                     std::os::unix::fs::symlink(&blocked, &dst)?;
                 } else {
                     std::os::unix::fs::symlink(&link, &dst)?;
@@ -1003,6 +1116,7 @@ mod tests {
         let handle = SnapshotHandle {
             path: path.clone(),
             keep: false,
+            base_index: None,
             overlay_aux: Some((upper.clone(), work.clone(), lower.clone())),
         };
         handle.destroy();
@@ -1154,6 +1268,7 @@ mod tests {
         let handle = SnapshotHandle {
             path: link.clone(),
             keep: false,
+            base_index: None,
             overlay_aux: None,
         };
         handle.destroy();

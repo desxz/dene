@@ -4,7 +4,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH as UNIX_EPOCH_CONST};
 
 #[derive(Debug, Default)]
 pub struct DiffReport {
@@ -47,6 +47,13 @@ pub(crate) enum EntryKind {
         len: u64,
         mtime: Option<SystemTime>,
         mode: u32,
+        /// Metadata-change time and identity (git index stat data):
+        /// part of the capture fingerprint so a same-mtime content
+        /// replacement (cp -p, tar, touch -d) cannot masquerade as
+        /// unchanged. Diff equality (same_entry) ignores these.
+        ctime: Option<SystemTime>,
+        ino: u64,
+        dev: u64,
     },
     Symlink(PathBuf),
     Fifo {
@@ -54,48 +61,92 @@ pub(crate) enum EntryKind {
     },
 }
 
-pub(crate) fn collect(
-    root: &Path,
-    excludes: &[PathBuf],
-) -> (BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>) {
+/// A collected tree snapshot: (files, dir modes by relative path).
+pub(crate) type Collected = (BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>);
+
+pub(crate) fn cap_ok<T>(r: std::io::Result<T>, what: &str, path: &Path) -> Result<T, String> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(format!("cannot {what} {}: {e}", path.display())),
+    }
+}
+
+pub(crate) fn collect(root: &Path, excludes: &[PathBuf]) -> Collected {
+    collect_impl(root, excludes, false).unwrap_or_default()
+}
+
+/// Strict collect for checkpoint capture: any unreadable directory
+/// or entry is an error (a checkpoint must never silently omit
+/// files the way the lenient diff collect does).
+pub(crate) fn collect_strict(root: &Path, excludes: &[PathBuf]) -> Result<Collected, String> {
+    collect_impl(root, excludes, true)
+}
+
+fn collect_impl(root: &Path, excludes: &[PathBuf], strict: bool) -> Result<Collected, String> {
     let matcher = crate::cache_bypass::ExcludeMatcher::new(excludes);
     let mut out = (BTreeMap::new(), BTreeMap::new());
-    collect_into(root, Path::new(""), &matcher, &mut out);
-    out
+    collect_into(root, Path::new(""), &matcher, &mut out, strict)?;
+    Ok(out)
 }
 
 fn collect_into(
     dir: &Path,
     rel_base: &Path,
     matcher: &crate::cache_bypass::ExcludeMatcher,
-    out: &mut (BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>),
-) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
+    out: &mut Collected,
+    strict: bool,
+) -> Result<(), String> {
+    let rd = if strict {
+        Some(cap_ok(fs::read_dir(dir), "read", dir)?)
+    } else {
+        fs::read_dir(dir).ok()
+    };
+    let Some(rd) = rd else { return Ok(()) };
     for entry in rd.filter_map(|e| e.ok()) {
         let name = entry.file_name();
         let rel = rel_base.join(&name);
         if matcher.is_excluded(&rel) {
             continue;
         }
-        let Ok(ft) = entry.file_type() else { continue };
+        let ft = if strict {
+            Some(cap_ok(entry.file_type(), "stat", &entry.path())?)
+        } else {
+            entry.file_type().ok()
+        };
+        let Some(ft) = ft else { continue };
         if ft.is_symlink() {
-            let _ = fs::read_link(entry.path())
-                .map(|target| out.0.insert(rel, EntryKind::Symlink(target)));
+            let target = if strict {
+                Some(cap_ok(
+                    fs::read_link(entry.path()),
+                    "read link",
+                    &entry.path(),
+                )?)
+            } else {
+                fs::read_link(entry.path()).ok()
+            };
+            out.0.extend(target.map(|t| (rel, EntryKind::Symlink(t))));
             continue;
         }
         if ft.is_dir() {
             #[cfg(unix)]
-            let dir_mode = entry
-                .metadata()
-                .map(|md| {
-                    use std::os::unix::fs::PermissionsExt;
-                    md.permissions().mode()
-                })
-                .unwrap_or(0);
+            let dir_mode = if strict {
+                use std::os::unix::fs::PermissionsExt;
+                cap_ok(entry.metadata(), "stat", &entry.path())?
+                    .permissions()
+                    .mode()
+            } else {
+                entry
+                    .metadata()
+                    .map(|md| {
+                        use std::os::unix::fs::PermissionsExt;
+                        md.permissions().mode()
+                    })
+                    .unwrap_or(0)
+            };
             #[cfg(not(unix))]
             let dir_mode = 0;
             out.1.insert(rel.clone(), dir_mode);
-            collect_into(&entry.path(), &rel, matcher, out);
+            collect_into(&entry.path(), &rel, matcher, out, strict)?;
             continue;
         }
         #[cfg(unix)]
@@ -103,17 +154,30 @@ fn collect_into(
         #[cfg(unix)]
         if ft.is_fifo() {
             use std::os::unix::fs::PermissionsExt;
-            let mode = entry
-                .metadata()
-                .map(|md| md.permissions().mode())
-                .unwrap_or(0);
+            let mode = if strict {
+                cap_ok(entry.metadata(), "stat", &entry.path())?
+                    .permissions()
+                    .mode()
+            } else {
+                entry
+                    .metadata()
+                    .map(|md| md.permissions().mode())
+                    .unwrap_or(0)
+            };
             out.0.insert(rel, EntryKind::Fifo { mode });
             continue;
         }
         if !ft.is_file() {
             continue;
         }
-        let Ok(md) = entry.metadata() else { continue };
+        let md = if strict {
+            Some(cap_ok(entry.metadata(), "stat", &entry.path())?)
+        } else {
+            entry.metadata().ok()
+        };
+        let Some(md) = md else { continue };
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
         #[cfg(unix)]
         let mode = {
             use std::os::unix::fs::PermissionsExt;
@@ -121,15 +185,30 @@ fn collect_into(
         };
         #[cfg(not(unix))]
         let mode = 0;
+        #[cfg(unix)]
+        let (ctime, ino, dev) = (
+            Some(
+                UNIX_EPOCH_CONST
+                    + std::time::Duration::new(md.ctime() as u64, md.ctime_nsec() as u32),
+            ),
+            md.ino(),
+            md.dev(),
+        );
+        #[cfg(not(unix))]
+        let (ctime, ino, dev) = (None, 0, 0);
         out.0.insert(
             rel,
             EntryKind::File {
                 len: md.len(),
                 mtime: md.modified().ok(),
                 mode,
+                ctime,
+                ino,
+                dev,
             },
         );
     }
+    Ok(())
 }
 
 pub(crate) fn file_hash(path: &Path) -> Option<u64> {
@@ -188,6 +267,7 @@ pub(crate) fn same_entry(
     a_path: &Path,
     b_path: &Path,
     trust_mtime: bool,
+    strict_fp: bool,
 ) -> bool {
     match (a, b) {
         (EntryKind::Symlink(x), EntryKind::Symlink(y)) => x == y,
@@ -197,17 +277,29 @@ pub(crate) fn same_entry(
                 len: la,
                 mtime: ma,
                 mode: oa,
+                ctime: ca,
+                ino: ia,
+                dev: da,
             },
             EntryKind::File {
                 len: lb,
                 mtime: mb,
                 mode: ob,
+                ctime: cb,
+                ino: ib,
+                dev: db,
             },
         ) => {
             if la != lb || oa != ob {
                 return false;
             }
-            if ma.is_some() && ma == mb && trust_mtime {
+            // With strict_fp (manifest comparisons against the same
+            // workspace files), a forged mtime alone is not enough:
+            // ctime/ino/dev must also match for the no-hash shortcut.
+            // Tree-vs-tree diffs (sandbox clones get fresh inodes)
+            // pass strict_fp=false and ignore identity fields.
+            let fp_ok = !strict_fp || (ca == cb && ia == ib && da == db);
+            if ma.is_some() && ma == mb && trust_mtime && fp_ok {
                 return true;
             }
             matches!(
@@ -229,14 +321,75 @@ pub fn compute_diff(base: &Path, modified: &Path, excludes: &[PathBuf]) -> DiffR
         (base_side, mod_side)
     });
     let trust_mtime = mtime_trusted(modified);
+    let (mut base_files, base_dirs) = (base_files, base_dirs);
+    let (mut mod_files, mod_dirs) = (mod_files, mod_dirs);
+    normalize_for_diff(&mut base_files, base);
+    normalize_for_diff(&mut mod_files, modified);
     diff_collected(
         &(base_files, base_dirs),
         &(mod_files, mod_dirs),
         &|rel| base.join(rel),
         &|rel| modified.join(rel),
         trust_mtime,
+        false,
     )
 }
+
+/// Diff a live tree against an index recorded at snapshot time
+/// (git-index style): the base side is not re-walked. Paths absent
+/// by diff excludes are filtered out of the index first.
+pub fn compute_diff_indexed(
+    base_index: &Collected,
+    base_root: &Path,
+    modified: &Path,
+    excludes: &[PathBuf],
+) -> DiffReport {
+    let matcher = crate::cache_bypass::ExcludeMatcher::new(excludes);
+    let mut base_files: BTreeMap<PathBuf, EntryKind> = base_index
+        .0
+        .iter()
+        .filter(|(rel, _)| !matcher.is_excluded(rel))
+        .map(|(rel, entry)| (rel.clone(), entry.clone()))
+        .collect();
+    let base_dirs: BTreeMap<PathBuf, u32> = base_index
+        .1
+        .iter()
+        .filter(|(rel, _)| !matcher.is_excluded(rel))
+        .map(|(rel, mode)| (rel.clone(), *mode))
+        .collect();
+    let (mod_files, mod_dirs) = collect(modified, excludes);
+    let trust_mtime = mtime_trusted(modified);
+    let mut mod_files = mod_files;
+    normalize_for_diff(&mut base_files, base_root);
+    normalize_for_diff(&mut mod_files, modified);
+    diff_collected(
+        &(base_files, base_dirs),
+        &(mod_files, mod_dirs),
+        &|rel| base_root.join(rel),
+        &|rel| modified.join(rel),
+        trust_mtime,
+        false,
+    )
+}
+
+/// Neutralized escaping symlinks (sandbox side: the blocked
+/// target; source side: the original escaping target) both map to
+/// one sentinel so they compare equal and are never applied.
+#[cfg(unix)]
+fn normalize_for_diff(files: &mut BTreeMap<PathBuf, EntryKind>, root: &Path) {
+    let blocked = root.join(crate::backend::BLOCKED_SYMLINK_TARGET);
+    for (rel, entry) in files.iter_mut() {
+        if let EntryKind::Symlink(target) = entry {
+            let link_dir = root.join(rel).parent().unwrap_or(root).to_path_buf();
+            if *target == blocked || crate::backend::symlink_escapes(&link_dir, target, root) {
+                *target = PathBuf::from(crate::backend::BLOCKED_SYMLINK_TARGET);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn normalize_for_diff(_files: &mut BTreeMap<PathBuf, EntryKind>, _root: &Path) {}
 
 /// Diff two collected snapshots. `base_path_of`/`mod_path_of` resolve a
 /// relative path to the file to hash on each side (a tree join for
@@ -248,6 +401,7 @@ pub(crate) fn diff_collected(
     base_path_of: &dyn Fn(&Path) -> PathBuf,
     mod_path_of: &dyn Fn(&Path) -> PathBuf,
     trust_mtime: bool,
+    strict_fp: bool,
 ) -> DiffReport {
     let (base_files, base_dirs) = base;
     let (mod_files, mod_dirs) = modified;
@@ -256,7 +410,14 @@ pub(crate) fn diff_collected(
         match base_files.get(rel) {
             None => report.added.push(rel.clone()),
             Some(old) => {
-                if !same_entry(old, new, &base_path_of(rel), &mod_path_of(rel), trust_mtime) {
+                if !same_entry(
+                    old,
+                    new,
+                    &base_path_of(rel),
+                    &mod_path_of(rel),
+                    trust_mtime,
+                    strict_fp,
+                ) {
                     report.modified.push(rel.clone());
                 }
             }
