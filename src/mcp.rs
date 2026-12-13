@@ -326,15 +326,6 @@ fn opt_label(args: &Value) -> Result<Option<String>, RpcError> {
     }
 }
 
-fn req_label(args: &Value, action: &str) -> Result<String, RpcError> {
-    opt_label(args)?.ok_or_else(|| {
-        (
-            -32602,
-            format!("checkpoint {action} requires a non-empty \"label\""),
-        )
-    })
-}
-
 fn opt_confirm(args: &Value) -> Result<bool, RpcError> {
     match args.get("confirm") {
         None => Ok(false),
@@ -350,17 +341,36 @@ fn store_err(message: String) -> Value {
 
 fn call_checkpoint(args: &Value, ctx: &Ctx) -> Result<Value, RpcError> {
     let workspace = &ctx.workspace;
-    let root = match crate::checkpoint::ensure_store() {
-        Ok(root) => root,
-        Err(m) => return Ok(store_err(m)),
-    };
+    // Schema validation first (RPC errors), store second:
+    // malformed calls must fail the same way whether or not
+    // the store happens to be reachable right now.
     let action = args
         .get("action")
         .and_then(|v| v.as_str())
         .ok_or_else(|| (-32602, "checkpoint requires string \"action\"".to_string()))?;
+    let label_arg = opt_label(args)?;
+    let confirm = opt_confirm(args)?;
+    match action {
+        "create" | "list" | "status" => {}
+        "restore" | "drop" => {
+            if label_arg.is_none() {
+                return Err((
+                    -32602,
+                    format!("checkpoint {action} requires a non-empty \"label\""),
+                ));
+            }
+        }
+        other => {
+            return Err((-32602, format!("unknown checkpoint action: {other}")));
+        }
+    }
+    let root = match crate::checkpoint::ensure_store() {
+        Ok(root) => root,
+        Err(m) => return Ok(store_err(m)),
+    };
     match action {
         "create" => {
-            let meta = crate::checkpoint::create_default(workspace, opt_label(args)?.as_deref());
+            let meta = crate::checkpoint::create_default(workspace, label_arg.as_deref());
             Ok(match meta {
                 Ok(meta) => tool_result(json!({ "created": true, "label": meta.label }), false),
                 Err(m) => store_err(m),
@@ -374,8 +384,7 @@ fn call_checkpoint(args: &Value, ctx: &Ctx) -> Result<Value, RpcError> {
             Ok(tool_result(json!({ "checkpoints": checkpoints }), false))
         }
         "status" => {
-            let label =
-                crate::checkpoint::resolve_label(&root, workspace, opt_label(args)?.as_deref());
+            let label = crate::checkpoint::resolve_label(&root, workspace, label_arg.as_deref());
             Ok(match label {
                 Ok(label) => match crate::checkpoint::status_at(&root, workspace, &label) {
                     Ok(report) => tool_result(report.to_json(), false),
@@ -385,8 +394,8 @@ fn call_checkpoint(args: &Value, ctx: &Ctx) -> Result<Value, RpcError> {
             })
         }
         "restore" => {
-            let label = req_label(args, "restore")?;
-            if !opt_confirm(args)? {
+            let label = label_arg.clone().unwrap_or_default();
+            if !confirm {
                 return Ok(store_err("restore requires confirm: true".to_string()));
             }
             Ok(
@@ -397,7 +406,7 @@ fn call_checkpoint(args: &Value, ctx: &Ctx) -> Result<Value, RpcError> {
             )
         }
         "drop" => {
-            let label = req_label(args, "drop")?;
+            let label = label_arg.clone().unwrap_or_default();
             Ok(match crate::checkpoint::drop_at(&root, workspace, &label) {
                 Ok(()) => tool_result(json!({ "dropped": true, "label": label }), false),
                 Err(m) => store_err(m),
@@ -599,8 +608,6 @@ mod tests {
             Some("x".to_string())
         );
         assert!(opt_label(&json!({"label": 1})).is_err());
-        assert!(req_label(&json!({}), "restore").is_err());
-        assert_eq!(req_label(&json!({"label": "y"}), "drop").unwrap(), "y");
         assert!(!opt_confirm(&json!({})).unwrap());
         assert!(opt_confirm(&json!({"confirm": true})).unwrap());
         assert!(opt_confirm(&json!({"confirm": 1})).is_err());

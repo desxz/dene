@@ -130,7 +130,10 @@ pub fn ensure_private_sandbox_root(root: &Path) -> io::Result<()> {
         }
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir(root)?;
+            // create_dir_all tolerates a concurrent creator
+            // (parallel hooks/tests) instead of surfacing
+            // AlreadyExists; a pre-planted file still errors.
+            fs::create_dir_all(root)?;
         }
         Err(e) => return Err(e),
     }
