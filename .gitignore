@@ -5,3 +5,5 @@ dene-v*.tar.gz
 dene-v*.tar.gz.sha256
 
 .opencode/
+.superpowers/
+docs/superpowers/
