@@ -816,6 +816,11 @@ fn init_codex_hook_install_show_uninstall() {
             .unwrap();
     let entry = &hooks["hooks"]["PreToolUse"][0];
     assert_eq!(entry["matcher"], "Bash");
+    assert_eq!(hooks["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        hooks["hooks"]["UserPromptSubmit"].as_array().unwrap().len(),
+        1
+    );
     assert!(
         entry["hooks"][0]["command"]
             .as_str()
@@ -1865,4 +1870,27 @@ fn init_codex_show_sessionstart_only_hook() {
         "{}",
         combined(&out)
     );
+}
+
+#[test]
+fn init_codex_bad_userprompt_shape_errors() {
+    let p = Proj::new("init-codex-bad-userprompt");
+    fs::create_dir_all(p.dir.join(".codex")).unwrap();
+    fs::write(
+        p.dir.join(".codex/hooks.json"),
+        "{\"hooks\": {\"UserPromptSubmit\": 42}}\n",
+    )
+    .unwrap();
+    let out = p.dene(&["init", "--codex", "--hook"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("UserPromptSubmit"),
+        "{}",
+        combined(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(p.dir.join(".codex/hooks.json")).unwrap(),
+        "{\"hooks\": {\"UserPromptSubmit\": 42}}\n"
+    );
+    assert!(!p.dir.join("AGENTS.md").exists());
 }

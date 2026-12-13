@@ -46,6 +46,7 @@ fn entry_matches_exact(entry: &Value, exe: &Path) -> bool {
 pub(crate) fn settings_hook_present(root: &Value) -> bool {
     files::group_has(root, "PreToolUse", &entry_matches)
         || files::group_has(root, "SessionStart", &entry_matches)
+        || files::group_has(root, "UserPromptSubmit", &entry_matches)
 }
 
 fn settings_hook_present_exact(root: &Value, event: &str, exe: &Path) -> bool {
@@ -66,10 +67,11 @@ fn hook_entry(command: &str) -> Value {
     })
 }
 
-/// SessionStart counterpart: same handler, no matcher (fires for
-/// every session source). `dene hook claude` turns it into a
-/// whole-workspace checkpoint for rolling back agent edits.
-fn session_entry(command: &str) -> Value {
+/// Matcher-less counterpart used for SessionStart and
+/// UserPromptSubmit: same handler. `dene hook claude` turns
+/// those events into whole-workspace checkpoints for rolling
+/// back agent edits.
+fn no_matcher_entry(command: &str) -> Value {
     serde_json::json!({
         "hooks": [{
             "type": "command",
@@ -87,6 +89,7 @@ pub(crate) fn merge_hook_settings(
     let root = files::parse_root(content, "settings.json")?;
     if settings_hook_present_exact(&root, "PreToolUse", exe)
         && settings_hook_present_exact(&root, "SessionStart", exe)
+        && settings_hook_present_exact(&root, "UserPromptSubmit", exe)
     {
         return Ok(content.to_string());
     }
@@ -102,10 +105,17 @@ pub(crate) fn merge_hook_settings(
         &entry_matches,
         "settings.json",
     )?;
-    files::merge_group_entry(
+    let merged = files::merge_group_entry(
         &merged,
         "SessionStart",
-        session_entry(&command),
+        no_matcher_entry(&command),
+        &entry_matches,
+        "settings.json",
+    )?;
+    files::merge_group_entry(
+        &merged,
+        "UserPromptSubmit",
+        no_matcher_entry(&command),
         &entry_matches,
         "settings.json",
     )
@@ -114,7 +124,14 @@ pub(crate) fn merge_hook_settings(
 pub(crate) fn remove_hook_settings(content: &str) -> Result<String, String> {
     let cleaned =
         files::remove_group_entry(content, "PreToolUse", &entry_matches, "settings.json")?;
-    files::remove_group_entry(&cleaned, "SessionStart", &entry_matches, "settings.json")
+    let cleaned =
+        files::remove_group_entry(&cleaned, "SessionStart", &entry_matches, "settings.json")?;
+    files::remove_group_entry(
+        &cleaned,
+        "UserPromptSubmit",
+        &entry_matches,
+        "settings.json",
+    )
 }
 
 pub(crate) fn install_hook(spath: &Path, global: bool) -> i32 {
@@ -199,9 +216,11 @@ mod tests {
         assert!(v["hooks"]["Stop"].as_array().is_some());
         let merged_v: Value = serde_json::from_str(&merged).unwrap();
         assert!(merged_v["hooks"]["SessionStart"].as_array().is_some());
+        assert!(merged_v["hooks"]["UserPromptSubmit"].as_array().is_some());
         let removed = remove_hook_settings(&merged2).unwrap();
         let rv: Value = serde_json::from_str(&removed).unwrap();
         assert!(!settings_hook_present(&rv));
+        assert!(rv["hooks"].get("UserPromptSubmit").is_none());
         assert_eq!(rv["model"], "opus");
         assert!(rv["hooks"]["Stop"].as_array().is_some());
         assert_eq!(remove_hook_settings(existing).unwrap(), existing);
@@ -240,5 +259,6 @@ mod tests {
         assert!(merge_hook_settings(r#"{"hooks": 42}"#, exe, true).is_err());
         assert!(merge_hook_settings(r#"{"hooks": {"PreToolUse": 42}}"#, exe, true).is_err());
         assert!(remove_hook_settings("not json").is_err());
+        assert!(merge_hook_settings(r#"{"hooks": {"UserPromptSubmit": 42}}"#, exe, true).is_err());
     }
 }

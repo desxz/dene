@@ -53,9 +53,10 @@ fn entry(command: &str) -> Value {
     })
 }
 
-/// SessionStart counterpart (no matcher): `dene hook codex` turns
-/// it into a whole-workspace checkpoint for rolling back edits.
-fn session_entry(command: &str) -> Value {
+/// Matcher-less counterpart for SessionStart/UserPromptSubmit:
+/// `dene hook codex` turns those into whole-workspace checkpoints
+/// for rolling back edits.
+fn no_matcher_entry(command: &str) -> Value {
     serde_json::json!({
         "hooks": [{
             "type": "command",
@@ -103,7 +104,17 @@ pub(crate) fn install_hook(path: &Path, command: &str, guard_root: Option<&Path>
     let merged = match files::merge_group_entry(
         &merged,
         "SessionStart",
-        session_entry(command),
+        no_matcher_entry(command),
+        &is_ours,
+        "hooks.json",
+    ) {
+        Ok(m) => m,
+        Err(m) => return report_error("init", false, 1, m),
+    };
+    let merged = match files::merge_group_entry(
+        &merged,
+        "UserPromptSubmit",
+        no_matcher_entry(command),
         &is_ours,
         "hooks.json",
     ) {
@@ -147,6 +158,7 @@ pub(crate) fn remove_hook(path: &Path, guard_root: Option<&Path>) -> i32 {
     }
     let Ok(cleaned) = files::remove_group_entry(&existing, "PreToolUse", &is_ours, "hooks.json")
         .and_then(|c| files::remove_group_entry(&c, "SessionStart", &is_ours, "hooks.json"))
+        .and_then(|c| files::remove_group_entry(&c, "UserPromptSubmit", &is_ours, "hooks.json"))
     else {
         return 0;
     };
@@ -173,6 +185,7 @@ pub(crate) fn hook_present(path: &Path) -> bool {
         .is_some_and(|root| {
             files::group_has(&root, "PreToolUse", &is_ours)
                 || files::group_has(&root, "SessionStart", &is_ours)
+                || files::group_has(&root, "UserPromptSubmit", &is_ours)
         })
 }
 
