@@ -203,15 +203,17 @@ Hook behavior (all five agents):
   run inside a snapshot (`DENE_QUIET=1 dene run --apply -- sh -c '...'`):
   success applies the diff, failure rolls back with the exit code
   preserved, and dene adds no output of its own. Read-only commands
-  and `git` (dene never diffs `.git` — a wrapped commit would be
-  lost) are never wrapped. Everything the hook cannot prove
-  read-only — unknown verbs, write-capable tools such as `find`
-  and `curl`, substitutions and heredocs — is wrapped fail-closed
-  (the same stance OpenCode takes for unanalyzable shell commands);
-  process substitution passes through because `/bin/sh` on Linux
-  (dash) cannot execute it. Outside-workspace effects (absolute
-  paths, network, system state) are never rolled back either way;
-  the per-turn checkpoint remains the safety net for those. The
+  (flag-aware: `find` without `-exec`/`-delete`, `curl` without
+  `-o`/`-O`, `sed` without `-i`, …), `git` (dene never diffs `.git`
+  — a wrapped commit would be lost), and unknown verbs pass
+  through unchanged; mutating verbs, in-place edits, file
+  redirects, write-flagged tools, and substitutions whose inner
+  command writes are wrapped. Process substitution passes through
+  because `/bin/sh` on Linux (dash) cannot execute it wrapped.
+  Outside-workspace effects (absolute paths, network, system
+  state) are never rolled back either way; the per-turn
+  checkpoint — skipped when a turn changed nothing — remains the
+  safety net for those. The
   hook itself never blocks a call: on any internal error it exits
   with no decision and the host's normal flow applies.
 - Approval differs per host: Claude shows the rewritten command for

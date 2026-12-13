@@ -711,6 +711,20 @@ fn create_at(root: &Path, workspace: &Path, label: &str, origin: &str) -> Result
             manifest.deletes.push(rel.to_string_lossy().into_owned());
         }
     }
+    // A turn checkpoint identical to the previous full checkpoint
+    // stores nothing new: skip it (storage and prune slots are
+    // for turns that actually changed the tree). The previous
+    // checkpoint already describes this exact state, so `undo`
+    // semantics are unchanged.
+    if origin == "turn"
+        && !chain.is_empty()
+        && manifest.upserts.is_empty()
+        && manifest.deletes.is_empty()
+        && manifest.dir_upserts.is_empty()
+        && manifest.dir_deletes.is_empty()
+    {
+        return Err("turn checkpoint unchanged".to_string());
+    }
     write_manifest(root, &id, &manifest)?;
     let meta = Meta {
         label: label.to_string(),
@@ -2644,6 +2658,27 @@ mod tests {
                 .file_type()
                 .is_fifo()
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_turn_checkpoint_is_skipped() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-emptyturn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("f.txt"), "v1").unwrap();
+        create_at(&root, &ws, "turn-s-1", "turn").unwrap();
+        // No changes since: the turn checkpoint stores nothing.
+        let err = create_at(&root, &ws, "turn-s-2", "turn").err().unwrap();
+        assert!(err.contains("unchanged"), "{err}");
+        assert_eq!(list_for(&root, &ws).len(), 1);
+        // A real change captures normally again, and manual
+        // checkpoints are never skipped.
+        fs::write(ws.join("f.txt"), "v2").unwrap();
+        create_at(&root, &ws, "turn-s-3", "turn").unwrap();
+        create_at(&root, &ws, "manual", "").unwrap();
+        assert_eq!(list_for(&root, &ws).len(), 3);
         let _ = fs::remove_dir_all(&root);
     }
 }

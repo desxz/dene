@@ -421,8 +421,10 @@ fn user_prompt_submit_creates_turn_checkpoint_and_prunes() {
     let text = combined(&out);
     assert!(text.contains("turn-sess1-"), "{text}");
 
-    // 25 more turns: retention caps turn checkpoints at 20.
-    for _ in 0..25 {
+    // 25 more turns, each with a change (empty turns store no
+    // checkpoint): retention caps turn checkpoints at 20.
+    for i in 0..25 {
+        p.write("f.txt", &format!("x{i}\n"));
         let out = p.dene(&["hook", "claude"], &payload("sess1"));
         assert!(out.status.success(), "{}", combined(&out));
     }
@@ -552,6 +554,8 @@ fn hook_empty_cwd_and_missing_session_id() {
     let out = p.dene(&["hook", "claude"], payload);
     assert!(out.status.success(), "{}", combined(&out));
     assert!(out.stdout.is_empty(), "{}", combined(&out));
+    // Change the tree so the next turn is not an empty capture.
+    p.write("f.txt", "y\n");
     // Missing session_id: sanitizes to the empty bucket label.
     let payload = format!(
         r#"{{"hook_event_name": "UserPromptSubmit", "cwd": "{}"}}"#,

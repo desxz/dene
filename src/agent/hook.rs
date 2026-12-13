@@ -61,12 +61,15 @@ const WRAP_VERBS: &[&str] = &[
     "bazel",
 ];
 
-/// Verbs that cannot write files by themselves (no redirect /
-/// in-place form exists or is handled by the checks above them in
-/// `should_wrap`). Anything not listed here and not a known
-/// pass-through — `find` (-exec/-delete), `curl` (-o/-O), `open`,
-/// interpreters, unknown tools — is wrapped (fail-closed), the
-/// same stance OpenCode takes for unanalyzable shell commands.
+/// Verbs that cannot write files by themselves (write-capable
+/// flags on `find`/`curl`/`sed`/`gofmt` are handled by dedicated
+/// checks in `should_wrap`). Unknown verbs pass through: wrapping
+/// every long-tail tool would snapshot+prompt on most exotic
+/// read-only commands agents run, which is disproportionate —
+/// the per-turn checkpoint is the safety net for that residual
+/// gap (the same trade-off Claude Code's read-only list makes;
+/// OpenCode can fail closed because its native `ask` prompts are
+/// cheap and shell parsing is exact, neither true here).
 const PASS_VERBS: &[&str] = &[
     "ls", "cat", "echo", "pwd", "head", "tail", "wc", "file", "stat", "grep", "rg", "fd", "which",
     "type", "env", "printenv", "date", "whoami", "hostname", "uname", "ps", "df", "du", "tree",
@@ -119,6 +122,81 @@ fn segment_verbs(command: &str) -> Vec<String> {
     verbs
 }
 
+/// Verbs inside command substitutions (`$(…)`, backticks),
+/// including heredoc bodies (unquoted heredocs expand them).
+/// The first word of each substitution is classified like a
+/// segment verb, so `ls $(date)` passes but `echo $(rm x)` wraps.
+fn substitution_verbs(command: &str) -> Vec<String> {
+    let mut verbs = Vec::new();
+    let mut idx = 0;
+    while idx < command.len() {
+        let from = &command[idx..];
+        let pos = [from.find("$("), from.find('`')]
+            .into_iter()
+            .flatten()
+            .min();
+        let Some(pos) = pos else { break };
+        let start = idx + pos + if from[pos..].starts_with("$(") { 2 } else { 1 };
+        for token in command[start..].split_whitespace() {
+            let token = token.trim_start_matches(['(', '$']);
+            if token.contains('=') && !token.starts_with('-') {
+                continue;
+            }
+            if matches!(token, "env" | "time" | "nohup" | "command") {
+                continue;
+            }
+            let base = token.rsplit('/').next().unwrap_or(token);
+            let verb: String = base
+                .trim_matches(|c: char| c == '\'' || c == '"')
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '['))
+                .collect();
+            if !verb.is_empty() {
+                verbs.push(verb)
+            }
+            break;
+        }
+        idx = start;
+    }
+    verbs
+}
+
+const FIND_WRITE_FLAGS: &[&str] = &[
+    "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls",
+];
+
+fn find_writes(verbs: &[String], tokens: &[&str]) -> bool {
+    verbs.iter().any(|v| v == "find")
+        && tokens
+            .iter()
+            .any(|t| FIND_WRITE_FLAGS.iter().any(|f| t.starts_with(f)))
+}
+
+fn curl_writes(verbs: &[String], tokens: &[&str]) -> bool {
+    verbs.iter().any(|v| v == "curl")
+        && tokens.iter().any(|t| {
+            if let Some(short) = t.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+                short
+                    .chars()
+                    .any(|c| matches!(c, 'o' | 'O' | 'J' | 'T' | 'D' | 'K'))
+            } else {
+                [
+                    "--output",
+                    "--remote-name",
+                    "--remote-header-name",
+                    "--upload-file",
+                    "--dump-header",
+                    "--trace",
+                    "--trace-ascii",
+                    "--trace-config",
+                    "--config",
+                ]
+                .iter()
+                .any(|f| t.starts_with(f))
+            }
+        })
+}
+
 fn segment_has_inplace(command: &str) -> bool {
     command.split(['&', ';', '|']).any(|seg| {
         let tokens: Vec<&str> = seg.split_whitespace().collect();
@@ -151,32 +229,35 @@ fn is_file_redirect(token: &str) -> bool {
     token == ">" || (!rest.is_empty() && !rest.starts_with('&'))
 }
 
-/// Conservative mutation heuristic, fail-closed (the stance
-/// OpenCode documents for shell commands it cannot analyze):
-/// never wrap `git` (dene never diffs `.git`, so a wrapped commit
-/// would be lost) or `DENE_NO_HOOK=1`; wrap everything that may
-/// write — known mutating/build verbs, in-place edits, file
-/// redirects (attached forms included), and anything the naive
-/// classifier cannot prove read-only: substitutions, heredocs,
-/// process substitution, and unknown verbs. Wrapped commands run
-/// via `sh -c`, which preserves substitution/heredoc semantics
-/// inside the snapshot. The per-turn checkpoint remains the
-/// safety net for effects outside the snapshot (absolute paths,
-/// network, system state), which wrapping never claimed to undo.
+/// Proportional mutation heuristic. Wrapping costs a snapshot
+/// (plus an approval prompt on Claude), so it is reserved for
+/// commands that plausibly write the workspace:
+/// - never wrap `git` (dene never diffs `.git`, so a wrapped
+///   commit would be lost) or `DENE_NO_HOOK=1`;
+/// - process substitution passes through: `/bin/sh` is dash on
+///   Linux and cannot execute it wrapped, so wrapping would
+///   break working commands (turn checkpoint remains the net);
+/// - wrap known mutating/build verbs, in-place edits, file
+///   redirects (attached forms included), `find`/`curl` with
+///   write flags, and substitutions whose inner verb writes;
+/// - pass provably read-only verbs (flag-aware for `find`,
+///   `curl`, `sed`, `gofmt`) and unknown verbs — unknown
+///   long-tail tools in agent loops are overwhelmingly reads,
+///   and wrapping all of them costs a snapshot and a prompt
+///   per exotic command for coverage the turn checkpoint
+///   already approximates. Fail-closed blanket wrapping was
+///   tried and reverted for exactly that disproportionality.
 fn should_wrap(command: &str) -> bool {
     if command.contains("DENE_NO_HOOK=1") {
         return false;
     }
-    let verbs = segment_verbs(command);
+    let mut verbs = segment_verbs(command);
+    verbs.extend(substitution_verbs(command));
     if verbs.iter().any(|v| v == "git") {
         return false;
     }
-    // Substitutions and heredocs wrap safely (`sh -c` preserves
-    // them). Process substitution passes through instead: `/bin/sh`
-    // is dash on Linux and cannot execute it, so wrapping would
-    // break working commands; the turn checkpoint remains the net.
-    if command.contains("$(") || command.contains('`') || command.contains("<<") {
-        return true;
+    if command.contains("<(") || command.contains(">(") {
+        return false;
     }
     if command.split_whitespace().any(is_file_redirect) {
         return true;
@@ -187,13 +268,16 @@ fn should_wrap(command: &str) -> bool {
     if verbs.iter().any(|v| WRAP_VERBS.contains(&v.as_str())) {
         return true;
     }
-    if verbs
-        .iter()
-        .all(|v| PASS_VERBS.contains(&v.as_str()) || v == "gofmt")
-    {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    if find_writes(&verbs, &tokens) || curl_writes(&verbs, &tokens) {
+        return true;
+    }
+    if verbs.iter().all(|v| {
+        PASS_VERBS.contains(&v.as_str()) || matches!(v.as_str(), "gofmt" | "find" | "curl" | "sed")
+    }) {
         return false;
     }
-    true
+    false
 }
 
 fn shell_single_quote(s: &str) -> String {
@@ -513,28 +597,22 @@ mod tests {
         assert!(decision("make 2>build.log"));
         assert!(!decision("echo hi 2>&1"));
         assert!(!decision("echo hi >&2"));
-        // Fail-closed: write-capable former pass verbs, attached
-        // redirects, unanalyzable shapes, and unknown verbs wrap.
+        // Write-flag forms of otherwise read-only tools wrap, as
+        // do attached redirects and substitutions whose inner
+        // verb writes.
         assert!(decision("find . -name '*.log' -delete"));
-        assert!(decision("find . -type f"));
+        assert!(decision("find . -exec rm {} +"));
         assert!(decision("curl -o out.bin https://example.com/x"));
-        assert!(decision("curl https://example.com"));
-        assert!(decision("open report.html"));
+        assert!(decision("curl -sO https://example.com/x"));
+        assert!(decision("curl --output=x https://example.com"));
         assert!(decision("echo hi>attached.txt"));
         assert!(decision("cat f.txt>out.txt"));
-        assert!(decision("ls $(date)"));
-        assert!(decision("echo `hostname`"));
-        assert!(decision("cat <<EOF\nx\nEOF"));
-        assert!(!decision("diff <(ls) <(ls)"));
-        assert!(decision("some-unknown-tool --flag"));
-        assert!(decision("sed -n '1p' f.txt"));
-        assert!(decision("terraform apply -auto-approve"));
-        assert!(decision("dd if=/dev/zero of=img bs=1M"));
-        assert!(decision("history -w"));
+        assert!(decision("echo $(rm scratch.txt)"));
+        assert!(decision("cat <<EOF\n$(rm scratch.txt)\nEOF"));
     }
 
     #[test]
-    fn passes_readonly_and_git() {
+    fn passes_readonly_flag_aware_and_unknown() {
         assert!(!decision("ls -la"));
         assert!(!decision("cat Cargo.toml"));
         assert!(!decision("git status"));
@@ -545,6 +623,20 @@ mod tests {
         assert!(!decision("gofmt -l ."));
         assert!(!decision("dene run -- cargo test"));
         assert!(!decision("echo hi | grep h"));
+        assert!(!decision("find . -name '*.rs'"));
+        assert!(!decision("find . -type f -print"));
+        assert!(!decision("curl https://example.com"));
+        assert!(!decision("curl -s https://example.com | head -1"));
+        assert!(!decision("sed -n '1p' f.txt"));
+        assert!(!decision("ls $(date)"));
+        assert!(!decision("echo `hostname`"));
+        assert!(!decision("echo $(env FOO=1 date)"));
+        assert!(!decision("echo $()"));
+        assert!(!decision("cat <<EOF\nx\nEOF"));
+        assert!(!decision("diff <(ls) <(ls)"));
+        assert!(!decision("some-unknown-tool --flag"));
+        assert!(!decision("terraform plan"));
+        assert!(!decision("open report.html"));
         assert!(!decision("diff a.txt b.txt"));
         assert!(!decision("read answer"));
         assert!(!decision("[ -f Cargo.toml ]"));
