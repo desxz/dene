@@ -26,16 +26,16 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Meta {
-    label: String,
-    workspace: String,
-    created: u64,
+    pub(crate) label: String,
+    pub(crate) workspace: String,
+    pub(crate) created: u64,
     /// Who created this checkpoint: "" (manual/session CLI) or
     /// "turn" (hook per-turn). Pruning only ever touches "turn".
     #[serde(default)]
     origin: String,
 }
 
-fn ensure_store() -> Result<PathBuf, String> {
+pub(crate) fn ensure_store() -> Result<PathBuf, String> {
     let workspaces = std::env::temp_dir().join("dene_workspaces");
     crate::backend::ensure_private_sandbox_root(&workspaces)
         .map_err(|e| format!("cannot create checkpoint store: {e}"))?;
@@ -195,7 +195,7 @@ fn tree_for(root: &Path, workspace: &Path, label: &str) -> Result<PathBuf, Strin
 
 /// What changed since a checkpoint, from the workspace's point
 /// of view: added = exists now but not in the checkpoint.
-fn status_at(
+pub(crate) fn status_at(
     root: &Path,
     workspace: &Path,
     label: &str,
@@ -239,7 +239,7 @@ pub(crate) fn create_for(workspace: &Path, label: &str) -> Result<Meta, String> 
 }
 
 /// Create with a generated label when none is given.
-fn create_default(workspace: &Path, label: Option<&str>) -> Result<Meta, String> {
+pub(crate) fn create_default(workspace: &Path, label: Option<&str>) -> Result<Meta, String> {
     match label {
         Some(label) => create_for(workspace, label),
         None => {
@@ -249,7 +249,7 @@ fn create_default(workspace: &Path, label: Option<&str>) -> Result<Meta, String>
     }
 }
 
-fn list_for(root: &Path, workspace: &Path) -> Vec<Meta> {
+pub(crate) fn list_for(root: &Path, workspace: &Path) -> Vec<Meta> {
     let key = workspace_key(workspace);
     let mut pairs: Vec<(String, Meta)> = read_metas(root)
         .into_iter()
@@ -332,7 +332,7 @@ pub(crate) fn create_turn_checkpoint(workspace: &Path, label: &str, prefix: &str
     created
 }
 
-fn drop_at(root: &Path, workspace: &Path, label: &str) -> Result<(), String> {
+pub(crate) fn drop_at(root: &Path, workspace: &Path, label: &str) -> Result<(), String> {
     let key = workspace_key(workspace);
     let (id, _) = find_meta(root, &key, label)
         .ok_or_else(|| format!("no checkpoint named {label} for this workspace"))?;
@@ -341,7 +341,28 @@ fn drop_at(root: &Path, workspace: &Path, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn restore_at(root: &Path, workspace: &Path, label: &str, assume_yes: bool) -> Result<(), String> {
+pub(crate) fn restore_at(
+    root: &Path,
+    workspace: &Path,
+    label: &str,
+    assume_yes: bool,
+) -> Result<(), String> {
+    let report = restore_core(root, workspace, label, assume_yes)?;
+    let tree = tree_for(root, workspace, label)?;
+    crate::ui::print_change_list(&report, workspace, &tree);
+    Ok(())
+}
+
+/// Quiet restore core: applies and returns the diff report
+/// without printing (MCP must never write non-protocol lines
+/// to its stdout stream). The prompt gate stays CLI-side via
+/// `assume_yes=false` returning Err("restore cancelled").
+pub(crate) fn restore_core(
+    root: &Path,
+    workspace: &Path,
+    label: &str,
+    assume_yes: bool,
+) -> Result<crate::diff_engine::DiffReport, String> {
     let tree = tree_for(root, workspace, label)?;
     if !assume_yes {
         let answer = crate::ui::prompt_line(&format!(
@@ -355,9 +376,8 @@ fn restore_at(root: &Path, workspace: &Path, label: &str, assume_yes: bool) -> R
     let excludes = crate::cache_bypass::diff_excludes(workspace, true);
     let report = crate::diff_engine::compute_diff(workspace, &tree, &excludes);
     let failures = crate::diff_engine::apply_diff(&tree, workspace, &report);
-    crate::ui::print_change_list(&report, workspace, &tree);
     if failures.is_empty() {
-        Ok(())
+        Ok(report)
     } else {
         let (rel, msg) = &failures[0];
         Err(format!(
@@ -370,7 +390,11 @@ fn restore_at(root: &Path, workspace: &Path, label: &str, assume_yes: bool) -> R
 
 /// A label as given, or the latest checkpoint's label for
 /// this workspace when none was given.
-fn resolve_label(root: &Path, workspace: &Path, label: Option<&str>) -> Result<String, String> {
+pub(crate) fn resolve_label(
+    root: &Path,
+    workspace: &Path,
+    label: Option<&str>,
+) -> Result<String, String> {
     match label {
         Some(label) => Ok(label.to_string()),
         None => latest_at(root, &workspace_key(workspace))
@@ -711,6 +735,7 @@ mod tests {
         fs::create_dir_all(&fresh).unwrap();
         let key = workspace_key(&ws);
         prune_turns_at(&root, &key, "turn-s-", 20);
+        prune_turns_at(&root.join("missing-store"), &key, "turn-", 20);
         assert!(!stale.exists(), "stale orphan swept");
         assert!(
             fresh.exists(),

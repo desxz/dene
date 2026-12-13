@@ -4,6 +4,7 @@ mod cache_bypass;
 mod checkpoint;
 mod cli;
 mod diff_engine;
+mod mcp;
 mod runner;
 mod ui;
 
@@ -41,6 +42,7 @@ fn main() -> ExitCode {
         Commands::Hook(args) => agent::hook::run(args),
         Commands::Checkpoint(args) => checkpoint::run(args),
         Commands::Undo(args) => checkpoint::run_undo(args),
+        Commands::Mcp => mcp::run(),
     };
     ExitCode::from(code.clamp(0, 255) as u8)
 }

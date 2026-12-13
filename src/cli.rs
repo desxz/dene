@@ -33,6 +33,8 @@ pub enum Commands {
     Checkpoint(CheckpointArgs),
     /// Restore the latest checkpoint (or a named one) — undo for agents
     Undo(UndoArgs),
+    /// Serve MCP (stdio) tools: run_in_snapshot + checkpoint
+    Mcp,
 }
 
 #[derive(clap::Args, Debug)]
