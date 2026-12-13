@@ -29,6 +29,10 @@ pub(crate) struct Meta {
     label: String,
     workspace: String,
     created: u64,
+    /// Who created this checkpoint: "" (manual/session CLI) or
+    /// "turn" (hook per-turn). Pruning only ever touches "turn".
+    #[serde(default)]
+    origin: String,
 }
 
 fn ensure_store() -> Result<PathBuf, String> {
@@ -120,10 +124,15 @@ fn read_metas(root: &Path) -> Vec<(String, Meta)> {
     out
 }
 
+/// Newest checkpoint with this label for the workspace
+/// (duplicate labels can exist after concurrent creates;
+/// newest by `(created, id nanos)` wins deterministically
+/// instead of depending on directory enumeration order).
 fn find_meta(root: &Path, workspace_key: &str, label: &str) -> Option<(String, Meta)> {
     read_metas(root)
         .into_iter()
-        .find(|(_, m)| m.workspace == workspace_key && m.label == label)
+        .filter(|(_, m)| m.workspace == workspace_key && m.label == label)
+        .max_by_key(|(id, m)| (m.created, id_nanos(id)))
 }
 
 /// Newest checkpoint for a workspace key: max by
@@ -169,7 +178,7 @@ fn status_at(
     ))
 }
 
-fn create_at(root: &Path, workspace: &Path, label: &str) -> Result<Meta, String> {
+fn create_at(root: &Path, workspace: &Path, label: &str, origin: &str) -> Result<Meta, String> {
     let key = workspace_key(workspace);
     if find_meta(root, &key, label).is_some() {
         return Err(format!(
@@ -186,6 +195,7 @@ fn create_at(root: &Path, workspace: &Path, label: &str) -> Result<Meta, String>
         label: label.to_string(),
         workspace: key,
         created: now_secs(),
+        origin: origin.to_string(),
     };
     let sidecar = root.join(format!("{id}.json"));
     let content = serde_json::to_string_pretty(&meta).unwrap();
@@ -196,7 +206,7 @@ fn create_at(root: &Path, workspace: &Path, label: &str) -> Result<Meta, String>
 /// Create a checkpoint (used by the CLI and the SessionStart hook).
 pub(crate) fn create_for(workspace: &Path, label: &str) -> Result<Meta, String> {
     let root = ensure_store()?;
-    create_at(&root, workspace, label)
+    create_at(&root, workspace, label, "")
 }
 
 /// Create with a generated label when none is given.
@@ -239,7 +249,18 @@ fn remove_tree_guarded(path: &Path) {
 fn prune_turns_at(root: &Path, key: &str, prefix: &str, keep: usize) {
     let mut turns: Vec<(String, Meta)> = read_metas(root)
         .into_iter()
-        .filter(|(_, m)| m.workspace == key && m.label.starts_with(prefix))
+        .filter(|(_, m)| {
+            // Only genuine hook-created turn checkpoints of this
+            // exact session: origin marker plus an all-nanos
+            // suffix. Manual labels that merely look turn-like,
+            // and other sessions whose ids share this prefix
+            // (e.g. "a" vs "a-b"), never match.
+            m.workspace == key
+                && m.origin == "turn"
+                && m.label.strip_prefix(prefix).is_some_and(|rest| {
+                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                })
+        })
         .collect();
     turns.sort_by_key(|(id, m)| (m.created, id_nanos(id)));
     let excess = turns.len().saturating_sub(keep);
@@ -257,7 +278,7 @@ pub(crate) fn create_turn_checkpoint(workspace: &Path, label: &str, prefix: &str
     let Ok(root) = ensure_store() else {
         return false;
     };
-    let created = create_at(&root, workspace, label).is_ok();
+    let created = create_at(&root, workspace, label, "turn").is_ok();
     if created {
         prune_turns_at(&root, &workspace_key(workspace), prefix, 20);
     }
@@ -424,16 +445,19 @@ mod tests {
         let ws = root.join("ws");
         fs::create_dir_all(&ws).unwrap();
         fs::write(ws.join("f.txt"), "x").unwrap();
-        let meta = create_at(&root, &ws, "base").unwrap();
+        let meta = create_at(&root, &ws, "base", "").unwrap();
         assert_eq!(meta.label, "base");
-        assert!(create_at(&root, &ws, "base").is_err(), "duplicate rejected");
+        assert!(
+            create_at(&root, &ws, "base", "").is_err(),
+            "duplicate rejected"
+        );
         assert_eq!(list_for(&root, &ws).len(), 1);
         assert!(list_for(&root, &root.join("elsewhere")).is_empty());
         // Same label in another workspace is a different checkpoint.
         let other = root.join("other");
         fs::create_dir_all(&other).unwrap();
         fs::write(other.join("g.txt"), "y").unwrap();
-        assert!(create_at(&root, &other, "base").is_ok());
+        assert!(create_at(&root, &other, "base", "").is_ok());
         // Restore brings the first workspace back.
         fs::write(ws.join("f.txt"), "changed").unwrap();
         restore_at(&root, &ws, "base", true).unwrap();
@@ -445,12 +469,13 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    fn craft(root: &Path, ws: &Path, id: &str, label: &str, created: u64) {
+    fn craft(root: &Path, ws: &Path, id: &str, label: &str, created: u64, origin: &str) {
         fs::create_dir_all(root.join(id)).unwrap();
         let meta = Meta {
             label: label.to_string(),
             workspace: workspace_key(ws),
             created,
+            origin: origin.to_string(),
         };
         fs::write(
             root.join(format!("{id}.json")),
@@ -469,11 +494,11 @@ mod tests {
         let ws = root.join("ws");
         fs::create_dir_all(&ws).unwrap();
         // Same created second: nanos decides.
-        craft(&root, &ws, "dene-1-100-0", "turn-s-100", 1000);
-        craft(&root, &ws, "dene-1-300-0", "turn-s-300", 1000);
-        craft(&root, &ws, "dene-1-200-0", "turn-s-200", 1000);
-        craft(&root, &ws, "dene-2-50-0", "session-s", 900);
-        craft(&root, &ws, "dene-3-9999-0", "mine", 100);
+        craft(&root, &ws, "dene-1-100-0", "turn-s-100", 1000, "turn");
+        craft(&root, &ws, "dene-1-300-0", "turn-s-300", 1000, "turn");
+        craft(&root, &ws, "dene-1-200-0", "turn-s-200", 1000, "turn");
+        craft(&root, &ws, "dene-2-50-0", "session-s", 900, "");
+        craft(&root, &ws, "dene-3-9999-0", "mine", 100, "");
         let key = workspace_key(&ws);
         let (id, meta) = latest_at(&root, &key).unwrap();
         assert_eq!(id, "dene-1-300-0");
@@ -502,7 +527,7 @@ mod tests {
         fs::create_dir_all(&ws).unwrap();
         fs::write(ws.join("keep.txt"), "v1").unwrap();
         fs::write(ws.join("gone.txt"), "bye").unwrap();
-        create_at(&root, &ws, "base").unwrap();
+        create_at(&root, &ws, "base", "").unwrap();
         fs::write(ws.join("keep.txt"), "v2").unwrap();
         fs::write(ws.join("new.txt"), "hi").unwrap();
         fs::remove_file(ws.join("gone.txt")).unwrap();
@@ -511,6 +536,66 @@ mod tests {
         assert_eq!(report.deleted, vec![PathBuf::from("gone.txt")]);
         assert_eq!(report.modified, vec![PathBuf::from("keep.txt")]);
         assert!(status_at(&root, &ws, "nope").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_never_touches_manual_or_cross_session_turn_labels() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-scope-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        // Manual checkpoint that merely looks like a turn label.
+        craft(&root, &ws, "dene-1-10-0", "turn-s1-keep", 10, "");
+        // Hand-made turn-shaped label with non-nanos suffix.
+        craft(&root, &ws, "dene-1-20-0", "turn-s1-abc", 20, "turn");
+        // Another session whose id extends this one's prefix.
+        craft(&root, &ws, "dene-1-30-0", "turn-s1-b-30", 30, "turn");
+        // Genuine turns of s1.
+        craft(&root, &ws, "dene-1-40-0", "turn-s1-40", 40, "turn");
+        let key = workspace_key(&ws);
+        prune_turns_at(&root, &key, "turn-s1-", 0);
+        let labels: Vec<String> = read_metas(&root)
+            .into_iter()
+            .map(|(_, m)| m.label)
+            .collect();
+        assert!(labels.contains(&"turn-s1-keep".to_string()), "{labels:?}");
+        assert!(labels.contains(&"turn-s1-abc".to_string()), "{labels:?}");
+        assert!(labels.contains(&"turn-s1-b-30".to_string()), "{labels:?}");
+        assert!(!labels.contains(&"turn-s1-40".to_string()), "{labels:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_meta_picks_newest_duplicate_and_reads_old_sidecars() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-dup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        craft(&root, &ws, "dene-1-100-0", "base", 1000, "");
+        craft(&root, &ws, "dene-1-300-0", "base", 1000, "");
+        let key = workspace_key(&ws);
+        let (id, _) = find_meta(&root, &key, "base").unwrap();
+        assert_eq!(id, "dene-1-300-0", "newest duplicate wins, not fs order");
+        // Sidecars written before the origin field existed parse
+        // with a default origin instead of being skipped.
+        fs::create_dir_all(root.join("dene-5-1-0")).unwrap();
+        fs::write(
+            root.join("dene-5-1-0.json"),
+            format!(
+                "{{\"label\":\"old\",\"workspace\":{},\"created\":1}}",
+                serde_json::to_string(&key).unwrap()
+            ),
+        )
+        .unwrap();
+        let metas = read_metas(&root);
+        let labels: Vec<&str> = metas.iter().map(|(_, m)| m.label.as_str()).collect();
+        assert!(
+            metas
+                .iter()
+                .any(|(_, m)| m.label == "old" && m.origin.is_empty()),
+            "old sidecar readable: {labels:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

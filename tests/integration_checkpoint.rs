@@ -470,3 +470,52 @@ fn user_prompt_submit_create_failure_stays_silent() {
     assert!(out.status.success(), "{}", combined(&out));
     assert!(out.stdout.is_empty(), "{}", combined(&out));
 }
+
+#[test]
+fn undo_duplicate_label_picks_newest_tree() {
+    let p = Proj::new("undo-duplicate-label");
+    p.write("f.txt", "v1\n");
+    assert!(
+        p.dene(&["checkpoint", "create", "base"], "")
+            .status
+            .success()
+    );
+    // Simulate a concurrent create that produced a second "base"
+    // sidecar with a newer tree (created + id nanos both newer).
+    let store = p.tmpdir.join("dene_workspaces/checkpoints");
+    let mut entries: Vec<_> = fs::read_dir(&store)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    let orig_tree = entries.iter().find(|x| x.is_dir()).unwrap().clone();
+    let orig_meta = entries
+        .iter()
+        .find(|x| x.extension().is_some_and(|e| e == "json"))
+        .unwrap()
+        .clone();
+    let new_id = "dene-9-9999999999999999999-0";
+    let new_tree = store.join(new_id);
+    let copy = |from: &std::path::Path, to: &std::path::Path| {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap().filter_map(|e| e.ok()) {
+            fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    };
+    copy(&orig_tree, &new_tree);
+    fs::write(new_tree.join("f.txt"), "v2-newer\n").unwrap();
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&orig_meta).unwrap()).unwrap();
+    meta["created"] = serde_json::json!(9999999999u64);
+    fs::write(
+        store.join(format!("{new_id}.json")),
+        serde_json::to_string(&meta).unwrap(),
+    )
+    .unwrap();
+
+    p.write("f.txt", "current\n");
+    let out = p.dene(&["undo", "base", "--yes"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("f.txt").as_deref(), Some("v2-newer\n"));
+}
