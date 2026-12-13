@@ -33,7 +33,7 @@ pub fn run(args: RunArgs) -> i32 {
         if !args.json {
             println!("Sandbox kept at: {}", handle.path().display());
             #[cfg(target_os = "linux")]
-            if handle.is_overlay() {
+            if _handle.is_overlay() {
                 println!(
                     "Overlay mount left active; unmount with: fusermount3 -u {}",
                     handle.path().display()
@@ -118,6 +118,7 @@ pub fn run(args: RunArgs) -> i32 {
     let apply_requested = args.apply && !args.discard;
     if args.json {
         let failures = if apply_requested {
+            maybe_retain(&handle, &source, &report, args.keep_sandbox);
             apply_and_report(handle.path(), &source, &report)
         } else {
             Vec::new()
@@ -140,6 +141,7 @@ pub fn run(args: RunArgs) -> i32 {
 
     if quiet {
         if args.apply && !args.discard {
+            maybe_retain(&handle, &source, &report, args.keep_sandbox);
             let failures = apply_and_report(handle.path(), &source, &report);
             return if failures.is_empty() { 0 } else { 1 };
         }
@@ -158,7 +160,7 @@ pub fn run(args: RunArgs) -> i32 {
         return 0;
     }
     if args.apply {
-        return finish_apply(&handle, &source, &report);
+        return finish_apply(&handle, &source, &report, args.keep_sandbox);
     }
 
     loop {
@@ -168,7 +170,9 @@ pub fn run(args: RunArgs) -> i32 {
                 return 0;
             }
             Some(answer) => match answer.to_ascii_lowercase().as_str() {
-                "y" | "yes" => return finish_apply(&handle, &source, &report),
+                "y" | "yes" => {
+                    return finish_apply(&handle, &source, &report, args.keep_sandbox);
+                }
                 "d" | "diff" => {
                     let ud = unified_diff(&source, handle.path(), &report);
                     if ud.is_empty() {
@@ -187,7 +191,33 @@ pub fn run(args: RunArgs) -> i32 {
     }
 }
 
-fn finish_apply(handle: &SnapshotHandle, source: &Path, report: &DiffReport) -> i32 {
+/// Keep the pre-run state as an automatically pruned `run-…`
+/// checkpoint, so `dene undo` can roll back a successful-but-
+/// regretted command. Called right before applying: the
+/// workspace still holds the exact pre-run tree, and the
+/// checkpoint clone is metadata-only on CoW engines. OverlayFS
+/// sandbox runs are skipped (a detached copy would double the
+/// snapshot cost there). Best-effort: retention failure never
+/// fails the run.
+fn maybe_retain(_handle: &SnapshotHandle, source: &Path, report: &DiffReport, keep_sandbox: bool) {
+    if keep_sandbox || report.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if _handle.is_overlay() {
+        return;
+    }
+    let label = format!("run-{}", crate::checkpoint::now_nanos());
+    let _ = crate::checkpoint::create_run_checkpoint(source, &label);
+}
+
+fn finish_apply(
+    handle: &SnapshotHandle,
+    source: &Path,
+    report: &DiffReport,
+    keep_sandbox: bool,
+) -> i32 {
+    maybe_retain(handle, source, report, keep_sandbox);
     let failures = apply_and_report(handle.path(), source, report);
     if failures.is_empty() {
         println!("{} Applied to workspace.", ui::green("✔"));

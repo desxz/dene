@@ -44,6 +44,8 @@ workspace:\n\n\
   offers rollback/retry on failure.\n\
 - Machine-readable reports: add `--json` (single-line JSON,\n\
   schema_version 1) instead of parsing human output.\n\
+- Every `dene run` that applies changes keeps a pre-run checkpoint; `dene undo` restores it.\n\
+- Every `dene run` that applies changes keeps a pre-run checkpoint; `dene undo` restores it.\n\
 - Git commands are never wrapped by dene hooks: .git is excluded\n\
   from snapshot diffs, so a wrapped commit would be lost.\n\
 <!-- /dene:agent:{slug} -->\n";

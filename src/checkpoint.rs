@@ -274,7 +274,7 @@ fn remove_tree_guarded(path: &Path) {
 /// Drop all but the newest `keep` checkpoints whose label
 /// starts with `prefix` (oldest first). Other labels — session
 /// checkpoints, manual ones — are never touched.
-fn prune_turns_at(root: &Path, key: &str, prefix: &str, keep: usize) {
+fn prune_labeled_at(root: &Path, key: &str, prefix: &str, keep: usize, origin: &str) {
     let mut turns: Vec<(String, Meta)> = read_metas(root)
         .into_iter()
         .filter(|(_, m)| {
@@ -284,7 +284,7 @@ fn prune_turns_at(root: &Path, key: &str, prefix: &str, keep: usize) {
             // and other sessions whose ids share this prefix
             // (e.g. "a" vs "a-b"), never match.
             m.workspace == key
-                && m.origin == "turn"
+                && m.origin == origin
                 && m.label.strip_prefix(prefix).is_some_and(|rest| {
                     !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
                 })
@@ -327,9 +327,20 @@ pub(crate) fn create_turn_checkpoint(workspace: &Path, label: &str, prefix: &str
     };
     let created = create_at(&root, workspace, label, "turn").is_ok();
     if created {
-        prune_turns_at(&root, &workspace_key(workspace), prefix, 20);
+        prune_labeled_at(&root, &workspace_key(workspace), prefix, 20, "turn");
     }
     created
+}
+
+/// Create an auto-retention checkpoint from the workspace's
+/// current tree (used by `dene run` right before applying, so
+/// the retained tree is the exact pre-run state), then prune
+/// older `run-…` checkpoints beyond the newest 20.
+pub(crate) fn create_run_checkpoint(workspace: &Path, label: &str) -> Result<Meta, String> {
+    let root = ensure_store()?;
+    let meta = create_at(&root, workspace, label, "")?;
+    prune_labeled_at(&root, &workspace_key(workspace), "run-", 20, "");
+    Ok(meta)
 }
 
 pub(crate) fn drop_at(root: &Path, workspace: &Path, label: &str) -> Result<(), String> {
@@ -577,7 +588,7 @@ mod tests {
         assert!(latest_at(&root, "no-such-workspace").is_none());
 
         // Prune keeps newest 2 turn checkpoints, spares the rest.
-        prune_turns_at(&root, &key, "turn-s-", 2);
+        prune_labeled_at(&root, &key, "turn-s-", 2, "turn");
         let labels: Vec<String> = read_metas(&root)
             .into_iter()
             .map(|(_, m)| m.label)
@@ -625,7 +636,7 @@ mod tests {
         // Genuine turns of s1.
         craft(&root, &ws, "dene-1-40-0", "turn-s1-40", 40, "turn");
         let key = workspace_key(&ws);
-        prune_turns_at(&root, &key, "turn-s1-", 0);
+        prune_labeled_at(&root, &key, "turn-s1-", 0, "turn");
         let labels: Vec<String> = read_metas(&root)
             .into_iter()
             .map(|(_, m)| m.label)
@@ -667,6 +678,37 @@ mod tests {
                 .any(|(_, m)| m.label == "old" && m.origin.is_empty()),
             "old sidecar readable: {labels:?}"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_caps_run_checkpoints_at_newest() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-runprune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        for i in 1..=25u64 {
+            craft(
+                &root,
+                &ws,
+                &format!("dene-1-{i}-0"),
+                &format!("run-{i}"),
+                i,
+                "",
+            );
+        }
+        craft(&root, &ws, "dene-1-999-0", "mine", 1, "");
+        let key = workspace_key(&ws);
+        prune_labeled_at(&root, &key, "run-", 20, "");
+        let labels: Vec<String> = read_metas(&root)
+            .into_iter()
+            .map(|(_, m)| m.label)
+            .collect();
+        assert_eq!(labels.len(), 21, "20 run- kept + manual: {labels:?}");
+        assert!(labels.contains(&"run-25".to_string()), "{labels:?}");
+        assert!(labels.contains(&"run-6".to_string()), "{labels:?}");
+        assert!(!labels.contains(&"run-5".to_string()), "{labels:?}");
+        assert!(labels.contains(&"mine".to_string()), "{labels:?}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -734,8 +776,8 @@ mod tests {
         let fresh = root.join("dene-7-222-0");
         fs::create_dir_all(&fresh).unwrap();
         let key = workspace_key(&ws);
-        prune_turns_at(&root, &key, "turn-s-", 20);
-        prune_turns_at(&root.join("missing-store"), &key, "turn-", 20);
+        prune_labeled_at(&root, &key, "turn-s-", 20, "turn");
+        prune_labeled_at(&root.join("missing-store"), &key, "turn-", 20, "turn");
         assert!(!stale.exists(), "stale orphan swept");
         assert!(
             fresh.exists(),

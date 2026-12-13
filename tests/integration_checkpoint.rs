@@ -580,3 +580,88 @@ fn undo_unknown_label_errors() {
         combined(&out)
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn run_apply_retains_undo_point() {
+    let p = Proj::new("run-retain");
+    p.write("f.txt", "v1\n");
+    let out = p.dene(
+        &["run", "--apply", "--", "sh", "-c", "printf v2 > f.txt"],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("f.txt").as_deref(), Some("v2"));
+    let out = p.dene(&["checkpoint", "list"], "");
+    let text = combined(&out);
+    assert!(text.contains("run-"), "run checkpoint retained: {text}");
+    // The retained point is the pre-run state.
+    let out = p.dene(&["undo", "--yes"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    assert_eq!(p.read("f.txt").as_deref(), Some("v1\n"));
+}
+
+#[test]
+fn run_no_retention_when_nothing_applied() {
+    let p = Proj::new("run-no-retain");
+    p.write("f.txt", "v1\n");
+    // No-change run: nothing to undo to.
+    let out = p.dene(&["run", "--apply", "--", "true"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    // Discarded change: workspace never moved, no point retained.
+    let out = p.dene(
+        &["run", "--discard", "--", "sh", "-c", "printf v2 > f.txt"],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    // Failed run: auto-discarded, no retention.
+    let out = p.dene(
+        &[
+            "run",
+            "--apply",
+            "--",
+            "sh",
+            "-c",
+            "printf v3 > f.txt; exit 1",
+        ],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let out = p.dene(&["checkpoint", "list"], "");
+    let text = combined(&out);
+    assert!(
+        !text.lines().any(|l| l.starts_with("run-")),
+        "no retention expected: {text}"
+    );
+    assert_eq!(p.read("f.txt").as_deref(), Some("v1\n"));
+}
+
+#[test]
+fn run_keep_sandbox_skips_retention() {
+    let p = Proj::new("run-keep-noretain");
+    p.write("f.txt", "v1\n");
+    let out = p.dene(
+        &[
+            "run",
+            "--apply",
+            "--keep-sandbox",
+            "--",
+            "sh",
+            "-c",
+            "printf v2 > f.txt",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("Sandbox kept at"),
+        "{}",
+        combined(&out)
+    );
+    let out = p.dene(&["checkpoint", "list"], "");
+    let list_text = combined(&out);
+    assert!(
+        !list_text.lines().any(|l| l.starts_with("run-")),
+        "{list_text}"
+    );
+}
