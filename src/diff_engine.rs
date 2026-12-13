@@ -277,7 +277,7 @@ fn place_entry(src_root: &Path, dst_root: &Path, rel: &Path) -> Result<(), Strin
 
 fn rename_into_place(tmp: &Path, dst: &Path) -> Result<(), String> {
     fs::rename(tmp, dst).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(tmp);
         format!("cannot write {}: {e}", dst.display())
     })
 }

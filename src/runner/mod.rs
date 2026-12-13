@@ -65,10 +65,12 @@ pub fn exit_code(status: ExitStatus) -> i32 {
     {
         use std::os::unix::process::ExitStatusExt;
         // A status with no exit code was terminated by a signal.
-        return 128 + status.signal().unwrap_or(0);
+        128 + status.signal().unwrap_or(0)
     }
     #[cfg(not(unix))]
-    1
+    {
+        1
+    }
 }
 
 /// Environment for a sandboxed command: share the real build cache.
