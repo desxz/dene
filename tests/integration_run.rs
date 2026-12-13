@@ -501,7 +501,7 @@ fn binary_summary_and_diff_prompt() {
     let p = Proj::new("bindiff");
     fs::write(p.dir.join("bin.dat"), [0xff, 0x00]).unwrap();
     let out = p.dene(
-        &["run", "--", "sh", "-c", "printf '\\xff\\x01' > bin.dat"],
+        &["run", "--", "sh", "-c", "printf '\\377\\001' > bin.dat"],
         "d\nn\n",
     );
     assert!(out.status.success(), "{}", combined(&out));
