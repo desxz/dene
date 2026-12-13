@@ -396,7 +396,11 @@ same hooks also checkpoint before every turn (`turn-<session>-…`,
 newest 20 kept per session — only hook-created turn checkpoints
 are pruned, manual and session checkpoints never are), so
 `dene undo` rolls back a single turn; `dene checkpoint status`
-shows exactly what changed since any checkpoint.
+shows exactly what changed since any checkpoint. `dene run`
+also retains its pre-run state as an automatically pruned
+`run-…` checkpoint whenever it applies changes (retention is
+skipped for OverlayFS sandbox runs), so a successful-but-
+regretted command can be undone too.
 
 ### Exit codes
 
