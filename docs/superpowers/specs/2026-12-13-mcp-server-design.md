@@ -1,7 +1,8 @@
 # dene MCP server — design
 
 Date: 2026-12-13
-Status: draft (awaiting approval)
+Status: DEFERRED (2026-12-13) — undo+launch prioritized first
+(`2026-12-13-undo-launch-design.md`); revisit after launch traction.
 
 ## Intent and why
 
