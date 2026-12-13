@@ -437,7 +437,18 @@ mod tests {
 
         let report = compute_diff(&base, &modified, &[]);
         assert_eq!(report.added, vec![PathBuf::from("add.txt")]);
-        assert_eq!(report.modified, vec![PathBuf::from("mod.txt")]);
+        assert_eq!(
+            report.modified,
+            vec![PathBuf::from("mod.txt")],
+            "base_mtime={:?} mod_mtime={:?} trusted={}",
+            fs::metadata(base.join("mod.txt"))
+                .and_then(|md| md.modified())
+                .ok(),
+            fs::metadata(modified.join("mod.txt"))
+                .and_then(|md| md.modified())
+                .ok(),
+            mtime_trusted(&modified)
+        );
         assert_eq!(report.deleted, vec![PathBuf::from("del.txt")]);
 
         apply_diff(&modified, &base, &report);
