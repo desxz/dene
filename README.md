@@ -132,6 +132,7 @@ or newer.
 Package managers:
 
 ```sh
+brew trust desxz/tap          # current Homebrew asks first
 brew install desxz/tap/dene   # macOS/Linux
 scoop bucket add dene https://github.com/desxz/scoop-bucket  # Windows (PowerShell)
 scoop install dene
