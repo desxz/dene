@@ -42,6 +42,39 @@ pub fn ensure_private_sandbox_root(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// `sh` argv that removes `dest`, retrying after making the tree
+/// traversable: a sandbox command can chmod directories to 000, and
+/// plain `rm -rf` cannot descend into them — the entry would linger
+/// in the trash forever (and every stale sweep would fail the same
+/// way). The chmod pass only runs when the first rm fails, so normal
+/// teardown pays nothing.
+#[cfg(unix)]
+fn reap_args(rm_bin: &Path, dest: &Path) -> Vec<std::ffi::OsString> {
+    let script = concat!(
+        "\"$2\" -rf -- \"$1\" || { chmod -R u+rwX -- \"$1\" 2>/dev/null; ",
+        "\"$2\" -rf -- \"$1\"; }"
+    );
+    vec![
+        "-c".into(),
+        script.into(),
+        "dene-reap".into(),
+        dest.as_os_str().to_owned(),
+        rm_bin.as_os_str().to_owned(),
+    ]
+}
+
+/// Synchronous reaper with the same retry semantics (fallback paths).
+#[cfg(unix)]
+pub(super) fn reap_sync(dest: &Path) {
+    use std::process::{Command, Stdio};
+    let _ = Command::new("/bin/sh")
+        .args(reap_args(Path::new("/bin/rm"), dest))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 /// Move a finished sandbox into `$TMPDIR/dene_trash` and reap it in
 /// a detached `rm -rf`. Returns false (caller deletes synchronously)
 /// when the path is not a real directory or the move/spawn fails.
@@ -75,17 +108,20 @@ pub(super) fn detach_cleanup_with(path: &Path, trash: &Path, rm_bin: &Path) -> b
     if fs::rename(path, &dest).is_err() {
         return false;
     }
-    let spawned = Command::new(rm_bin)
-        .arg("-rf")
-        .arg("--")
-        .arg(&dest)
+    // A missing reaper binary means the shell would fail silently:
+    // delete synchronously instead of leaving the entry in the trash.
+    if !rm_bin.exists() {
+        remove_tree_fast(&dest);
+        return true;
+    }
+    // Detached: a spawn failure only leaves the entry for the stale
+    // sweep (which reaps anything older than an hour).
+    let _ = Command::new("/bin/sh")
+        .args(reap_args(rm_bin, &dest))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
-    if spawned.is_err() {
-        remove_tree_fast(&dest);
-    }
     true
 }
 
@@ -142,10 +178,8 @@ pub(super) fn sweep_stale_trash(trash: &Path, rm_bin: &Path) {
             .and_then(|md| md.modified().ok())
             .is_some_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 3600));
         if stale {
-            let _ = std::process::Command::new(rm_bin)
-                .arg("-rf")
-                .arg("--")
-                .arg(entry.path())
+            let _ = std::process::Command::new("/bin/sh")
+                .args(reap_args(rm_bin, &entry.path()))
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -159,7 +193,15 @@ pub(super) fn sweep_stale_trash(trash: &Path, rm_bin: &Path) {
 /// unlinked, never recursed through; a missing path is ignored.
 pub(crate) fn remove_tree_fast(path: &Path) {
     match fs::symlink_metadata(path) {
-        Ok(md) if md.is_dir() => remove_dir_fast(path),
+        Ok(md) if md.is_dir() => {
+            remove_dir_fast(path);
+            // chmod 000 dirs defeat the unlink walk; reap with the
+            // chmod-and-retry shell so a synchronous teardown cannot
+            // leak the sandbox.
+            if fs::symlink_metadata(path).is_ok() {
+                reap_sync(path);
+            }
+        }
         Ok(_) => {
             let _ = fs::remove_file(path);
         }
@@ -321,5 +363,31 @@ pub(super) fn remove_tree_if_real_dir(path: &Path) {
         fs::symlink_metadata(path).is_ok_and(|md| md.is_dir() && !md.file_type().is_symlink());
     if real {
         remove_tree_fast(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_sync_removes_unreadable_tree() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("dene-reap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sub/deep")).unwrap();
+        fs::write(root.join("sub/deep/f.txt"), "x").unwrap();
+        fs::set_permissions(root.join("sub/deep"), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(root.join("sub"), fs::Permissions::from_mode(0o000)).unwrap();
+        // Both the blocking reaper and the fast path must cope.
+        reap_sync(&root);
+        assert!(!root.exists(), "reap must remove chmod-000 trees");
+        fs::create_dir_all(root.join("sub/deep")).unwrap();
+        fs::write(root.join("sub/deep/f.txt"), "x").unwrap();
+        fs::set_permissions(root.join("sub/deep"), fs::Permissions::from_mode(0o000)).unwrap();
+        remove_tree_fast(&root);
+        assert!(!root.exists(), "fast removal retries through the reaper");
+        let _ = fs::remove_dir_all(&root);
     }
 }
