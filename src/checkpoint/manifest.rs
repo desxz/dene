@@ -766,6 +766,18 @@ pub(super) fn place_resolved(
     rel: &Path,
     created_dirs: &mut std::collections::HashSet<PathBuf>,
 ) -> Result<(), String> {
+    crate::diff_engine::prepare_parent(&workspace.join(rel), created_dirs)?;
+    place_resolved_ready(files, root, workspace, rel)
+}
+
+/// `place_resolved` without parent preparation (parallel placement
+/// pre-creates parents).
+fn place_resolved_ready(
+    files: &ResolvedFiles,
+    root: &Path,
+    workspace: &Path,
+    rel: &Path,
+) -> Result<(), String> {
     use crate::diff_engine::EntryKind;
     let entry = &files[rel];
     match &entry.entry {
@@ -780,7 +792,7 @@ pub(super) fn place_resolved(
                     rel.display()
                 ));
             }
-            crate::diff_engine::place_entry_from(&blob, workspace, rel, created_dirs)?;
+            crate::diff_engine::place_entry_from(&blob, workspace, rel)?;
             // Blobs are stored read-only; the restored file takes
             // the mode recorded at capture time.
             #[cfg(unix)]
@@ -790,20 +802,16 @@ pub(super) fn place_resolved(
             }
             Ok(())
         }
-        EntryKind::Symlink(target) => crate::diff_engine::place_special_entry(
-            workspace,
-            rel,
-            created_dirs,
-            "create symlink",
-            &|tmp| symlink_at(target, tmp),
-        ),
-        EntryKind::Fifo { mode } => crate::diff_engine::place_special_entry(
-            workspace,
-            rel,
-            created_dirs,
-            "create fifo",
-            &|tmp| make_fifo_at(tmp, *mode),
-        ),
+        EntryKind::Symlink(target) => {
+            crate::diff_engine::place_special_entry(workspace, rel, "create symlink", &|tmp| {
+                symlink_at(target, tmp)
+            })
+        }
+        EntryKind::Fifo { mode } => {
+            crate::diff_engine::place_special_entry(workspace, rel, "create fifo", &|tmp| {
+                make_fifo_at(tmp, *mode)
+            })
+        }
     }
 }
 
@@ -897,36 +905,20 @@ pub(super) fn apply_resolved(
     workspace: &Path,
     report: &crate::diff_engine::DiffReport,
 ) -> Vec<(PathBuf, String)> {
-    let mut failures = Vec::new();
-    for rel in &report.deleted {
-        let path = workspace.join(rel);
-        let result = if path.is_dir() && !path.is_symlink() {
-            fs::remove_dir_all(&path)
-        } else {
-            fs::remove_file(&path)
-        };
-        if let Err(e) = result
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            failures.push((rel.clone(), format!("cannot delete: {e}")));
-        }
-    }
-    let mut deleted_dirs: Vec<&PathBuf> = report.deleted_dirs.iter().collect();
-    deleted_dirs.sort_by_key(|rel| std::cmp::Reverse(rel.components().count()));
-    for rel in deleted_dirs {
-        let path = workspace.join(rel);
-        if let Err(e) = fs::remove_dir(&path)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            failures.push((rel.clone(), format!("cannot remove directory: {e}")));
-        }
-    }
-    let mut created_dirs = std::collections::HashSet::new();
-    for rel in report.added.iter().chain(&report.modified) {
-        if let Err(e) = place_resolved(files, root, workspace, rel, &mut created_dirs) {
-            failures.push((rel.clone(), e));
-        }
-    }
+    let mut failures =
+        crate::diff_engine::apply_deletions(workspace, &report.deleted, &report.deleted_dirs);
+    let items: Vec<PathBuf> = report
+        .added
+        .iter()
+        .chain(&report.modified)
+        .cloned()
+        .collect();
+    failures.extend(crate::diff_engine::place_parallel(
+        items,
+        workspace,
+        &|rel| rel.as_path(),
+        &|rel| place_resolved_ready(files, root, workspace, rel),
+    ));
     let mut added_dirs: Vec<&PathBuf> = report.added_dirs.iter().collect();
     added_dirs.sort_by_key(|rel| rel.components().count());
     for rel in added_dirs {

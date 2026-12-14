@@ -290,7 +290,7 @@ pub(crate) fn drop_at(root: &Path, workspace: &Path, label: &str) -> Result<(), 
 
 /// Resolve a checkpoint's files to readable paths for display
 /// (blob paths for files, workspace paths otherwise).
-type PathResolver = Box<dyn Fn(&Path) -> PathBuf>;
+type PathResolver = Box<dyn Fn(&Path) -> PathBuf + Sync>;
 
 fn checkpoint_resolver(root: &Path, workspace: &Path, label: &str) -> Result<PathResolver, String> {
     let key = workspace_key(workspace);

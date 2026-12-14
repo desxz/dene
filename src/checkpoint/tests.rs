@@ -1656,3 +1656,26 @@ fn empty_hash_file_entry_uses_workspace_fallback() {
     assert_eq!(fs::read_to_string(ws.join("f.txt")).unwrap(), "payload\n");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn restore_many_changed_files() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-restore300-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    for i in 0..300 {
+        fs::write(ws.join(format!("f{i:03}.txt")), format!("orig-{i:03}\n")).unwrap();
+    }
+    create_at(&root, &ws, "base", "").unwrap();
+    for i in 0..300 {
+        fs::write(ws.join(format!("f{i:03}.txt")), format!("edit-{i:03}\n")).unwrap();
+    }
+    restore_at(&root, &ws, "base", true).unwrap();
+    for i in [0usize, 3, 299] {
+        assert_eq!(
+            fs::read_to_string(ws.join(format!("f{i:03}.txt"))).unwrap(),
+            format!("orig-{i:03}\n")
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}

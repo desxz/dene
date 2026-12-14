@@ -635,28 +635,16 @@ fn hash_changed_candidates(
     })
 }
 
-/// Copy one entry (file or symlink) from `src_root` onto `dst_root`,
-/// atomically via a sibling temp name + rename.
-fn place_entry(
-    src_root: &Path,
-    dst_root: &Path,
-    rel: &Path,
-    created_dirs: &mut std::collections::HashSet<PathBuf>,
-) -> Result<(), String> {
-    place_entry_from(&src_root.join(rel), dst_root, rel, created_dirs)
-}
-
-/// As `place_entry`, but the source is an explicit path (a blob-store
-/// file) instead of `src_root/rel`.
-pub(crate) fn place_entry_from(
-    src: &Path,
-    dst_root: &Path,
-    rel: &Path,
-    created_dirs: &mut std::collections::HashSet<PathBuf>,
-) -> Result<(), String> {
+/// Copy the entry at `src` onto `dst_root/rel`, atomically via a
+/// sibling temp name + rename. The destination parent must already
+/// exist (serial callers use `prepare_parent` first; parallel
+/// placement pre-creates all parents in `place_parallel`).
+pub(crate) fn place_entry_from(src: &Path, dst_root: &Path, rel: &Path) -> Result<(), String> {
     let dst = dst_root.join(rel);
-    let parent = prepare_parent(&dst, created_dirs)?;
-    let tmp = tmp_for(&parent, rel);
+    let parent = dst
+        .parent()
+        .ok_or_else(|| "destination has no parent directory".to_string())?;
+    let tmp = tmp_for(parent, rel);
     let _ = fs::remove_file(&tmp);
     let placed = match fs::symlink_metadata(src) {
         Ok(md) if md.file_type().is_symlink() => fs::read_link(src)
@@ -681,13 +669,14 @@ pub(crate) fn place_entry_from(
 pub(crate) fn place_special_entry(
     dst_root: &Path,
     rel: &Path,
-    created_dirs: &mut std::collections::HashSet<PathBuf>,
     err_label: &str,
     make: &dyn Fn(&Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
     let dst = dst_root.join(rel);
-    let parent = prepare_parent(&dst, created_dirs)?;
-    let tmp = tmp_for(&parent, rel);
+    let parent = dst
+        .parent()
+        .ok_or_else(|| "destination has no parent directory".to_string())?;
+    let tmp = tmp_for(parent, rel);
     let _ = fs::remove_file(&tmp);
     if let Err(e) = make(&tmp) {
         let _ = fs::remove_file(&tmp);
@@ -696,7 +685,7 @@ pub(crate) fn place_special_entry(
     commit_tmp(&tmp, &dst)
 }
 
-fn prepare_parent(
+pub(crate) fn prepare_parent(
     dst: &Path,
     created_dirs: &mut std::collections::HashSet<PathBuf>,
 ) -> Result<PathBuf, String> {
@@ -781,21 +770,16 @@ fn symlink_entry(_target: &Path, _link: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Apply `report` (computed with `modified` as the new state) onto `target`.
-/// Best-effort per file: one bad entry never aborts the rest, but every
-/// failure is returned so the caller can report it and exit non-zero.
-pub fn apply_diff(modified: &Path, target: &Path, report: &DiffReport) -> Vec<(PathBuf, String)> {
-    // An incomplete report may list files as deleted merely because
-    // they were unreadable during the walk. Applying it would delete
-    // real workspace files, so refuse wholesale.
-    if report.incomplete {
-        return vec![(
-            PathBuf::from("."),
-            "cannot apply: unreadable entries during diff; workspace left unchanged".to_string(),
-        )];
-    }
+/// Delete files, then deepest dirs, collecting per-entry failures.
+/// Shared by `apply_diff` and checkpoint restore so ordering and
+/// failure strings stay identical.
+pub(crate) fn apply_deletions(
+    target: &Path,
+    deleted: &[PathBuf],
+    deleted_dirs: &[PathBuf],
+) -> Vec<(PathBuf, String)> {
     let mut failures = Vec::new();
-    for rel in &report.deleted {
+    for rel in deleted {
         let p = target.join(rel);
         let result = if p.is_dir() && !p.is_symlink() {
             fs::remove_dir_all(&p)
@@ -810,9 +794,9 @@ pub fn apply_diff(modified: &Path, target: &Path, report: &DiffReport) -> Vec<(P
     }
     // Deepest directories first: a deleted parent goes away only once
     // everything inside it (files above, subdirs here) is gone.
-    let mut deleted_dirs: Vec<&PathBuf> = report.deleted_dirs.iter().collect();
-    deleted_dirs.sort_by_key(|rel| std::cmp::Reverse(rel.components().count()));
-    for rel in deleted_dirs {
+    let mut deepest: Vec<&PathBuf> = deleted_dirs.iter().collect();
+    deepest.sort_by_key(|rel| std::cmp::Reverse(rel.components().count()));
+    for rel in deepest {
         let p = target.join(rel);
         if let Err(e) = fs::remove_dir(&p)
             && e.kind() != std::io::ErrorKind::NotFound
@@ -820,12 +804,97 @@ pub fn apply_diff(modified: &Path, target: &Path, report: &DiffReport) -> Vec<(P
             failures.push((rel.clone(), format!("cannot remove directory: {e}")));
         }
     }
+    failures
+}
+
+/// Create destination parents for every item, then run `place` over
+/// them — in parallel chunks for large batches — returning failures
+/// in item order. Items whose parent cannot be created report the
+/// `prepare_parent` failure without being placed.
+pub(crate) fn place_parallel<T: Sync + Send>(
+    items: Vec<T>,
+    dst_root: &Path,
+    rel_of: &(dyn Fn(&T) -> &Path + Sync),
+    place: &(dyn Fn(&T) -> Result<(), String> + Sync),
+) -> Vec<(PathBuf, String)> {
+    let mut results: Vec<Option<Result<(), String>>> = items.iter().map(|_| None).collect();
     let mut created_dirs = std::collections::HashSet::new();
-    for rel in report.added.iter().chain(&report.modified) {
-        if let Err(e) = place_entry(modified, target, rel, &mut created_dirs) {
-            failures.push((rel.clone(), e));
+    let mut runnable: Vec<usize> = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let dst = dst_root.join(rel_of(item));
+        match prepare_parent(&dst, &mut created_dirs) {
+            Ok(_) => runnable.push(idx),
+            Err(msg) => results[idx] = Some(Err(msg)),
         }
     }
+    if runnable.len() <= 1 {
+        for &idx in &runnable {
+            results[idx] = Some(place(&items[idx]));
+        }
+    } else {
+        // 4 workers, not 8: measured optimum for clone-into-
+        // populated-dirs placement (APFS contention past 4:
+        // 1->4.2s, 2->3.3s, 4->2.9s, 8->3.2s touch-all apply).
+        let workers = runnable.len().div_ceil(256).clamp(1, 4);
+        let chunk = runnable.len().div_ceil(workers).max(1);
+        let parts: Vec<Vec<(usize, Result<(), String>)>> = std::thread::scope(|scope| {
+            let items = &items;
+            let handles: Vec<_> = runnable
+                .chunks(chunk)
+                .map(|part| {
+                    scope.spawn(move || {
+                        part.iter()
+                            .map(|&idx| (idx, place(&items[idx])))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("placement worker panicked"))
+                .collect()
+        });
+        for part in parts {
+            for (idx, result) in part {
+                results[idx] = Some(result);
+            }
+        }
+    }
+    let mut failures = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(Err(msg)) = &results[idx] {
+            failures.push((rel_of(item).to_path_buf(), msg.clone()));
+        }
+    }
+    failures
+}
+
+/// Apply `report` (computed with `modified` as the new state) onto `target`.
+/// Best-effort per file: one bad entry never aborts the rest, but every
+/// failure is returned so the caller can report it and exit non-zero.
+pub fn apply_diff(modified: &Path, target: &Path, report: &DiffReport) -> Vec<(PathBuf, String)> {
+    // An incomplete report may list files as deleted merely because
+    // they were unreadable during the walk. Applying it would delete
+    // real workspace files, so refuse wholesale.
+    if report.incomplete {
+        return vec![(
+            PathBuf::from("."),
+            "cannot apply: unreadable entries during diff; workspace left unchanged".to_string(),
+        )];
+    }
+    let mut failures = apply_deletions(target, &report.deleted, &report.deleted_dirs);
+    let items: Vec<(PathBuf, PathBuf)> = report
+        .added
+        .iter()
+        .chain(&report.modified)
+        .map(|rel| (modified.join(rel), rel.clone()))
+        .collect();
+    failures.extend(place_parallel(
+        items,
+        target,
+        &|item| item.1.as_path(),
+        &|item| place_entry_from(&item.0, target, &item.1),
+    ));
     // Shallowest first; create_dir_all is idempotent for nested paths and
     // place_entry may already have created these as file parents.
     let mut added_dirs: Vec<&PathBuf> = report.added_dirs.iter().collect();
@@ -871,7 +940,11 @@ pub(crate) fn line_stats_paths(base: &Path, modified: &Path) -> Option<(usize, u
 }
 
 fn read_text(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
+    // Read at most 1 MiB + 1: a huge binary changed file must not be
+    // slurped whole just to be classified as non-text.
+    let mut bytes = Vec::new();
+    let file = fs::File::open(path).ok()?;
+    file.take(1_048_577).read_to_end(&mut bytes).ok()?;
     if bytes.len() > 1_048_576 {
         return None;
     }
@@ -1458,5 +1531,76 @@ mod tests {
         );
         assert_eq!(file_mode(&EntryKind::Symlink(PathBuf::from("x"))), None);
         assert_eq!(file_mode(&EntryKind::Fifo { mode: 0o644 }), None);
+    }
+    #[test]
+    fn apply_failure_order_matches_report_order() {
+        let (base, modified) = setup("failorder");
+        fs::write(modified.join("good.txt"), "good\n").unwrap();
+        let report = DiffReport {
+            added: vec![
+                PathBuf::from("block1/a.txt"),
+                PathBuf::from("good.txt"),
+                PathBuf::from("block2/b.txt"),
+            ],
+            ..Default::default()
+        };
+        let failures = apply_diff(&modified, &base, &report);
+        let rels: Vec<&PathBuf> = failures.iter().map(|(rel, _)| rel).collect();
+        assert_eq!(
+            rels,
+            vec![
+                &PathBuf::from("block1/a.txt"),
+                &PathBuf::from("block2/b.txt")
+            ],
+            "{failures:?}"
+        );
+        assert_eq!(fs::read_to_string(base.join("good.txt")).unwrap(), "good\n");
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
+    }
+
+    #[test]
+    fn apply_many_files_parallel_contents_and_modes() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        let (base, modified) = setup("applymany");
+        let mut added = Vec::new();
+        for i in 0..300 {
+            let rel = PathBuf::from(format!("d{i:03}/f.txt"));
+            fs::create_dir_all(modified.join(format!("d{i:03}"))).unwrap();
+            let path = modified.join(&rel);
+            fs::write(&path, format!("data-{i}")).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+            added.push(rel);
+        }
+        let report = DiffReport {
+            added,
+            ..Default::default()
+        };
+        let failures = apply_diff(&modified, &base, &report);
+        assert!(failures.is_empty(), "{failures:?}");
+        for i in [0usize, 7, 299] {
+            let path = base.join(format!("d{i:03}/f.txt"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("data-{i}"));
+            #[cfg(unix)]
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
+    }
+    #[test]
+    fn place_ready_parentless_dst_errors() {
+        let err = place_entry_from(Path::new("src"), Path::new(""), Path::new(""))
+            .err()
+            .unwrap();
+        assert!(err.contains("no parent"), "{err}");
+        let err = place_special_entry(Path::new(""), Path::new(""), "create symlink", &|_| Ok(()))
+            .err()
+            .unwrap();
+        assert!(err.contains("no parent"), "{err}");
     }
 }

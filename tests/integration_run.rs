@@ -876,3 +876,33 @@ fn timeout_kills_child_ignoring_sigterm() {
         start.elapsed()
     );
 }
+
+#[test]
+fn apply_many_new_files_prints_full_change_list() {
+    let p = Proj::new("many-apply");
+    p.write("seed.txt", "seed\n");
+    let out = p.dene(
+        &[
+            "run",
+            "--apply",
+            "--no-retain",
+            "--",
+            "sh",
+            "-c",
+            "for i in $(seq 1 300); do echo x > new$i.txt; done",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let text = combined(&out);
+    let added_lines: Vec<&str> = text.lines().filter(|l| l.contains("  A  new")).collect();
+    assert_eq!(
+        added_lines.len(),
+        300,
+        "change list: {}",
+        &text[..text.len().min(2000)]
+    );
+    assert!(text.contains("A  new1.txt"), "{text}");
+    assert!(text.contains("A  new300.txt"), "{text}");
+    assert_eq!(p.read("new300.txt").as_deref(), Some("x\n"));
+}
