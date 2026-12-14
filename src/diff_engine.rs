@@ -134,6 +134,14 @@ pub(crate) fn file_entry_of(md: &fs::Metadata) -> EntryKind {
     }
 }
 
+/// Permission bits of a file entry, `None` for other kinds.
+pub(crate) fn file_mode(entry: &EntryKind) -> Option<u32> {
+    match entry {
+        EntryKind::File { mode, .. } => Some(*mode),
+        _ => None,
+    }
+}
+
 pub(crate) fn collect(root: &Path, excludes: &[PathBuf]) -> Collected {
     collect_impl(root, excludes, false).unwrap_or_default()
 }
@@ -1434,5 +1442,21 @@ mod tests {
         assert_eq!(report.modified, expected);
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&modified);
+    }
+    #[test]
+    fn file_mode_extracts_only_files() {
+        assert_eq!(
+            file_mode(&EntryKind::File {
+                len: 1,
+                mtime: None,
+                mode: 0o640,
+                ctime: None,
+                ino: 0,
+                dev: 0,
+            }),
+            Some(0o640)
+        );
+        assert_eq!(file_mode(&EntryKind::Symlink(PathBuf::from("x"))), None);
+        assert_eq!(file_mode(&EntryKind::Fifo { mode: 0o644 }), None);
     }
 }

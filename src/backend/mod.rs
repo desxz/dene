@@ -598,6 +598,9 @@ struct SnapshotPlan {
     /// does not re-walk the workspace after the command.
     index_files: std::collections::BTreeMap<PathBuf, crate::diff_engine::EntryKind>,
     index_dirs: std::collections::BTreeMap<PathBuf, u32>,
+    /// The target (and its parent) sit outside the source tree, so
+    /// one kernel tree-clone plus fixups can build the sandbox.
+    whole_clone_ok: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -627,6 +630,7 @@ fn plan_snapshot(source: &Path, target: &Path, excludes: &[PathBuf]) -> io::Resu
         hardlink_groups: Vec::new(),
         index_files: std::collections::BTreeMap::new(),
         index_dirs: std::collections::BTreeMap::new(),
+        whole_clone_ok: false,
     };
     let target_abs = absolute_of(target);
     let skip_dir_abs = target.parent().map(absolute_of);
@@ -641,19 +645,23 @@ fn plan_snapshot(source: &Path, target: &Path, excludes: &[PathBuf]) -> io::Resu
         &mut plan,
         &mut skip_groups,
     )?;
-    if let Ok(rel) = target_abs.strip_prefix(&source_abs)
-        && !rel.as_os_str().is_empty()
-    {
+    let target_rel = target_abs
+        .strip_prefix(&source_abs)
+        .ok()
+        .filter(|rel| !rel.as_os_str().is_empty());
+    if let Some(rel) = &target_rel {
         plan.skip.insert(rel.to_path_buf());
         mark_descend(&mut plan, rel);
     }
-    if let Some(dir) = &skip_dir_abs
-        && let Ok(rel) = dir.strip_prefix(&source_abs)
-        && !rel.as_os_str().is_empty()
-    {
+    let skip_rel = skip_dir_abs
+        .as_ref()
+        .and_then(|dir| dir.strip_prefix(&source_abs).ok())
+        .filter(|rel| !rel.as_os_str().is_empty());
+    if let Some(rel) = &skip_rel {
         plan.skip.insert(rel.to_path_buf());
         mark_descend(&mut plan, rel);
     }
+    plan.whole_clone_ok = target_rel.is_none() && skip_rel.is_none();
     plan.hardlink_groups = skip_groups
         .into_values()
         .filter(|group| group.len() > 1)
@@ -749,9 +757,18 @@ fn plan_walk(
 
 #[cfg(target_os = "macos")]
 fn execute_plan(source: &Path, target: &Path, plan: &SnapshotPlan) -> io::Result<()> {
+    if plan.whole_clone_ok {
+        return execute_plan_whole(source, target, plan);
+    }
     exec_contents(source, source, target, Path::new(""), plan)?;
-    // Whole-subtree clones copied escaping symlinks verbatim;
-    // neutralize them now (per-entry copies get the same fix).
+    apply_plan_fixups(target, plan)
+}
+
+/// Post-clone fixups shared by both exec paths: neutralize escaping
+/// symlinks the clone copied verbatim, and restore hardlink sharing
+/// (clonefile gives every name its own inode).
+#[cfg(target_os = "macos")]
+fn apply_plan_fixups(target: &Path, plan: &SnapshotPlan) -> io::Result<()> {
     let blocked = target.join(BLOCKED_SYMLINK_TARGET);
     for rel in &plan.escaping {
         let dst = target.join(rel);
@@ -759,8 +776,6 @@ fn execute_plan(source: &Path, target: &Path, plan: &SnapshotPlan) -> io::Result
         warn_blocked_symlink_once();
         std::os::unix::fs::symlink(&blocked, &dst)?;
     }
-    // clonefile gives every hardlink name its own inode; relink each
-    // group onto its first name so in-sandbox edits stay shared.
     for group in &plan.hardlink_groups {
         let anchor = target.join(&group[0]);
         for rel in &group[1..] {
@@ -772,6 +787,65 @@ fn execute_plan(source: &Path, target: &Path, plan: &SnapshotPlan) -> io::Result
     Ok(())
 }
 
+/// Remove a cloned entry (dir tree or single entry) from a sandbox
+/// being built by whole-tree clone.
+#[cfg(target_os = "macos")]
+fn remove_cloned(path: &Path) -> io::Result<()> {
+    let md = fs::symlink_metadata(path)?;
+    if md.is_dir() && !md.file_type().is_symlink() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+/// Fastest sandbox construction: ONE kernel tree-clone of the whole
+/// source (a wide root directory included — per-file clones into a
+/// single directory contend and cost ~7x more), then fixups:
+/// skipped sockets/devices are removed, excluded entries are
+/// replaced with symlinks to the source, and the shared post-clone
+/// fixups run. Any failure removes the partial clone and the
+/// caller falls back to the legacy copy.
+#[cfg(target_os = "macos")]
+fn execute_plan_whole(source: &Path, target: &Path, plan: &SnapshotPlan) -> io::Result<()> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = target
+        .parent()
+        .unwrap_or(target)
+        .join(format!(".dene-clone-{}-{nanos}", std::process::id()));
+    let build = |tmp: &Path| -> io::Result<()> {
+        macos_apfs::clone_file(source, tmp)?;
+        for rel in &plan.skip {
+            remove_cloned(&tmp.join(rel))?;
+        }
+        for rel in &plan.excluded {
+            let dst = tmp.join(rel);
+            remove_cloned(&dst)?;
+            std::os::unix::fs::symlink(source.join(rel), &dst)?;
+        }
+        apply_plan_fixups(tmp, plan)?;
+        fs::rename(tmp, target)
+    };
+    let result = build(&tmp);
+    if result.is_err() {
+        remove_tree_fast(&tmp);
+    }
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn plan_file_perms(plan: &SnapshotPlan, rel: &Path) -> Option<fs::Permissions> {
+    use std::os::unix::fs::PermissionsExt as _;
+    // One line: chained-call continuation lines evade llvm-cov's
+    // mapping when the closure only runs for indexed files.
+    #[rustfmt::skip]
+    let perms = plan.index_files.get(rel).and_then(crate::diff_engine::file_mode).map(fs::Permissions::from_mode);
+    perms
+}
+
 #[cfg(target_os = "macos")]
 fn exec_contents(
     src_dir: &Path,
@@ -781,6 +855,10 @@ fn exec_contents(
     plan: &SnapshotPlan,
 ) -> io::Result<()> {
     use std::os::unix::fs::FileTypeExt;
+    // Regular files in descend directories (notably the root, where
+    // no subtree clone applies) are cloned in parallel at the end
+    // with modes from the plan index — no per-file re-stat here.
+    let mut files: Vec<(PathBuf, PathBuf, Option<fs::Permissions>)> = Vec::new();
     for entry in fs::read_dir(src_dir)?.filter_map(|e| e.ok()) {
         let name = entry.file_name();
         let rel = rel_base.join(&name);
@@ -818,12 +896,14 @@ fn exec_contents(
                 .map(|md| fs::set_permissions(&dst, md.permissions()));
             continue;
         }
-        clone_one_file(&src, &dst)?;
-        let _ = entry
-            .metadata()
-            .map(|md| fs::set_permissions(&dst, md.permissions()));
+        // `extend(Option)` form: the is_file()==false edge (a special
+        // file created after the plan scan; plan.skip covers the
+        // rest) must not leave an uncovered brace line behind.
+        let perms = plan_file_perms(plan, &rel);
+        #[rustfmt::skip]
+        files.extend(ft.is_file().then_some((src, dst, perms)));
     }
-    Ok(())
+    clone_files_parallel(&files)
 }
 
 /// Relative paths of excluded entries (first match wins; excluded
@@ -2015,5 +2095,158 @@ mod tests {
             fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
             let _ = fs::remove_dir_all(&root);
         });
+    }
+    #[cfg(unix)]
+    #[test]
+    fn wide_root_snapshot_preserves_modes_and_kinds() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("dene-wide-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let modes = [0o600u32, 0o644, 0o755];
+        for i in 0..300 {
+            let path = src.join(format!("f{i:03}.txt"));
+            fs::write(&path, format!("data-{i}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(modes[i % 3])).unwrap();
+        }
+        std::os::unix::fs::symlink("f000.txt", src.join("link")).unwrap();
+        crate::backend::make_fifo(&src.join("pipe"), 0o666).unwrap();
+        fs::create_dir(src.join("sub")).unwrap();
+        fs::write(src.join("sub/inner.txt"), "inner").unwrap();
+        let dst = root.join("dst");
+        let _handle = create_snapshot_inner(&src, &dst, &[], false).unwrap();
+        for i in [0usize, 1, 2, 299] {
+            let path = dst.join(format!("f{i:03}.txt"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("data-{i}"));
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                modes[i % 3],
+                "mode preserved for {path:?}"
+            );
+        }
+        assert_eq!(
+            fs::read_link(dst.join("link")).unwrap(),
+            PathBuf::from("f000.txt")
+        );
+        assert!(
+            fs::symlink_metadata(dst.join("pipe"))
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+        assert_eq!(
+            fs::read_to_string(dst.join("sub/inner.txt")).unwrap(),
+            "inner"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn whole_clone_removes_sockets_and_replaces_excluded_file() {
+        let root = std::env::temp_dir().join(format!("dene-whole-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("f.txt"), "data").unwrap();
+        fs::write(src.join("skip.txt"), "skip").unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(src.join("sock")).unwrap();
+        let dst = root.join("dst");
+        let _handle =
+            create_snapshot_inner(&src, &dst, &[PathBuf::from("skip.txt")], false).unwrap();
+        assert_eq!(fs::read_to_string(dst.join("f.txt")).unwrap(), "data");
+        assert!(
+            fs::symlink_metadata(dst.join("sock")).is_err(),
+            "cloned socket must be removed from the sandbox"
+        );
+        assert_eq!(
+            fs::read_link(dst.join("skip.txt")).unwrap(),
+            src.join("skip.txt"),
+            "excluded file becomes a symlink to the source"
+        );
+        drop(_listener);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whole_clone_fixup_failure_falls_back_to_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        (!running_as_root()).then(|| {
+            let root = std::env::temp_dir().join(format!("dene-whole-ro-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let src = root.join("src");
+            let ro = src.join("ro");
+            fs::create_dir_all(&ro).unwrap();
+            fs::write(src.join("normal.txt"), "ok").unwrap();
+            fs::write(ro.join("inner.txt"), "inner").unwrap();
+            fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+            let dst = root.join("dst");
+            // Whole-clone would have to delete the cloned ro/ tree
+            // inside a read-only parent chain; that fixup fails and
+            // the legacy copy must produce the correct sandbox.
+            let _handle = create_snapshot_inner(&src, &dst, &[PathBuf::from("ro")], false).unwrap();
+            assert_eq!(fs::read_to_string(dst.join("normal.txt")).unwrap(), "ok");
+            assert_eq!(fs::read_link(dst.join("ro")).unwrap(), src.join("ro"));
+            fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_dir_all(&root);
+        });
+    }
+    #[cfg(unix)]
+    #[test]
+    fn descend_exec_path_handles_kinds_when_target_inside_source() {
+        use std::os::unix::fs::FileTypeExt;
+        let root = std::env::temp_dir().join(format!("dene-descend-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        fs::create_dir_all(src.join("sub/nested")).unwrap();
+        fs::create_dir_all(src.join("cache")).unwrap();
+        fs::write(src.join("f.txt"), "root-file").unwrap();
+        fs::write(src.join("sub/inner.txt"), "inner").unwrap();
+        fs::write(src.join("sub/skipme.txt"), "skip").unwrap();
+        fs::write(src.join("sub/nested/deep.txt"), "deep").unwrap();
+        fs::write(src.join("cache/x.txt"), "cached").unwrap();
+        std::os::unix::fs::symlink("f.txt", src.join("link")).unwrap();
+        make_fifo(&src.join("pipe"), 0o666).unwrap();
+        // Target inside the source: whole-tree clone is impossible
+        // (it would clone the sandbox into itself), so execution
+        // takes the descend path through exec_contents.
+        let dst = src.join("sandbox");
+        let _handle = create_snapshot_inner(
+            &src,
+            &dst,
+            &[PathBuf::from("cache"), PathBuf::from("sub/skipme.txt")],
+            false,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(dst.join("f.txt")).unwrap(), "root-file");
+        assert_eq!(
+            fs::read_to_string(dst.join("sub/inner.txt")).unwrap(),
+            "inner"
+        );
+        assert_eq!(
+            fs::read_to_string(dst.join("sub/nested/deep.txt")).unwrap(),
+            "deep"
+        );
+        assert_eq!(fs::read_link(dst.join("cache")).unwrap(), src.join("cache"));
+        assert_eq!(
+            fs::read_link(dst.join("sub/skipme.txt")).unwrap(),
+            src.join("sub/skipme.txt")
+        );
+        assert_eq!(
+            fs::read_link(dst.join("link")).unwrap(),
+            PathBuf::from("f.txt")
+        );
+        assert!(
+            fs::symlink_metadata(dst.join("pipe"))
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+        assert!(
+            fs::symlink_metadata(dst.join("sandbox")).is_err(),
+            "target inside source must be skipped, not cloned recursively"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

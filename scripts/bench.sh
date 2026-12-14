@@ -27,7 +27,7 @@ CEILINGS = {
     "hammer_per_run_s": 0.20,
     # Audit scenarios (2026-12-14): ceilings start at the measured
     # baseline and tighten as the fix tasks land.
-    "run_wide_s": 2.10,
+    "run_wide_s": 0.60,
     "run_touch_all_s": 5.40,
     "checkpoint_large_edit_s": 0.40,
     "turn_steady_s": 0.23,

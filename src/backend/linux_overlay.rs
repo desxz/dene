@@ -49,10 +49,17 @@ fn unsupported(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, message.to_string())
 }
 
+fn mountinfo_contains(info: &str, mountpoint: &str) -> bool {
+    // Field 5 (index 4) is the mountpoint; exact match avoids false
+    // positives from paths that merely contain the needle.
+    info.lines()
+        .any(|line| line.split_whitespace().nth(4) == Some(mountpoint))
+}
+
 fn is_mounted(mountpoint: &Path) -> bool {
     let needle = mountpoint.display().to_string();
     fs::read_to_string("/proc/self/mountinfo")
-        .map(|info| info.contains(&needle))
+        .map(|info| mountinfo_contains(&info, &needle))
         .unwrap_or(false)
 }
 
@@ -87,6 +94,11 @@ pub fn try_mount(
             fs::create_dir_all(mountpoint)?;
         }
         Err(e) => return Err(e),
+    }
+    // Lower layers must exist even when no excluded links were
+    // built into them (the caller only creates parents of links).
+    for dir in lower_dirs {
+        fs::create_dir_all(dir)?;
     }
     fs::create_dir_all(upper)?;
     fs::create_dir_all(work)?;
@@ -173,6 +185,15 @@ mod tests {
             Path::new("/tmp/ok"),
             Path::new("/tmp/bad\npath")
         ]));
+    }
+
+    #[test]
+    fn mountinfo_matches_exact_mountpoint_field() {
+        let info = "36 35 98:0 / /mnt/slhower rw\n37 36 0:32 / /mnt/slhower/sub rw\n";
+        assert!(mountinfo_contains(info, "/mnt/slhower"));
+        assert!(!mountinfo_contains(info, "/mnt/slhowe"));
+        assert!(!mountinfo_contains(info, "/mnt"));
+        assert!(!mountinfo_contains("", "/mnt/slhower"));
     }
 
     #[test]

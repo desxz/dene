@@ -99,7 +99,13 @@ pub fn run(args: RunArgs) -> i32 {
             format!("sandbox integrity check failed: {e}"),
         );
     }
-    let report = diff_report(&mut handle, &source, &diff_excludes);
+    // The failure paths below never read the report (JSON mode
+    // does), so skip the sandbox walk when it cannot be used.
+    let report = if code != 0 && !args.json {
+        crate::diff_engine::DiffReport::default()
+    } else {
+        diff_report(&mut handle, &source, &diff_excludes)
+    };
     if report.incomplete && !args.json {
         eprintln!("dene: warning: some sandbox entries could not be read; refusing to apply");
     }
