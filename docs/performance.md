@@ -19,11 +19,17 @@ scripts/bench.sh --check  # fail on a regression past the ceilings
 | First checkpoint (10k unique files) | 1.13 s |
 | Warm checkpoint (one file changed) | 0.05 s |
 | `hammer` per run (4 workers, `true`) | 0.10 s |
+| `dene run` on a wide tree (10k files in 1 dir) | 1.80 s |
+| `dene run --apply` touching all 10k files | 4.58 s |
+| Turn checkpoint, 4 KB edit in a 300 MB file | 1.78 s |
+| Hook turn checkpoint in steady state (pruning) | 0.19 s |
 | Store manifests after 20+ checkpoints | 1.67 MB |
 | Blob contents (logical) | 1.85 MB |
 
 Ceilings used by `--check`: run/apply 0.60 s, no-change 0.50 s, first
-checkpoint 2.00 s, warm checkpoint 0.20 s, hammer 0.20 s per run.
+checkpoint 2.00 s, warm checkpoint 0.20 s, hammer 0.20 s per run, plus
+the audit scenarios above (wide 2.10 s, touch-all 5.40 s, large-edit
+2.10 s, turn-steady 0.23 s; baselines from the 2026-12-14 audit).
 
 ## History
 

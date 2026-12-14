@@ -25,6 +25,12 @@ CEILINGS = {
     "checkpoint_first_s": 2.00,
     "checkpoint_warm_s": 0.20,
     "hammer_per_run_s": 0.20,
+    # Audit scenarios (2026-12-14): ceilings start at the measured
+    # baseline and tighten as the fix tasks land.
+    "run_wide_s": 2.10,
+    "run_touch_all_s": 5.40,
+    "checkpoint_large_edit_s": 2.10,
+    "turn_steady_s": 0.23,
 }
 
 
@@ -129,6 +135,67 @@ def main():
         subprocess.run([DENE, "hammer", "-n", str(n), "-j", "4", "--", "true"],
                        cwd=ws, env=env, check=True, capture_output=True)
         results["hammer_per_run_s"] = (time.perf_counter() - start) / n
+
+        # Wide tree: every file sits in the workspace root, so no
+        # subdirectory can be kernel-cloned as one subtree.
+        ws_wide = os.path.join(base, "ws_wide")
+        os.makedirs(ws_wide)
+        for i in range(args.files):
+            with open(os.path.join(ws_wide, f"f{i:05d}.txt"), "w") as fh:
+                fh.write("x" * 200)
+        results["run_wide_s"], _ = timed(
+            [DENE, "run", "--no-retain", "--", "true"], ws_wide, env)
+
+        # Touch-all apply: the mutator appends one byte to every file,
+        # so diff, retention (off), line stats, and apply all see the
+        # full tree changed. The mutator runs in-process (no per-file
+        # process spawns polluting the measurement).
+        mutator = ("import os\nfor dp,_,ns in os.walk('.'):\n"
+                   " for n in ns:\n  open(os.path.join(dp,n),'a').write('a')\n")
+        results["run_touch_all_s"], _ = timed(
+            [DENE, "run", "--apply", "--no-retain", "--", "python3", "-c", mutator],
+            ws, env, reps=2)
+
+        # Large-file turn: one 300 MB file, same-size 4 KB edit. The
+        # fingerprint changes at equal len+mode, forcing hash compares
+        # against the stored blob identity.
+        ws_big = os.path.join(base, "ws_big")
+        os.makedirs(ws_big)
+        chunk = b"denebench" * (1024 * 1024 // 9 + 1)
+        with open(os.path.join(ws_big, "big.bin"), "wb") as fh:
+            for _ in range(300):
+                fh.write(chunk[:1024 * 1024])
+        run_env = env
+        subprocess.run([DENE, "checkpoint", "create", "bigbase"], cwd=ws_big,
+                       env=run_env, check=True, capture_output=True)
+        big_times = []
+        for i in range(2):
+            with open(os.path.join(ws_big, "big.bin"), "r+b") as fh:
+                fh.seek(100 * 1024 * 1024 + i * 4096)
+                fh.write(b"Z" * 4096)
+            start = time.perf_counter()
+            subprocess.run([DENE, "checkpoint", "create", f"bigedit{i}"],
+                           cwd=ws_big, env=run_env, check=True, capture_output=True)
+            big_times.append(time.perf_counter() - start)
+        results["checkpoint_large_edit_s"] = statistics.median(big_times)
+
+        # Turn steady state via the hook protocol: a session checkpoint
+        # plus 25 one-line turns; once the keep-20 prune engages every
+        # turn pays a chain rebase. Median of turns 21-25.
+        def hook(event):
+            payload = json.dumps({"hook_event_name": event,
+                                  "session_id": "bench1", "cwd": ws})
+            subprocess.run([DENE, "hook", "claude"], input=payload, cwd=ws,
+                           env=env, check=True, capture_output=True, text=True)
+        hook("SessionStart")
+        turn_times = []
+        for i in range(25):
+            with open(os.path.join(ws, "pkg000", "f000.txt"), "a") as fh:
+                fh.write(f"turn{i}\n")
+            start = time.perf_counter()
+            hook("UserPromptSubmit")
+            turn_times.append(time.perf_counter() - start)
+        results["turn_steady_s"] = statistics.median(turn_times[20:25])
 
         for key, value in results.items():
             print(f"{key}={value:.3f}" if isinstance(value, float) else f"{key}={value}")
