@@ -960,6 +960,13 @@ fn copy_tree(
     links: &mut std::collections::HashMap<(u64, u64), PathBuf>,
     skip_below: Option<&Path>,
 ) -> io::Result<()> {
+    // One directory level is planned on this thread (hardlink
+    // bookkeeping must stay race-free), then its regular files are
+    // cloned in parallel; subdirectories recurse after the files so
+    // read-only source dirs still receive their contents first.
+    let mut files: Vec<(PathBuf, PathBuf, Option<fs::Permissions>)> = Vec::new();
+    let mut hard_links: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut dirs: Vec<(PathBuf, PathBuf, PathBuf, Option<fs::Permissions>)> = Vec::new();
     for entry in fs::read_dir(src_dir)?.filter_map(|e| e.ok()) {
         let name = entry.file_name();
         let rel = rel_base.join(&name);
@@ -1005,21 +1012,12 @@ fn copy_tree(
         }
         if ft.is_dir() {
             fs::create_dir(&dst)?;
-            copy_tree(
-                src_root,
-                &src,
-                &dst,
-                &rel,
-                matcher,
-                sandbox_root,
-                links,
-                skip_below,
-            )?;
-            // Apply directory permissions AFTER the children are in place:
-            // a read-only source dir must still receive its cloned contents.
-            let _ = entry
-                .metadata()
-                .map(|md| fs::set_permissions(&dst, md.permissions()));
+            dirs.push((
+                src,
+                dst,
+                rel,
+                entry.metadata().ok().map(|md| md.permissions()),
+            ));
             continue;
         }
         #[cfg(unix)]
@@ -1040,26 +1038,76 @@ fn copy_tree(
         // share one in the sandbox too, or in-sandbox edits would
         // silently diverge between the linked names.
         let md = entry.metadata().ok();
-        #[allow(unused_mut)]
-        let mut linked = false;
+        let mut anchor: Option<PathBuf> = None;
         #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt as _;
-        #[cfg(unix)]
-        if let Some(md) = md.as_ref().filter(|md| md.nlink() > 1) {
-            let key = (md.dev(), md.ino());
-            if let Some(first) = links.get(&key).cloned() {
-                fs::hard_link(&first, &dst)?;
-                linked = true;
-            } else {
-                links.insert(key, dst.clone());
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if let Some(md) = md.as_ref().filter(|md| md.nlink() > 1) {
+                let key = (md.dev(), md.ino());
+                match links.get(&key).cloned() {
+                    Some(first) => anchor = Some(first),
+                    None => {
+                        links.insert(key, dst.clone());
+                    }
+                }
             }
         }
-        if !linked {
-            clone_one_file(&src, &dst)?;
+        match anchor {
+            Some(first) => hard_links.push((first, dst)),
+            None => files.push((src, dst, md.map(|md| md.permissions()))),
         }
-        let _ = md
+    }
+    clone_files_parallel(&files)?;
+    for (anchor, dst) in hard_links {
+        fs::hard_link(&anchor, &dst)?;
+    }
+    for (src, dst, rel, perms) in dirs {
+        copy_tree(
+            src_root,
+            &src,
+            &dst,
+            &rel,
+            matcher,
+            sandbox_root,
+            links,
+            skip_below,
+        )?;
+        // Apply directory permissions AFTER the children are in place:
+        // a read-only source dir must still receive its cloned contents.
+        let _ = perms.map(|perms| fs::set_permissions(&dst, perms));
+    }
+    Ok(())
+}
+
+/// Clone regular files of one directory level with up to 8 workers,
+/// then apply their source permissions. `clone_one_file` already
+/// falls back to a byte copy where reflinks are unavailable.
+fn clone_files_parallel(files: &[(PathBuf, PathBuf, Option<fs::Permissions>)]) -> io::Result<()> {
+    fn clone_one(task: &(PathBuf, PathBuf, Option<fs::Permissions>)) -> io::Result<()> {
+        clone_one_file(&task.0, &task.1)?;
+        let _ = task
+            .2
             .as_ref()
-            .map(|md| fs::set_permissions(&dst, md.permissions()));
+            .map(|perms| fs::set_permissions(&task.1, perms.clone()));
+        Ok(())
+    }
+    if files.len() <= 1 {
+        return files.iter().try_for_each(clone_one);
+    }
+    let workers = files.len().div_ceil(256).clamp(1, 8);
+    let chunk = files.len().div_ceil(workers).max(1);
+    let results: Vec<io::Result<()>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = files
+            .chunks(chunk)
+            .map(|part| scope.spawn(move || part.iter().try_for_each(clone_one)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("copy worker panicked"))
+            .collect()
+    });
+    for result in results {
+        result?;
     }
     Ok(())
 }
@@ -1841,5 +1889,37 @@ mod tests {
             drop(base);
             let _ = fs::remove_dir_all(&root);
         });
+    }
+
+    #[test]
+    fn legacy_copy_parallel_large_tree_preserves_contents_and_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("dene-copypar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        for d in 0..4 {
+            let sub = src.join(format!("d{d}"));
+            fs::create_dir_all(&sub).unwrap();
+            for f in 0..100 {
+                let path = sub.join(format!("f{f}.txt"));
+                fs::write(&path, format!("{d}-{f}")).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+            }
+        }
+        let dst = root.join("dst");
+        let _handle = create_snapshot_inner(&src, &dst, &[], true).unwrap();
+        for d in 0..4 {
+            for f in [0usize, 99] {
+                let path = dst.join(format!("d{d}/f{f}.txt"));
+                assert_eq!(fs::read_to_string(&path).unwrap(), format!("{d}-{f}"));
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o640,
+                    "mode preserved for {}",
+                    path.display()
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

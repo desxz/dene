@@ -365,12 +365,16 @@ pub(super) fn capture_entries_parallel(
 ) -> Result<Vec<ManifestEntry>, String> {
     use crate::diff_engine::EntryKind;
     if pending.len() <= 1 {
+        let mut shards = HashSet::new();
         return pending
             .iter()
             .map(|(rel, entry)| {
                 let hash = match entry {
-                    EntryKind::File { .. } => materialize_blob(root, &workspace.join(rel))
-                        .ok_or_else(|| format!("cannot capture {}: unreadable", rel.display()))?,
+                    EntryKind::File { .. } => {
+                        materialize_blob(root, &workspace.join(rel), &mut shards).ok_or_else(
+                            || format!("cannot capture {}: unreadable", rel.display()),
+                        )?
+                    }
                     _ => String::new(),
                 };
                 Ok(entry_to_manifest(rel, entry, &hash))
@@ -384,13 +388,15 @@ pub(super) fn capture_entries_parallel(
             .chunks(chunk)
             .map(|part| {
                 scope.spawn(move || {
+                    let mut shards = HashSet::new();
                     part.iter()
                         .map(|(rel, entry)| {
                             let hash = match entry {
                                 EntryKind::File { .. } => {
-                                    materialize_blob(root, &workspace.join(rel)).ok_or_else(
-                                        || format!("cannot capture {}: unreadable", rel.display()),
-                                    )?
+                                    materialize_blob(root, &workspace.join(rel), &mut shards)
+                                        .ok_or_else(|| {
+                                            format!("cannot capture {}: unreadable", rel.display())
+                                        })?
                                 }
                                 _ => String::new(),
                             };
@@ -558,7 +564,7 @@ pub(super) fn capture_preimage(
         ))
     } else {
         let sf = crate::diff_engine::stat_fields(&md);
-        let hash = materialize_blob(root, &src)
+        let hash = materialize_blob(root, &src, &mut HashSet::new())
             .ok_or_else(|| format!("cannot capture {}: unreadable", rel.display()))?;
         Ok(entry_to_manifest(
             rel,

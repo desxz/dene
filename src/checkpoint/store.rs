@@ -45,26 +45,40 @@ pub(super) fn blob_path(root: &Path, hash: &str) -> PathBuf {
 /// cannot be read or cloned. Blob names are content hashes, so a
 /// direct clone to the final path is atomic: a concurrent writer
 /// surfaces EEXIST, which simply means the blob already exists.
-pub(super) fn materialize_blob(root: &Path, src: &Path) -> Option<String> {
+pub(super) fn materialize_blob(
+    root: &Path,
+    src: &Path,
+    shards: &mut HashSet<PathBuf>,
+) -> Option<String> {
     let hash = crate::sha256::hash_file_hex(src)?;
     let dst = blob_path(root, &hash);
-    let parent = dst.parent()?;
-    fs::create_dir_all(parent).ok()?;
+    ensure_shard(dst.parent()?, shards).ok()?;
     match crate::backend::clone_one_file(src, &dst) {
-        Ok(()) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o444));
-            }
-            Some(hash)
-        }
+        Ok(()) => Some(hash),
+        // Content addresses make concurrent writers harmless: the
+        // blob already exists, and any non-file squatter is refused.
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => fs::symlink_metadata(&dst)
             .ok()
             .filter(|md| md.is_file())
             .map(|_| hash),
         Err(_) => None,
     }
+}
+
+/// Create a blob shard directory at most once per capture worker.
+/// Per-file `create_dir_all` was one syscall in every captured
+/// file's path; a 10k first checkpoint repeats the same 256 shards.
+/// The 0700 store root already protects blobs, so blobs are not
+/// chmodded read-only (another per-file syscall).
+pub(super) fn ensure_shard(parent: &Path, shards: &mut HashSet<PathBuf>) -> std::io::Result<()> {
+    if !shards.insert(parent.to_path_buf()) {
+        return Ok(());
+    }
+    if let Err(e) = fs::create_dir_all(parent) {
+        shards.remove(parent);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Blob files currently in the store (in-flight `.tmp-` clones

@@ -1139,9 +1139,12 @@ fn materialize_blob_collision_and_errors() {
     // with a non-file: never treated as a valid blob.
     let dst = blob_path(&root, &hash);
     fs::create_dir_all(&dst).unwrap();
-    assert_eq!(materialize_blob(&root, &src), None);
+    assert_eq!(materialize_blob(&root, &src, &mut HashSet::new()), None);
     // A missing source cannot be hashed.
-    assert_eq!(materialize_blob(&root, &root.join("missing")), None);
+    assert_eq!(
+        materialize_blob(&root, &root.join("missing"), &mut HashSet::new()),
+        None
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1159,7 +1162,11 @@ fn materialize_blob_clone_failure_is_none() {
         let shard = blob_path(&root, &hash).parent().unwrap().to_path_buf();
         fs::create_dir_all(&shard).unwrap();
         fs::set_permissions(&shard, fs::Permissions::from_mode(0o555)).unwrap();
-        assert_eq!(materialize_blob(&root, &src), None, "clone EACCES -> None");
+        assert_eq!(
+            materialize_blob(&root, &src, &mut HashSet::new()),
+            None,
+            "clone EACCES -> None"
+        );
         fs::set_permissions(&shard, fs::Permissions::from_mode(0o755)).unwrap();
         let _ = fs::remove_dir_all(&root);
     });
@@ -1280,5 +1287,56 @@ fn gc_throttled_at_respects_interval_and_ignores_marker_errors() {
     // No prune to do: no GC, no marker rewrite.
     prune_and_gc(&root, "no-such-workspace", "turn-", 0, "turn");
     assert_eq!(fs::read_to_string(root.join(".gc-ts")).unwrap(), "1700");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn capture_many_same_shard_files_creates_one_blob() {
+    // Identical contents hash to the same shard: the shard cache
+    // and content-address EEXIST path both collapse the work.
+    let root = std::env::temp_dir().join(format!("dene-shard-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let mut pending = Vec::new();
+    for i in 0..300 {
+        let rel = PathBuf::from(format!("f{i}.txt"));
+        fs::write(ws.join(&rel), "same content").unwrap();
+        pending.push((
+            rel,
+            crate::diff_engine::EntryKind::File {
+                len: 12,
+                mtime: None,
+                mode: 0o644,
+                ctime: None,
+                ino: 0,
+                dev: 0,
+            },
+        ));
+    }
+    let entries = capture_entries_parallel(&root, &ws, pending).unwrap();
+    assert_eq!(entries.len(), 300);
+    assert_eq!(blob_files(&root).len(), 1, "one content-addressed blob");
+    assert_eq!(entries[0].hash, entries[299].hash);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ensure_shard_retries_after_failure() {
+    let root = std::env::temp_dir().join(format!("dene-shard2-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let mut cache = HashSet::new();
+    let shard = root.join("ab");
+    ensure_shard(&shard, &mut cache).unwrap();
+    assert!(shard.is_dir());
+    // Cached: no second create even if the path now blocks.
+    fs::remove_dir(&shard).unwrap();
+    fs::write(&shard, "file").unwrap();
+    ensure_shard(&shard, &mut cache).unwrap();
+    // A failed creation is evicted from the cache for a retry.
+    let mut fresh = HashSet::new();
+    assert!(ensure_shard(&shard, &mut fresh).is_err());
+    assert!(fresh.is_empty(), "failed shard not cached");
     let _ = fs::remove_dir_all(&root);
 }
