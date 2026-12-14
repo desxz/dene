@@ -56,6 +56,8 @@ fn craft(root: &Path, ws: &Path, id: &str, label: &str, created: u64, origin: &s
         serde_json::to_string(&meta).unwrap(),
     )
     .unwrap();
+    // Real checkpoints always pair a sidecar with a manifest.
+    write_manifest(root, id, &Manifest::default()).unwrap();
 }
 
 #[test]
@@ -290,6 +292,7 @@ fn delta_capture_restore_and_status() {
     // Simulated run report: mod.txt modified, del.txt deleted,
     // new.txt added — captured while ws still holds pre-state.
     let report = crate::diff_engine::DiffReport {
+        incomplete: false,
         added: vec![PathBuf::from("new.txt")],
         modified: vec![PathBuf::from("mod.txt")],
         deleted: vec![PathBuf::from("del.txt")],
@@ -300,7 +303,7 @@ fn delta_capture_restore_and_status() {
     assert_eq!(meta.origin, "run");
     assert_eq!(meta.added, vec!["new.txt".to_string()]);
     assert_eq!(meta.deleted_dirs, vec!["gone-dir".to_string()]);
-    let pre = delta_map(&root, "dene-9-42-0");
+    let pre = delta_map(&root, "dene-9-42-0").unwrap();
     assert_eq!(
         fs::read_to_string(blob_path(&root, &pre[Path::new("mod.txt")].hash)).unwrap(),
         "v1"
@@ -380,6 +383,7 @@ fn delta_capture_failure_cleans_up() {
     fs::create_dir_all(&ws).unwrap();
     // Report names a file that does not exist in the workspace.
     let report = crate::diff_engine::DiffReport {
+        incomplete: false,
         modified: vec![PathBuf::from("ghost.txt")],
         ..Default::default()
     };
@@ -391,6 +395,7 @@ fn delta_capture_failure_cleans_up() {
     // Duplicate label is rejected before any capture.
     fs::write(ws.join("real.txt"), "x").unwrap();
     let report2 = crate::diff_engine::DiffReport {
+        incomplete: false,
         modified: vec![PathBuf::from("real.txt")],
         ..Default::default()
     };
@@ -417,11 +422,12 @@ fn delta_symlink_lifecycle() {
     fs::write(ws.join("mod.txt"), "v1").unwrap();
     std::os::unix::fs::symlink("mod.txt", ws.join("link.txt")).unwrap();
     let report = crate::diff_engine::DiffReport {
+        incomplete: false,
         modified: vec![PathBuf::from("link.txt")],
         ..Default::default()
     };
     create_run_delta_at(&root, &ws, &report, "run-7", "dene-9-7-0").unwrap();
-    let pre = delta_map(&root, "dene-9-7-0");
+    let pre = delta_map(&root, "dene-9-7-0").unwrap();
     let retained = &pre[Path::new("link.txt")].entry;
     assert!(
         matches!(retained, crate::diff_engine::EntryKind::Symlink(t) if t == Path::new("mod.txt"))
@@ -455,6 +461,7 @@ fn delta_status_broken_symlink_counts_modified() {
     fs::create_dir_all(&ws).unwrap();
     fs::write(ws.join("mod.txt"), "v1").unwrap();
     let report = crate::diff_engine::DiffReport {
+        incomplete: false,
         modified: vec![PathBuf::from("mod.txt")],
         ..Default::default()
     };
@@ -476,6 +483,7 @@ fn restore_delta_error_paths() {
     fs::create_dir_all(ws.join("sub")).unwrap();
     fs::write(ws.join("sub/f.txt"), "v1").unwrap();
     let report = crate::diff_engine::DiffReport {
+        incomplete: false,
         modified: vec![PathBuf::from("sub/f.txt")],
         ..Default::default()
     };
@@ -483,7 +491,7 @@ fn restore_delta_error_paths() {
     // Parent dir replaced by a regular file: copy-back blocked.
     fs::remove_dir_all(ws.join("sub")).unwrap();
     fs::write(ws.join("sub"), "blocker").unwrap();
-    let err = restore_core(&root, &ws, "run-9", true).unwrap_err();
+    let err = restore_core(&root, &ws, "run-9", true).err().unwrap();
     assert!(err.contains("cannot restore"), "{err}");
     // Destination replaced by an empty directory: the atomic
     // place replaces it wholesale.
@@ -493,12 +501,13 @@ fn restore_delta_error_paths() {
     assert_eq!(fs::read_to_string(ws.join("sub/f.txt")).unwrap(), "v1");
     // Deleted-dir recreate blocked by a regular file.
     let report2 = crate::diff_engine::DiffReport {
+        incomplete: false,
         deleted_dirs: vec![PathBuf::from("blocked")],
         ..Default::default()
     };
     create_run_delta_at(&root, &ws, &report2, "run-10", "dene-9-10-0").unwrap();
     fs::write(ws.join("blocked"), "not a dir").unwrap();
-    let err = restore_core(&root, &ws, "run-10", true).unwrap_err();
+    let err = restore_core(&root, &ws, "run-10", true).err().unwrap();
     assert!(err.contains("cannot restore blocked"), "{err}");
     let _ = fs::remove_dir_all(&root);
 }
@@ -642,6 +651,7 @@ fn evict_stops_when_rebase_write_fails() {
     .unwrap();
     // Successor's manifest path blocked: rebasing it fails, and
     // eviction must stop rather than spin.
+    fs::remove_file(manifest_path(&root, "dene-1-200-0")).unwrap();
     fs::create_dir_all(manifest_path(&root, "dene-1-200-0")).unwrap();
     evict_to_budget(&root, 1);
     assert!(root.join("dene-1-100-0.json").exists(), "nothing dropped");
@@ -733,6 +743,7 @@ fn delta_fifo_lifecycle_and_drop() {
         .unwrap();
     assert!(status.success());
     let report = crate::diff_engine::DiffReport {
+        incomplete: false,
         modified: vec![PathBuf::from("pipe"), PathBuf::from("file.txt")],
         ..Default::default()
     };
@@ -801,7 +812,9 @@ fn manifest_write_blocked_and_entry_arms() {
     let root = std::env::temp_dir().join(format!("dene-ckpt-mwrite-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(manifest_path(&root, "dene-1-1-0")).unwrap();
-    let err = write_manifest(&root, "dene-1-1-0", &Manifest::default()).unwrap_err();
+    let err = write_manifest(&root, "dene-1-1-0", &Manifest::default())
+        .err()
+        .unwrap();
     assert!(err.contains("cannot write"), "{err}");
     // Pre-epoch mtime encodes as unset; fifo encodes kind "p".
     let pre = entry_to_manifest(
@@ -833,7 +846,7 @@ fn ensure_private_dir_permission_error() {
         let locked = root.join("locked");
         fs::create_dir_all(&locked).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let err = ensure_private_dir(&locked.join("sub")).unwrap_err();
+        let err = ensure_private_dir(&locked.join("sub")).err().unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(err.contains("cannot create checkpoint store"), "{err}");
         let _ = fs::remove_dir_all(&root);
@@ -913,7 +926,7 @@ fn restore_apply_cannot_delete_in_readonly_dir() {
         fs::create_dir_all(ws.join("ro")).unwrap();
         fs::write(ws.join("ro/f.txt"), "x").unwrap();
         fs::set_permissions(ws.join("ro"), fs::Permissions::from_mode(0o555)).unwrap();
-        let err = restore_core(&root, &ws, "base", true).unwrap_err();
+        let err = restore_core(&root, &ws, "base", true).err().unwrap();
         fs::set_permissions(ws.join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(err.contains("cannot delete"), "{err}");
         let _ = fs::remove_dir_all(&root);
@@ -951,7 +964,7 @@ fn restore_apply_cannot_create_dir_readonly() {
         fs::set_permissions(ws.join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir(ws.join("ro/newdir")).unwrap();
         fs::set_permissions(ws.join("ro"), fs::Permissions::from_mode(0o555)).unwrap();
-        let err = restore_core(&root, &ws, "base", true).unwrap_err();
+        let err = restore_core(&root, &ws, "base", true).err().unwrap();
         fs::set_permissions(ws.join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(err.contains("cannot create directory"), "{err}");
         let _ = fs::remove_dir_all(&root);
@@ -966,6 +979,7 @@ fn restore_apply_deleted_dir_removed_wholesale() {
     fs::create_dir_all(ws.join("tree/sub")).unwrap();
     fs::write(ws.join("tree/sub/f.txt"), "x").unwrap();
     let report = crate::diff_engine::DiffReport {
+        incomplete: false,
         deleted: vec![PathBuf::from("tree")],
         ..Default::default()
     };
@@ -996,7 +1010,7 @@ fn restore_apply_cannot_create_symlink_readonly() {
         create_at(&root, &ws, "base", "").unwrap();
         fs::remove_file(ws.join("sub/link")).unwrap();
         fs::set_permissions(ws.join("sub"), fs::Permissions::from_mode(0o555)).unwrap();
-        let err = restore_core(&root, &ws, "base", true).unwrap_err();
+        let err = restore_core(&root, &ws, "base", true).err().unwrap();
         fs::set_permissions(ws.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(err.contains("cannot create symlink"), "{err}");
         let _ = fs::remove_dir_all(&root);
@@ -1015,6 +1029,7 @@ fn delta_capture_unreadable_preimage_errors() {
         fs::write(ws.join("locked.txt"), "y").unwrap();
         fs::set_permissions(ws.join("locked.txt"), fs::Permissions::from_mode(0o000)).unwrap();
         let report = crate::diff_engine::DiffReport {
+            incomplete: false,
             modified: vec![PathBuf::from("locked.txt")],
             ..Default::default()
         };
@@ -1189,6 +1204,7 @@ fn capture_entries_parallel_handles_specials_and_errors() {
         vec![(
             PathBuf::from("link"),
             EntryKind::Symlink(PathBuf::from("a.txt")),
+            None,
         )],
     )
     .unwrap();
@@ -1211,6 +1227,7 @@ fn capture_entries_parallel_handles_specials_and_errors() {
                         ino: 0,
                         dev: 0,
                     },
+                    None,
                 ),
                 (
                     PathBuf::from("b.txt"),
@@ -1222,6 +1239,7 @@ fn capture_entries_parallel_handles_specials_and_errors() {
                         ino: 0,
                         dev: 0,
                     },
+                    None,
                 ),
             ],
         )
@@ -1312,6 +1330,7 @@ fn capture_many_same_shard_files_creates_one_blob() {
                 ino: 0,
                 dev: 0,
             },
+            None,
         ));
     }
     let entries = capture_entries_parallel(&root, &ws, pending).unwrap();
@@ -1338,5 +1357,551 @@ fn ensure_shard_retries_after_failure() {
     let mut fresh = HashSet::new();
     assert!(ensure_shard(&shard, &mut fresh).is_err());
     assert!(fresh.is_empty(), "failed shard not cached");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_and_status_flag_unreadable_workspace() {
+    use std::os::unix::fs::PermissionsExt;
+    (unsafe { libc::geteuid() } != 0).then(|| {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-locked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::write(ws.join("sub/keep.txt"), "important\n").unwrap();
+        create_at(&root, &ws, "base", "").unwrap();
+        fs::set_permissions(ws.join("sub"), fs::Permissions::from_mode(0o000)).unwrap();
+        let st = status_at(&root, &ws, "base").unwrap();
+        assert!(st.incomplete, "status must flag unreadable entries: {st:?}");
+        let err = restore_at(&root, &ws, "base", true).err().unwrap();
+        fs::set_permissions(ws.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(err.contains("unreadable"), "{err}");
+        assert_eq!(
+            fs::read_to_string(ws.join("sub/keep.txt")).unwrap(),
+            "important\n"
+        );
+        let _ = fs::remove_dir_all(&root);
+    });
+}
+
+#[test]
+fn load_manifest_missing_and_corrupt_are_errors() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-loaderr-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let missing = load_manifest(&root, "dene-9-9-9").err().unwrap();
+    assert!(missing.contains("cannot read"), "{missing}");
+    fs::write(manifest_path(&root, "dene-9-9-9"), "garbage").unwrap();
+    let corrupt = load_manifest(&root, "dene-9-9-9").err().unwrap();
+    assert!(corrupt.contains("corrupt"), "{corrupt}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn gc_with_corrupt_manifest_deletes_nothing() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-gcguard-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("f.txt"), "data\n").unwrap();
+    create_at(&root, &ws, "base", "").unwrap();
+    let before = blob_files(&root);
+    assert_eq!(before.len(), 1);
+    // Corrupt the only manifest: GC must not treat its blobs as
+    // unreachable and delete them.
+    for path in fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+    {
+        if path.to_string_lossy().ends_with(".manifest.json") {
+            fs::write(&path, "garbage").unwrap();
+        }
+    }
+    gc_blobs(&root);
+    assert_eq!(
+        blob_files(&root).len(),
+        1,
+        "blobs survive corrupt-manifest GC"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn restore_with_corrupt_manifest_errors_and_preserves_workspace() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-corrupt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("f.txt"), "original\n").unwrap();
+    create_at(&root, &ws, "base", "").unwrap();
+    for path in fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+    {
+        if path.to_string_lossy().ends_with(".manifest.json") {
+            fs::write(&path, "garbage").unwrap();
+        }
+    }
+    fs::write(ws.join("f.txt"), "changed\n").unwrap();
+    let err = restore_at(&root, &ws, "base", true).err().unwrap();
+    assert!(err.contains("corrupt"), "{err}");
+    assert_eq!(fs::read_to_string(ws.join("f.txt")).unwrap(), "changed\n");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn resolved_for_unknown_id_is_error() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-unk-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("f.txt"), "x\n").unwrap();
+    create_at(&root, &ws, "base", "").unwrap();
+    let err = resolved_for(&root, &workspace_key(&ws), "dene-9-9-9")
+        .err()
+        .unwrap();
+    assert!(err.contains("unknown checkpoint"), "{err}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn manifest_writes_leave_no_tmp_files() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-tmp-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("f.txt"), "x\n").unwrap();
+    create_at(&root, &ws, "base", "").unwrap();
+    let leftovers: Vec<String> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "tmp leftovers: {leftovers:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn write_manifest_under_a_file_errors() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-blocked-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.parent().unwrap()).unwrap();
+    fs::write(&root, "not a dir").unwrap();
+    let err = write_manifest(&root, "dene-1-1-0", &Manifest::default())
+        .err()
+        .unwrap();
+    assert!(err.contains("cannot write"), "{err}");
+    let _ = fs::remove_file(&root);
+}
+
+#[test]
+fn same_size_edits_recapture_and_touched_reuse_blob() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-probe-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    for i in 0..300 {
+        fs::write(ws.join(format!("f{i:03}.txt")), format!("content-{i:03}\n")).unwrap();
+    }
+    create_at(&root, &ws, "base", "").unwrap();
+    assert_eq!(blob_files(&root).len(), 300);
+    // Two same-size edits (fingerprint changes, content differs) and
+    // one touch (mtime only). The edits must recapture; the touch
+    // must reuse its blob via the stored hash.
+    fs::write(ws.join("f000.txt"), "Content-000\n").unwrap();
+    fs::write(ws.join("f001.txt"), "Content-001\n").unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(ws.join("f002.txt"))
+        .unwrap();
+    f.set_times(fs::FileTimes::new().set_modified(later))
+        .unwrap();
+    drop(f);
+    create_at(&root, &ws, "second", "").unwrap();
+    assert_eq!(
+        blob_files(&root).len(),
+        302,
+        "only the two edits store new blobs"
+    );
+    restore_at(&root, &ws, "second", true).unwrap();
+    assert_eq!(
+        fs::read_to_string(ws.join("f000.txt")).unwrap(),
+        "Content-000\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("f001.txt")).unwrap(),
+        "Content-001\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("f002.txt")).unwrap(),
+        "content-002\n"
+    );
+    restore_at(&root, &ws, "base", true).unwrap();
+    assert_eq!(
+        fs::read_to_string(ws.join("f000.txt")).unwrap(),
+        "content-000\n"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn same_content_fingerprint_and_hash_paths() {
+    use crate::diff_engine::EntryKind;
+    let root = std::env::temp_dir().join(format!("dene-ckpt-samec-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let file = ws.join("f.txt");
+    fs::write(&file, "payload-data\n").unwrap();
+    let md = fs::metadata(&file).unwrap();
+    let retained = ResolvedEntry {
+        entry: crate::diff_engine::file_entry_of(&md),
+        hash: crate::sha256::hash_file_hex(&file).unwrap(),
+    };
+    // Identical fingerprint: no hashing needed.
+    assert!(same_content(&retained, &file));
+    // Touched mtime, same bytes: hash compare against stored hash.
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+    let f = fs::OpenOptions::new().write(true).open(&file).unwrap();
+    f.set_times(fs::FileTimes::new().set_modified(later))
+        .unwrap();
+    drop(f);
+    assert!(same_content(&retained, &file), "touched file keeps content");
+    // Same-size edit: modified. (Explicit distinct mtime: on
+    // platforms whose stat fingerprint is len-only, two writes in
+    // the same timestamp tick would otherwise compare equal.)
+    fs::write(&file, "payload-DATA\n").unwrap();
+    let later60 = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    let f = fs::OpenOptions::new().write(true).open(&file).unwrap();
+    f.set_times(fs::FileTimes::new().set_modified(later60))
+        .unwrap();
+    drop(f);
+    assert!(!same_content(&retained, &file));
+    // Mode-only change with identical bytes still counts as changed.
+    fs::write(&file, "payload-data\n").unwrap();
+    let f = fs::OpenOptions::new().write(true).open(&file).unwrap();
+    f.set_times(fs::FileTimes::new().set_modified(later))
+        .unwrap();
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !same_content(&retained, &file),
+            "mode change alone is a change"
+        );
+    }
+    // Dangling symlink at the path: metadata fails, not same.
+    fs::remove_file(&file).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("nowhere", &file).unwrap();
+    assert!(!same_content(&retained, &file));
+    #[cfg(unix)]
+    {
+        // Non-file retained entry against a readable file: the
+        // fingerprint differs and the File destructure falls through.
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, "payload-data\n").unwrap();
+        let link_retained = ResolvedEntry {
+            entry: EntryKind::Symlink(PathBuf::from("payload-data\n")),
+            hash: String::new(),
+        };
+        assert!(!same_content(&link_retained, &file));
+        // Empty stored hash with a touched file: not same.
+        let no_hash = ResolvedEntry {
+            entry: retained.entry.clone(),
+            hash: String::new(),
+        };
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, "payload-data\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+            let f = fs::OpenOptions::new().write(true).open(&file).unwrap();
+            f.set_times(fs::FileTimes::new().set_modified(later))
+                .unwrap();
+            drop(f);
+        }
+        assert!(!same_content(&no_hash, &file));
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn empty_hash_file_entry_uses_workspace_fallback() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-nohash-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("f.txt"), "payload\n").unwrap();
+    create_at(&root, &ws, "base", "").unwrap();
+    // Tamper: file entry loses its hash (hand-edited/legacy manifest).
+    let (id, _) = find_meta(&root, &workspace_key(&ws), "base").unwrap();
+    let mut manifest = load_manifest(&root, &id).unwrap();
+    manifest.upserts[0].hash = String::new();
+    write_manifest(&root, &id, &manifest).unwrap();
+    // Fingerprint moves (mtime), len+mode hold: status byte-compares
+    // via the workspace fallback path and sees the file unchanged.
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(ws.join("f.txt"))
+        .unwrap();
+    f.set_times(fs::FileTimes::new().set_modified(later))
+        .unwrap();
+    drop(f);
+    let st = status_at(&root, &ws, "base").unwrap();
+    assert!(st.modified.is_empty(), "{st:?}");
+    restore_at(&root, &ws, "base", true).unwrap();
+    assert_eq!(fs::read_to_string(ws.join("f.txt")).unwrap(), "payload\n");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn restore_many_changed_files() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-restore300-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    for i in 0..300 {
+        fs::write(ws.join(format!("f{i:03}.txt")), format!("orig-{i:03}\n")).unwrap();
+    }
+    create_at(&root, &ws, "base", "").unwrap();
+    for i in 0..300 {
+        fs::write(ws.join(format!("f{i:03}.txt")), format!("edit-{i:03}\n")).unwrap();
+    }
+    restore_at(&root, &ws, "base", true).unwrap();
+    for i in [0usize, 3, 299] {
+        assert_eq!(
+            fs::read_to_string(ws.join(format!("f{i:03}.txt"))).unwrap(),
+            format!("orig-{i:03}\n")
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn surviving_label_detects_immediate_eviction() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-retain0-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("f.txt"), "original\n").unwrap();
+    let report = crate::diff_engine::DiffReport {
+        modified: vec![PathBuf::from("f.txt")],
+        ..Default::default()
+    };
+    let meta = create_run_delta_at(&root, &ws, &report, "run-x", "dene-9-9-0").unwrap();
+    assert_eq!(surviving_label(&root, &meta).as_deref(), Some("run-x"));
+    // Zero budget evicts every automatic checkpoint, including the
+    // one just created.
+    evict_to_budget(&root, 0);
+    assert_eq!(surviving_label(&root, &meta), None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn blob_bytes_sums_many_blobs() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-blobbytes-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let mut total = 0u64;
+    for i in 0..300u64 {
+        let hash = format!("{i:064x}");
+        let path = blob_path(&root, &hash);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, vec![b'x'; (i % 7) as usize]).unwrap();
+        total += i % 7;
+    }
+    assert_eq!(blob_bytes(&root), total);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ensure_private_dir_tightens_existing_dir() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("dene-ckpt-privfix-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    ensure_private_dir(&root).unwrap();
+    #[cfg(unix)]
+    assert_eq!(
+        fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mtime_trusted_caches_and_leaves_no_litter() {
+    let root = std::env::temp_dir().join(format!("dene-trust-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let first = crate::diff_engine::mtime_trusted(&root);
+    let second = crate::diff_engine::mtime_trusted(&root);
+    assert_eq!(first, second);
+    let litter: Vec<String> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".dene-probe-"))
+        .collect();
+    assert!(litter.is_empty(), "probe litter: {litter:?}");
+    // A file as root cannot host probes: untrusted, and no panic.
+    let file = root.join("afile");
+    fs::write(&file, "x").unwrap();
+    assert!(!crate::diff_engine::mtime_trusted(&file));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn restore_rejects_truncated_blob() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-trunc-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("a.txt"), "aaaaaaaaaa\n").unwrap();
+    fs::write(ws.join("b.txt"), "bbbbbbbbbb\n").unwrap();
+    create_at(&root, &ws, "base", "").unwrap();
+    // Truncate a.txt's blob: its length no longer matches the
+    // manifest, so restore must refuse that entry (not silently
+    // restore short content) while still restoring b.txt.
+    let (id, _) = find_meta(&root, &workspace_key(&ws), "base").unwrap();
+    let manifest = load_manifest(&root, &id).unwrap();
+    let a_hash = manifest
+        .upserts
+        .iter()
+        .find(|e| e.path == "a.txt")
+        .unwrap()
+        .hash
+        .clone();
+    let blob = blob_path(&root, &a_hash);
+    fs::write(&blob, "short").unwrap();
+    fs::write(ws.join("a.txt"), "edited-a\n").unwrap();
+    fs::write(ws.join("b.txt"), "edited-b\n").unwrap();
+    let err = restore_at(&root, &ws, "base", true).err().unwrap();
+    assert!(err.contains("restore incomplete"), "{err}");
+    assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "edited-a\n");
+    assert_eq!(
+        fs::read_to_string(ws.join("b.txt")).unwrap(),
+        "bbbbbbbbbb\n"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn materialize_blob_failure_modes_clean_tmp() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-matfail-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let src = ws.join("f.txt");
+    fs::write(&src, "data").unwrap();
+    let mut shards = HashSet::new();
+    // Missing source: clone fails, None, no tmp left behind.
+    assert_eq!(
+        materialize_blob_with_hash(&root, &ws.join("missing"), "ab", &mut shards),
+        None
+    );
+    // Blob path squatted by a directory: rename fails, None, no tmp.
+    let hash = crate::sha256::hash_file_hex(&src).unwrap();
+    let dst = blob_path(&root, &hash);
+    fs::create_dir_all(&dst).unwrap();
+    assert_eq!(
+        materialize_blob_with_hash(&root, &src, &hash, &mut shards),
+        None
+    );
+    let tmp_leftovers: Vec<String> = fs::read_dir(dst.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".tmp-"))
+        .collect();
+    assert!(tmp_leftovers.is_empty(), "{tmp_leftovers:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn run_delta_capture_many_files_restores_preimages() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-delta300-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    for i in 0..300 {
+        fs::write(ws.join(format!("f{i:03}.txt")), format!("orig-{i:03}\n")).unwrap();
+    }
+    let report = crate::diff_engine::DiffReport {
+        modified: (0..300)
+            .map(|i| PathBuf::from(format!("f{i:03}.txt")))
+            .collect(),
+        ..Default::default()
+    };
+    create_run_delta_at(&root, &ws, &report, "run-many", "dene-9-300-0").unwrap();
+    for i in 0..300 {
+        fs::write(ws.join(format!("f{i:03}.txt")), format!("edit-{i:03}\n")).unwrap();
+    }
+    restore_core(&root, &ws, "run-many", true).unwrap();
+    for i in [0usize, 42, 299] {
+        assert_eq!(
+            fs::read_to_string(ws.join(format!("f{i:03}.txt"))).unwrap(),
+            format!("orig-{i:03}\n")
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn manifest_v2_binary_roundtrip_smaller_and_legacy_json_loads() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-binmf-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    for i in 0..200 {
+        fs::write(ws.join(format!("f{i:03}.txt")), format!("content-{i:03}\n")).unwrap();
+    }
+    create_at(&root, &ws, "base", "").unwrap();
+    let (id, _) = find_meta(&root, &workspace_key(&ws), "base").unwrap();
+    let path = manifest_path(&root, &id);
+    let bytes = fs::read(&path).unwrap();
+    assert!(bytes.starts_with(b"DENE-MF2\n"), "v2 magic header");
+    let loaded = load_manifest(&root, &id).unwrap();
+    assert_eq!(loaded.upserts.len(), 200);
+    let json_len = serde_json::to_string(&loaded).unwrap().len();
+    assert!(
+        bytes.len() < json_len && bytes.len() < 24_000,
+        "binary manifest {}B should beat JSON {}B and stay small",
+        bytes.len(),
+        json_len
+    );
+    // Legacy JSON form (no magic) still loads to the same manifest.
+    atomic_write(&path, serde_json::to_string(&loaded).unwrap().as_bytes()).unwrap();
+    let legacy = load_manifest(&root, &id).unwrap();
+    assert_eq!(legacy.upserts.len(), 200);
+    assert_eq!(legacy.upserts[0].hash, loaded.upserts[0].hash);
+    assert_eq!(legacy.upserts[0].path, loaded.upserts[0].path);
+    // Truncated binary payload is a corrupt-manifest error.
+    write_manifest(&root, &id, &loaded).unwrap();
+    let full = fs::read(&path).unwrap();
+    fs::write(&path, &full[..full.len() - 8]).unwrap();
+    let err = load_manifest(&root, &id).err().unwrap();
+    assert!(err.contains("corrupt"), "{err}");
+    // Restore through the v2 manifest still works end to end.
+    write_manifest(&root, &id, &loaded).unwrap();
+    fs::write(ws.join("f000.txt"), "changed\n").unwrap();
+    restore_at(&root, &ws, "base", true).unwrap();
+    assert_eq!(
+        fs::read_to_string(ws.join("f000.txt")).unwrap(),
+        "content-000\n"
+    );
     let _ = fs::remove_dir_all(&root);
 }

@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
-use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH as UNIX_EPOCH_CONST};
@@ -13,6 +12,10 @@ pub struct DiffReport {
     pub deleted: Vec<PathBuf>,
     pub added_dirs: Vec<PathBuf>,
     pub deleted_dirs: Vec<PathBuf>,
+    /// A lenient walk could not read part of a tree, so the report
+    /// may be missing entries. Applying it could delete real files
+    /// that were merely unreadable; `apply_diff` refuses instead.
+    pub incomplete: bool,
 }
 
 impl DiffReport {
@@ -50,7 +53,7 @@ pub(crate) enum EntryKind {
         /// Metadata-change time and identity (git index stat data):
         /// part of the capture fingerprint so a same-mtime content
         /// replacement (cp -p, tar, touch -d) cannot masquerade as
-        /// unchanged. Diff equality (same_entry) ignores these.
+        /// unchanged. Diff equality (entry_eq_shallow) ignores these.
         ctime: Option<SystemTime>,
         ino: u64,
         dev: u64,
@@ -61,13 +64,36 @@ pub(crate) enum EntryKind {
     },
 }
 
-/// A collected tree snapshot: (files, dir modes by relative path).
-pub(crate) type Collected = (BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>);
+/// A collected tree snapshot: (files, dir modes by relative path,
+/// incomplete). `incomplete` is set when a lenient walk had to skip
+/// unreadable entries; strict walks always error instead.
+pub(crate) type Collected = (BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>, bool);
 
 pub(crate) fn cap_ok<T>(r: std::io::Result<T>, what: &str, path: &Path) -> Result<T, String> {
     match r {
         Ok(v) => Ok(v),
         Err(e) => Err(format!("cannot {what} {}: {e}", path.display())),
+    }
+}
+
+/// One `read_dir` iterator item under strict/lenient rules: strict
+/// turns IO errors into `Err`; lenient records `incomplete` and
+/// skips the item (a skipped entry must never look like a deletion
+/// downstream, so callers must not apply an incomplete diff).
+fn entry_or_flag<T>(
+    item: Result<T, std::io::Error>,
+    strict: bool,
+    incomplete: &mut bool,
+    what: &str,
+    path: &Path,
+) -> Result<Option<T>, String> {
+    match item {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if strict => Err(format!("cannot {what} {}: {e}", path.display())),
+        Err(_) => {
+            *incomplete = true;
+            Ok(None)
+        }
     }
 }
 
@@ -94,6 +120,30 @@ pub(crate) fn stat_fields(md: &fs::Metadata) -> (u32, Option<SystemTime>, u64, u
     }
 }
 
+/// The `EntryKind::File` a metadata snapshot describes: the single
+/// construction used by collect and checkpoint fingerprint checks.
+pub(crate) fn file_entry_of(md: &fs::Metadata) -> EntryKind {
+    let (mode, ctime, ino, dev) = stat_fields(md);
+    EntryKind::File {
+        len: md.len(),
+        mtime: md.modified().ok(),
+        mode,
+        ctime,
+        ino,
+        dev,
+    }
+}
+
+/// Permission bits of a file entry, `None` for other kinds.
+/// macOS-only: the sole caller is the snapshot plan's perms lookup.
+#[cfg(target_os = "macos")]
+pub(crate) fn file_mode(entry: &EntryKind) -> Option<u32> {
+    match entry {
+        EntryKind::File { mode, .. } => Some(*mode),
+        _ => None,
+    }
+}
+
 pub(crate) fn collect(root: &Path, excludes: &[PathBuf]) -> Collected {
     collect_impl(root, excludes, false).unwrap_or_default()
 }
@@ -113,11 +163,15 @@ fn collect_impl(root: &Path, excludes: &[PathBuf], strict: bool) -> Result<Colle
         fs::read_dir(root).ok()
     };
     let Some(rd) = rd else {
-        return Ok((BTreeMap::new(), BTreeMap::new()));
+        return Ok((BTreeMap::new(), BTreeMap::new(), !strict));
     };
-    let entries: Vec<fs::DirEntry> = rd.filter_map(|e| e.ok()).collect();
+    let mut incomplete = false;
+    let mut entries: Vec<fs::DirEntry> = Vec::new();
+    for item in rd {
+        entries.extend(entry_or_flag(item, strict, &mut incomplete, "list", root)?);
+    }
     if entries.len() <= 1 {
-        let mut out = (BTreeMap::new(), BTreeMap::new());
+        let mut out = (BTreeMap::new(), BTreeMap::new(), incomplete);
         collect_into(root, Path::new(""), &matcher, &mut out, strict)?;
         return Ok(out);
     }
@@ -126,7 +180,7 @@ fn collect_impl(root: &Path, excludes: &[PathBuf], strict: bool) -> Result<Colle
     // worker (at most 8 threads) into its own maps, then merged.
     // Relative paths are disjoint across subtrees, so merging is
     // a plain extend and results are identical to the serial walk.
-    let mut out = (BTreeMap::new(), BTreeMap::new());
+    let mut out = (BTreeMap::new(), BTreeMap::new(), incomplete);
     let mut dir_tasks: Vec<(PathBuf, PathBuf)> = Vec::new();
     for entry in &entries {
         let rel = PathBuf::from(entry.file_name());
@@ -138,9 +192,12 @@ fn collect_impl(root: &Path, excludes: &[PathBuf], strict: bool) -> Result<Colle
         } else {
             entry.file_type().ok()
         };
+        out.2 |= ft.is_none() && !strict;
         let Some(ft) = ft else { continue };
         if ft.is_dir() {
-            out.1.insert(rel.clone(), dir_mode_of(entry, strict)?);
+            let (mode, ok) = dir_mode_of(entry, strict)?;
+            out.2 |= !ok;
+            out.1.insert(rel.clone(), mode);
             dir_tasks.push((rel, entry.path()));
         } else {
             collect_one(entry, rel, &matcher, &mut out, strict)?;
@@ -158,7 +215,7 @@ fn collect_impl(root: &Path, excludes: &[PathBuf], strict: bool) -> Result<Colle
         for group in dir_tasks.chunks(group_size) {
             let matcher = &matcher;
             handles.push(scope.spawn(move || {
-                let mut local = (BTreeMap::new(), BTreeMap::new());
+                let mut local = (BTreeMap::new(), BTreeMap::new(), false);
                 for (rel, dir) in group {
                     collect_into(dir, rel, matcher, &mut local, strict)?;
                 }
@@ -172,29 +229,33 @@ fn collect_impl(root: &Path, excludes: &[PathBuf], strict: bool) -> Result<Colle
     });
     for result in results {
         let local = result?;
+        out.2 |= local.2;
         out.0.extend(local.0);
         out.1.extend(local.1);
     }
     Ok(out)
 }
 
-fn dir_mode_of(entry: &fs::DirEntry, strict: bool) -> Result<u32, String> {
+/// Directory mode plus whether it could be read: a lenient walk
+/// that cannot stat a dir falls back to mode 0 but reports `false`
+/// so the caller can flag the collect incomplete.
+fn dir_mode_of(entry: &fs::DirEntry, strict: bool) -> Result<(u32, bool), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if strict {
-            cap_ok(entry.metadata(), "stat", &entry.path()).map(|md| md.permissions().mode())
+            cap_ok(entry.metadata(), "stat", &entry.path())
+                .map(|md| (md.permissions().mode(), true))
         } else {
-            Ok(entry
-                .metadata()
-                .map(|md| md.permissions().mode())
-                .unwrap_or(0))
+            let md = entry.metadata();
+            let ok = md.is_ok();
+            Ok((md.map(|md| md.permissions().mode()).unwrap_or(0), ok))
         }
     }
     #[cfg(not(unix))]
     {
         let _ = (entry, strict);
-        Ok(0)
+        Ok((0, true))
     }
 }
 
@@ -210,13 +271,20 @@ fn collect_into(
     } else {
         fs::read_dir(dir).ok()
     };
-    let Some(rd) = rd else { return Ok(()) };
-    for entry in rd.filter_map(|e| e.ok()) {
+    let Some(rd) = rd else {
+        out.2 |= !strict;
+        return Ok(());
+    };
+    let mut entries: Vec<fs::DirEntry> = Vec::new();
+    for item in rd {
+        entries.extend(entry_or_flag(item, strict, &mut out.2, "list", dir)?);
+    }
+    for entry in &entries {
         let rel = rel_base.join(entry.file_name());
         if matcher.is_excluded(&rel) {
             continue;
         }
-        collect_one(&entry, rel, matcher, out, strict)?;
+        collect_one(entry, rel, matcher, out, strict)?;
     }
     Ok(())
 }
@@ -233,6 +301,7 @@ fn collect_one(
     } else {
         entry.file_type().ok()
     };
+    out.2 |= ft.is_none() && !strict;
     let Some(ft) = ft else { return Ok(()) };
     if ft.is_symlink() {
         let target = if strict {
@@ -244,11 +313,14 @@ fn collect_one(
         } else {
             fs::read_link(entry.path()).ok()
         };
+        out.2 |= target.is_none() && !strict;
         out.0.extend(target.map(|t| (rel, EntryKind::Symlink(t))));
         return Ok(());
     }
     if ft.is_dir() {
-        out.1.insert(rel.clone(), dir_mode_of(entry, strict)?);
+        let (mode, ok) = dir_mode_of(entry, strict)?;
+        out.2 |= !ok;
+        out.1.insert(rel.clone(), mode);
         collect_into(&entry.path(), &rel, matcher, out, strict)?;
         return Ok(());
     }
@@ -262,10 +334,9 @@ fn collect_one(
                 .permissions()
                 .mode()
         } else {
-            entry
-                .metadata()
-                .map(|md| md.permissions().mode())
-                .unwrap_or(0)
+            let md = entry.metadata();
+            out.2 |= md.is_err();
+            md.map(|md| md.permissions().mode()).unwrap_or(0)
         };
         out.0.insert(rel, EntryKind::Fifo { mode });
         return Ok(());
@@ -278,37 +349,30 @@ fn collect_one(
     } else {
         entry.metadata().ok()
     };
+    out.2 |= md.is_none() && !strict;
     let Some(md) = md else { return Ok(()) };
-    let (mode, ctime, ino, dev) = stat_fields(&md);
-    out.0.insert(
-        rel,
-        EntryKind::File {
-            len: md.len(),
-            mtime: md.modified().ok(),
-            mode,
-            ctime,
-            ino,
-            dev,
-        },
-    );
+    out.0.insert(rel, file_entry_of(&md));
     Ok(())
 }
 
-pub(crate) fn file_hash(path: &Path) -> Option<u64> {
-    // Streamed hash: consulted only when len+mtime disagree, and never
-    // holds a whole (possibly huge) file in memory. None on read error —
-    // callers treat that as "changed", which is the safe direction.
-    let mut file = fs::File::open(path).ok()?;
-    let mut h = DefaultHasher::new();
-    let mut buf = [0u8; 65536];
+/// Byte-wise equality with early exit: stops at the first differing
+/// chunk instead of reading both files to completion (the common
+/// case for same-size different content). Any IO error counts as
+/// "changed", which is the safe direction for a diff.
+pub(crate) fn files_equal(a_path: &Path, b_path: &Path) -> bool {
+    let (fa, fb) = (fs::File::open(a_path), fs::File::open(b_path));
+    let (Ok(mut fa), Ok(mut fb)) = (fa, fb) else {
+        return false;
+    };
+    let mut bufa = [0u8; 65536];
+    let mut bufb = [0u8; 65536];
     loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => buf[..n].hash(&mut h),
-            Err(_) => return None,
+        match (fa.read(&mut bufa), fb.read(&mut bufb)) {
+            (Ok(0), Ok(0)) => return true,
+            (Ok(na), Ok(nb)) if na == nb && bufa[..na] == bufb[..nb] => {}
+            _ => return false,
         }
     }
-    Some(h.finish())
 }
 
 /// Probe the modified tree's filesystem timestamp resolution: write a
@@ -318,43 +382,72 @@ pub(crate) fn file_hash(path: &Path) -> Option<u64> {
 /// equality must not be trusted there. Probe failure also means
 /// "do not trust" — hashing is always the safe fallback.
 pub(crate) fn mtime_trusted(root: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    // The answer is a property of the filesystem at `root`, stable
+    // for the process lifetime: probe once per root per process
+    // (hammer resets and status/restore would otherwise pay 8
+    // writes + 8 stats + 8 unlinks on every call).
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = root.to_path_buf();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&hit) = guard.get(&key) {
+            return hit;
+        }
+    }
+    let result = probe_mtime(root).unwrap_or(false);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(key, result);
+    result
+}
+
+fn probe_mtime(root: &Path) -> Option<bool> {
     // Measure with real, back-to-back writes (no metadata calls in
     // between): some filesystems stamp writes from a coarse cached
     // clock (identical tv_nsec for writes microseconds apart) while
     // slower probe loops straddle tick boundaries and look precise.
-    // Eight fast writes must land on eight distinct mtimes.
-    fn probe(root: &Path) -> Option<bool> {
-        let mut paths: Vec<PathBuf> = Vec::new();
-        for i in 0..8 {
-            let path = root.join(format!(".dene-probe-{}-{i}", std::process::id()));
-            fs::write(&path, b"x").ok()?;
-            paths.push(path);
-        }
-        let mut seen: Vec<SystemTime> = Vec::new();
-        for path in &paths {
-            seen.push(fs::metadata(path).ok()?.modified().ok()?);
-        }
-        for path in &paths {
-            let _ = fs::remove_file(path);
-        }
-        seen.sort();
-        seen.dedup();
-        Some(seen.len() == 8)
+    // Eight fast writes must land on eight distinct mtimes. Probe
+    // files are always removed, even on failure: they live in the
+    // user's workspace root and must never be left behind.
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut complete = true;
+    for i in 0..8 {
+        let path = root.join(format!(".dene-probe-{}-{i}", std::process::id()));
+        complete &= fs::write(&path, b"x").is_ok();
+        paths.push(path);
     }
-    probe(root).unwrap_or(false)
+    let mut seen: Vec<SystemTime> = Vec::new();
+    for path in &paths {
+        match fs::metadata(path).ok().and_then(|md| md.modified().ok()) {
+            Some(t) => seen.push(t),
+            None => complete = false,
+        }
+    }
+    for path in &paths {
+        let _ = fs::remove_file(path);
+    }
+    if !complete {
+        return None;
+    }
+    seen.sort();
+    seen.dedup();
+    Some(seen.len() == 8)
 }
 
-pub(crate) fn same_entry(
+/// Shallow entry equality: decides without reading file bytes when
+/// it can. `None` means "both files, same len+mode, fingerprint not
+/// trusted — the caller must compare bytes (`files_equal`)".
+pub(crate) fn entry_eq_shallow(
     a: &EntryKind,
     b: &EntryKind,
-    a_path: &Path,
-    b_path: &Path,
     trust_mtime: bool,
     strict_fp: bool,
-) -> bool {
+) -> Option<bool> {
     match (a, b) {
-        (EntryKind::Symlink(x), EntryKind::Symlink(y)) => x == y,
-        (EntryKind::Fifo { mode: a }, EntryKind::Fifo { mode: b }) => a == b,
+        (EntryKind::Symlink(x), EntryKind::Symlink(y)) => Some(x == y),
+        (EntryKind::Fifo { mode: a }, EntryKind::Fifo { mode: b }) => Some(a == b),
         (
             EntryKind::File {
                 len: la,
@@ -374,7 +467,7 @@ pub(crate) fn same_entry(
             },
         ) => {
             if la != lb || oa != ob {
-                return false;
+                return Some(false);
             }
             // With strict_fp (manifest comparisons against the same
             // workspace files), a forged mtime alone is not enough:
@@ -383,39 +476,39 @@ pub(crate) fn same_entry(
             // pass strict_fp=false and ignore identity fields.
             let fp_ok = !strict_fp || (ca == cb && ia == ib && da == db);
             if ma.is_some() && ma == mb && trust_mtime && fp_ok {
-                return true;
+                return Some(true);
             }
-            matches!(
-                (file_hash(a_path), file_hash(b_path)),
-                (Some(x), Some(y)) if x == y
-            )
+            None
         }
-        _ => false,
+        _ => Some(false),
     }
 }
 
 pub fn compute_diff(base: &Path, modified: &Path, excludes: &[PathBuf]) -> DiffReport {
     // The two sides are independent walks; run them concurrently
     // (a panicked worker re-collects inline rather than failing).
-    let ((base_files, base_dirs), (mod_files, mod_dirs)) = std::thread::scope(|scope| {
-        let handle = scope.spawn(|| collect(modified, excludes));
-        let base_side = collect(base, excludes);
-        let mod_side = handle.join().expect("collect worker thread panicked");
-        (base_side, mod_side)
-    });
+    let ((base_files, base_dirs, base_inc), (mod_files, mod_dirs, mod_inc)) =
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| collect(modified, excludes));
+            let base_side = collect(base, excludes);
+            let mod_side = handle.join().expect("collect worker thread panicked");
+            (base_side, mod_side)
+        });
     let trust_mtime = mtime_trusted(modified);
     let (mut base_files, base_dirs) = (base_files, base_dirs);
     let (mut mod_files, mod_dirs) = (mod_files, mod_dirs);
     normalize_for_diff(&mut base_files, base);
     normalize_for_diff(&mut mod_files, modified);
-    diff_collected(
+    let mut report = diff_collected(
         &(base_files, base_dirs),
         &(mod_files, mod_dirs),
         &|rel| base.join(rel),
         &|rel| modified.join(rel),
         trust_mtime,
         false,
-    )
+    );
+    report.incomplete = base_inc || mod_inc;
+    report
 }
 
 /// Diff a live tree against an index recorded at snapshot time
@@ -430,19 +523,21 @@ pub fn compute_diff_indexed(
     let matcher = crate::cache_bypass::ExcludeMatcher::new(excludes);
     base.0.retain(|rel, _| !matcher.is_excluded(rel));
     base.1.retain(|rel, _| !matcher.is_excluded(rel));
-    let (mod_files, mod_dirs) = collect(modified, excludes);
+    let (mod_files, mod_dirs, mod_inc) = collect(modified, excludes);
     let trust_mtime = mtime_trusted(modified);
     let mut mod_files = mod_files;
     normalize_for_diff(&mut base.0, base_root);
     normalize_for_diff(&mut mod_files, modified);
-    diff_collected(
-        &base,
+    let mut report = diff_collected(
+        &(base.0, base.1),
         &(mod_files, mod_dirs),
         &|rel| base_root.join(rel),
         &|rel| modified.join(rel),
         trust_mtime,
         false,
-    )
+    );
+    report.incomplete = base.2 || mod_inc;
+    report
 }
 
 /// Neutralized escaping symlinks (sandbox side: the blocked
@@ -471,29 +566,37 @@ fn normalize_for_diff(_files: &mut BTreeMap<PathBuf, EntryKind>, _root: &Path) {
 pub(crate) fn diff_collected(
     base: &(BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>),
     modified: &(BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>),
-    base_path_of: &dyn Fn(&Path) -> PathBuf,
-    mod_path_of: &dyn Fn(&Path) -> PathBuf,
+    base_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
+    mod_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
     trust_mtime: bool,
     strict_fp: bool,
 ) -> DiffReport {
     let (base_files, base_dirs) = base;
     let (mod_files, mod_dirs) = modified;
     let mut report = DiffReport::default();
+    // First pass: shallow verdicts. Same-len+mode files whose
+    // fingerprint cannot be trusted become byte-compare candidates,
+    // resolved in parallel below; the report keeps `mod_files`
+    // iteration order regardless of resolution order.
+    let mut shallow_modified: std::collections::HashSet<&PathBuf> =
+        std::collections::HashSet::new();
+    let mut candidates: Vec<&PathBuf> = Vec::new();
     for (rel, new) in mod_files {
         match base_files.get(rel) {
             None => report.added.push(rel.clone()),
-            Some(old) => {
-                if !same_entry(
-                    old,
-                    new,
-                    &base_path_of(rel),
-                    &mod_path_of(rel),
-                    trust_mtime,
-                    strict_fp,
-                ) {
-                    report.modified.push(rel.clone());
+            Some(old) => match entry_eq_shallow(old, new, trust_mtime, strict_fp) {
+                Some(true) => {}
+                Some(false) => {
+                    shallow_modified.insert(rel);
                 }
-            }
+                None => candidates.push(rel),
+            },
+        }
+    }
+    let changed = hash_changed_candidates(candidates, base_path_of, mod_path_of);
+    for rel in mod_files.keys() {
+        if shallow_modified.contains(rel) || changed.contains(rel) {
+            report.modified.push(rel.clone());
         }
     }
     for rel in base_files.keys() {
@@ -518,28 +621,60 @@ pub(crate) fn diff_collected(
     report
 }
 
-/// Copy one entry (file or symlink) from `src_root` onto `dst_root`,
-/// atomically via a sibling temp name + rename.
-fn place_entry(
-    src_root: &Path,
-    dst_root: &Path,
-    rel: &Path,
-    created_dirs: &mut std::collections::HashSet<PathBuf>,
-) -> Result<(), String> {
-    place_entry_from(&src_root.join(rel), dst_root, rel, created_dirs)
+/// Byte-compare same-len+mode candidates (fingerprint untrusted)
+/// across up to 8 scoped workers; returns the changed subset.
+fn hash_changed_candidates(
+    candidates: Vec<&PathBuf>,
+    base_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
+    mod_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
+) -> std::collections::HashSet<PathBuf> {
+    fn is_changed(
+        rel: &Path,
+        base_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
+        mod_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
+    ) -> Option<PathBuf> {
+        (!files_equal(&base_path_of(rel), &mod_path_of(rel))).then(|| rel.to_path_buf())
+    }
+    if candidates.len() <= 1 {
+        return candidates
+            .into_iter()
+            .filter_map(|rel| is_changed(rel, base_path_of, mod_path_of))
+            .collect();
+    }
+    let workers = candidates.len().div_ceil(256).clamp(1, 8);
+    let chunk = candidates.len().div_ceil(workers).max(1);
+    let results: Vec<HashSet<PathBuf>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .filter_map(|rel| is_changed(rel, base_path_of, mod_path_of))
+                        .collect()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("hash worker panicked"))
+            .collect()
+    });
+    results.into_iter().fold(HashSet::new(), |mut acc, part| {
+        acc.extend(part);
+        acc
+    })
 }
 
-/// As `place_entry`, but the source is an explicit path (a blob-store
-/// file) instead of `src_root/rel`.
-pub(crate) fn place_entry_from(
-    src: &Path,
-    dst_root: &Path,
-    rel: &Path,
-    created_dirs: &mut std::collections::HashSet<PathBuf>,
-) -> Result<(), String> {
+/// Copy the entry at `src` onto `dst_root/rel`, atomically via a
+/// sibling temp name + rename. The destination parent must already
+/// exist (serial callers use `prepare_parent` first; parallel
+/// placement pre-creates all parents in `place_parallel`).
+pub(crate) fn place_entry_from(src: &Path, dst_root: &Path, rel: &Path) -> Result<(), String> {
     let dst = dst_root.join(rel);
-    let parent = prepare_parent(&dst, created_dirs)?;
-    let tmp = tmp_for(&parent, rel);
+    let parent = dst
+        .parent()
+        .ok_or_else(|| "destination has no parent directory".to_string())?;
+    let tmp = tmp_for(parent, rel);
     let _ = fs::remove_file(&tmp);
     let placed = match fs::symlink_metadata(src) {
         Ok(md) if md.file_type().is_symlink() => fs::read_link(src)
@@ -564,13 +699,14 @@ pub(crate) fn place_entry_from(
 pub(crate) fn place_special_entry(
     dst_root: &Path,
     rel: &Path,
-    created_dirs: &mut std::collections::HashSet<PathBuf>,
     err_label: &str,
     make: &dyn Fn(&Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
     let dst = dst_root.join(rel);
-    let parent = prepare_parent(&dst, created_dirs)?;
-    let tmp = tmp_for(&parent, rel);
+    let parent = dst
+        .parent()
+        .ok_or_else(|| "destination has no parent directory".to_string())?;
+    let tmp = tmp_for(parent, rel);
     let _ = fs::remove_file(&tmp);
     if let Err(e) = make(&tmp) {
         let _ = fs::remove_file(&tmp);
@@ -579,7 +715,7 @@ pub(crate) fn place_special_entry(
     commit_tmp(&tmp, &dst)
 }
 
-fn prepare_parent(
+pub(crate) fn prepare_parent(
     dst: &Path,
     created_dirs: &mut std::collections::HashSet<PathBuf>,
 ) -> Result<PathBuf, String> {
@@ -652,7 +788,10 @@ fn fifo_entry(path: &Path, mode: u32) -> std::io::Result<()> {
 }
 #[cfg(not(unix))]
 fn fifo_entry(_path: &Path, _mode: u32) -> std::io::Result<()> {
-    Ok(())
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "fifos require unix",
+    ))
 }
 
 #[cfg(unix)]
@@ -661,15 +800,24 @@ fn symlink_entry(target: &Path, link: &Path) -> std::io::Result<()> {
 }
 #[cfg(not(unix))]
 fn symlink_entry(_target: &Path, _link: &Path) -> std::io::Result<()> {
-    Ok(())
+    // Honest failure instead of silent success: applying a symlink
+    // change on Windows must not report it as written.
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "symlinks require unix",
+    ))
 }
 
-/// Apply `report` (computed with `modified` as the new state) onto `target`.
-/// Best-effort per file: one bad entry never aborts the rest, but every
-/// failure is returned so the caller can report it and exit non-zero.
-pub fn apply_diff(modified: &Path, target: &Path, report: &DiffReport) -> Vec<(PathBuf, String)> {
+/// Delete files, then deepest dirs, collecting per-entry failures.
+/// Shared by `apply_diff` and checkpoint restore so ordering and
+/// failure strings stay identical.
+pub(crate) fn apply_deletions(
+    target: &Path,
+    deleted: &[PathBuf],
+    deleted_dirs: &[PathBuf],
+) -> Vec<(PathBuf, String)> {
     let mut failures = Vec::new();
-    for rel in &report.deleted {
+    for rel in deleted {
         let p = target.join(rel);
         let result = if p.is_dir() && !p.is_symlink() {
             fs::remove_dir_all(&p)
@@ -684,9 +832,9 @@ pub fn apply_diff(modified: &Path, target: &Path, report: &DiffReport) -> Vec<(P
     }
     // Deepest directories first: a deleted parent goes away only once
     // everything inside it (files above, subdirs here) is gone.
-    let mut deleted_dirs: Vec<&PathBuf> = report.deleted_dirs.iter().collect();
-    deleted_dirs.sort_by_key(|rel| std::cmp::Reverse(rel.components().count()));
-    for rel in deleted_dirs {
+    let mut deepest: Vec<&PathBuf> = deleted_dirs.iter().collect();
+    deepest.sort_by_key(|rel| std::cmp::Reverse(rel.components().count()));
+    for rel in deepest {
         let p = target.join(rel);
         if let Err(e) = fs::remove_dir(&p)
             && e.kind() != std::io::ErrorKind::NotFound
@@ -694,12 +842,97 @@ pub fn apply_diff(modified: &Path, target: &Path, report: &DiffReport) -> Vec<(P
             failures.push((rel.clone(), format!("cannot remove directory: {e}")));
         }
     }
+    failures
+}
+
+/// Create destination parents for every item, then run `place` over
+/// them — in parallel chunks for large batches — returning failures
+/// in item order. Items whose parent cannot be created report the
+/// `prepare_parent` failure without being placed.
+pub(crate) fn place_parallel<T: Sync + Send>(
+    items: Vec<T>,
+    dst_root: &Path,
+    rel_of: &(dyn Fn(&T) -> &Path + Sync),
+    place: &(dyn Fn(&T) -> Result<(), String> + Sync),
+) -> Vec<(PathBuf, String)> {
+    let mut results: Vec<Option<Result<(), String>>> = items.iter().map(|_| None).collect();
     let mut created_dirs = std::collections::HashSet::new();
-    for rel in report.added.iter().chain(&report.modified) {
-        if let Err(e) = place_entry(modified, target, rel, &mut created_dirs) {
-            failures.push((rel.clone(), e));
+    let mut runnable: Vec<usize> = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let dst = dst_root.join(rel_of(item));
+        match prepare_parent(&dst, &mut created_dirs) {
+            Ok(_) => runnable.push(idx),
+            Err(msg) => results[idx] = Some(Err(msg)),
         }
     }
+    if runnable.len() <= 1 {
+        for &idx in &runnable {
+            results[idx] = Some(place(&items[idx]));
+        }
+    } else {
+        // 4 workers, not 8: measured optimum for clone-into-
+        // populated-dirs placement (APFS contention past 4:
+        // 1->4.2s, 2->3.3s, 4->2.9s, 8->3.2s touch-all apply).
+        let workers = runnable.len().div_ceil(256).clamp(1, 4);
+        let chunk = runnable.len().div_ceil(workers).max(1);
+        let parts: Vec<Vec<(usize, Result<(), String>)>> = std::thread::scope(|scope| {
+            let items = &items;
+            let handles: Vec<_> = runnable
+                .chunks(chunk)
+                .map(|part| {
+                    scope.spawn(move || {
+                        part.iter()
+                            .map(|&idx| (idx, place(&items[idx])))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("placement worker panicked"))
+                .collect()
+        });
+        for part in parts {
+            for (idx, result) in part {
+                results[idx] = Some(result);
+            }
+        }
+    }
+    let mut failures = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(Err(msg)) = &results[idx] {
+            failures.push((rel_of(item).to_path_buf(), msg.clone()));
+        }
+    }
+    failures
+}
+
+/// Apply `report` (computed with `modified` as the new state) onto `target`.
+/// Best-effort per file: one bad entry never aborts the rest, but every
+/// failure is returned so the caller can report it and exit non-zero.
+pub fn apply_diff(modified: &Path, target: &Path, report: &DiffReport) -> Vec<(PathBuf, String)> {
+    // An incomplete report may list files as deleted merely because
+    // they were unreadable during the walk. Applying it would delete
+    // real workspace files, so refuse wholesale.
+    if report.incomplete {
+        return vec![(
+            PathBuf::from("."),
+            "cannot apply: unreadable entries during diff; workspace left unchanged".to_string(),
+        )];
+    }
+    let mut failures = apply_deletions(target, &report.deleted, &report.deleted_dirs);
+    let items: Vec<(PathBuf, PathBuf)> = report
+        .added
+        .iter()
+        .chain(&report.modified)
+        .map(|rel| (modified.join(rel), rel.clone()))
+        .collect();
+    failures.extend(place_parallel(
+        items,
+        target,
+        &|item| item.1.as_path(),
+        &|item| place_entry_from(&item.0, target, &item.1),
+    ));
     // Shallowest first; create_dir_all is idempotent for nested paths and
     // place_entry may already have created these as file parents.
     let mut added_dirs: Vec<&PathBuf> = report.added_dirs.iter().collect();
@@ -745,7 +978,11 @@ pub(crate) fn line_stats_paths(base: &Path, modified: &Path) -> Option<(usize, u
 }
 
 fn read_text(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
+    // Read at most 1 MiB + 1: a huge binary changed file must not be
+    // slurped whole just to be classified as non-text.
+    let mut bytes = Vec::new();
+    let file = fs::File::open(path).ok()?;
+    file.take(1_048_577).read_to_end(&mut bytes).ok()?;
     if bytes.len() > 1_048_576 {
         return None;
     }
@@ -1110,7 +1347,10 @@ mod tests {
     #[test]
     fn hash_of_directory_is_none() {
         let (base, _modified) = setup("hashdir");
-        assert_eq!(file_hash(&base), None);
+        assert!(
+            !files_equal(&base, &base),
+            "directories never compare equal"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1190,7 +1430,222 @@ mod tests {
     #[test]
     fn collect_missing_root_is_empty() {
         let missing = std::env::temp_dir().join(format!("dene-missing-{}", std::process::id()));
-        let (files, dirs) = collect(&missing, &[]);
+        let (files, dirs, incomplete) = collect(&missing, &[]);
         assert!(files.is_empty() && dirs.is_empty());
+        assert!(incomplete, "missing root must not look like an empty tree");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn compute_diff_incomplete_on_unreadable_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        (unsafe { libc::geteuid() } != 0).then(|| {
+            let (base, modified) = setup("incomplete");
+            fs::create_dir_all(base.join("sub")).unwrap();
+            fs::create_dir_all(modified.join("sub")).unwrap();
+            fs::write(base.join("sub/keep.txt"), "important\n").unwrap();
+            fs::write(modified.join("sub/keep.txt"), "important\n").unwrap();
+            fs::write(base.join("top.txt"), "top\n").unwrap();
+            fs::write(modified.join("top.txt"), "top\n").unwrap();
+            fs::set_permissions(modified.join("sub"), fs::Permissions::from_mode(0o000)).unwrap();
+            let report = compute_diff(&base, &modified, &[]);
+            fs::set_permissions(modified.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                report.incomplete,
+                "unreadable dir must mark diff incomplete: {report:?}"
+            );
+            let _ = fs::remove_dir_all(&base);
+            let _ = fs::remove_dir_all(&modified);
+        });
+    }
+
+    #[test]
+    fn apply_diff_refuses_incomplete_report() {
+        let (base, modified) = setup("incomplete-apply");
+        fs::write(base.join("a.txt"), "new\n").unwrap();
+        fs::write(modified.join("a.txt"), "old\n").unwrap();
+        let mut report = DiffReport {
+            incomplete: true,
+            ..Default::default()
+        };
+        report.modified.push(PathBuf::from("a.txt"));
+        let failures = apply_diff(&base, &modified, &report);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].1.contains("unreadable"), "{failures:?}");
+        assert_eq!(fs::read_to_string(modified.join("a.txt")).unwrap(), "old\n");
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
+    }
+
+    #[test]
+    fn entry_or_flag_covers_strict_and_lenient_errors() {
+        let mut incomplete = false;
+        let err = std::io::Error::other("boom");
+        let got: Option<u32> =
+            entry_or_flag(Err(err), false, &mut incomplete, "list", Path::new("d")).unwrap();
+        assert_eq!(got, None);
+        assert!(incomplete);
+        let err = std::io::Error::other("boom");
+        assert!(
+            entry_or_flag::<u32>(Err(err), true, &mut incomplete, "list", Path::new("d")).is_err()
+        );
+        let ok: Option<u32> =
+            entry_or_flag(Ok(7), false, &mut incomplete, "list", Path::new("d")).unwrap();
+        assert_eq!(ok, Some(7));
+    }
+    #[test]
+    fn files_equal_cases() {
+        let root = std::env::temp_dir().join(format!("dene-eq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.bin");
+        let b = root.join("b.bin");
+        fs::write(&a, vec![b'x'; 200_000]).unwrap();
+        fs::write(&b, vec![b'x'; 200_000]).unwrap();
+        assert!(files_equal(&a, &b));
+        // Differ at the last byte.
+        let mut data = vec![b'x'; 200_000];
+        data[199_999] = b'y';
+        fs::write(&b, &data).unwrap();
+        assert!(!files_equal(&a, &b));
+        // Common prefix, different length.
+        fs::write(&b, vec![b'x'; 100_000]).unwrap();
+        assert!(!files_equal(&a, &b));
+        // Missing and directory paths are never equal.
+        assert!(!files_equal(&a, &root.join("missing")));
+        assert!(
+            !files_equal(&root, &a),
+            "reading a directory fails -> changed"
+        );
+        // Empty files are equal.
+        fs::write(&a, b"").unwrap();
+        fs::write(&b, b"").unwrap();
+        assert!(files_equal(&a, &b));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diff_collected_parallel_hash_candidates_keep_order() {
+        let (base, modified) = setup("parhash");
+        for i in 0..300 {
+            let name = format!("f{i:03}.txt");
+            fs::write(base.join(&name), format!("value-{i:03}\n")).unwrap();
+            // Same len; even indexes changed byte 0, odd unchanged but
+            // with a differing mtime so they reach the byte compare.
+            let content = if i % 2 == 0 {
+                format!("Value-{i:03}\n")
+            } else {
+                format!("value-{i:03}\n")
+            };
+            let path = modified.join(&name);
+            fs::write(&path, content).unwrap();
+            let later = base.join(&name).metadata().unwrap().modified().unwrap()
+                + std::time::Duration::from_secs(60);
+            let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(later))
+                .unwrap();
+            drop(f);
+        }
+        let report = compute_diff(&base, &modified, &[]);
+        let expected: Vec<PathBuf> = (0..300)
+            .step_by(2)
+            .map(|i| PathBuf::from(format!("f{i:03}.txt")))
+            .collect();
+        assert_eq!(report.modified, expected);
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn file_mode_extracts_only_files() {
+        assert_eq!(
+            file_mode(&EntryKind::File {
+                len: 1,
+                mtime: None,
+                mode: 0o640,
+                ctime: None,
+                ino: 0,
+                dev: 0,
+            }),
+            Some(0o640)
+        );
+        assert_eq!(file_mode(&EntryKind::Symlink(PathBuf::from("x"))), None);
+        assert_eq!(file_mode(&EntryKind::Fifo { mode: 0o644 }), None);
+    }
+    #[test]
+    fn apply_failure_order_matches_report_order() {
+        let (base, modified) = setup("failorder");
+        fs::write(modified.join("good.txt"), "good\n").unwrap();
+        let report = DiffReport {
+            added: vec![
+                PathBuf::from("block1/a.txt"),
+                PathBuf::from("good.txt"),
+                PathBuf::from("block2/b.txt"),
+            ],
+            ..Default::default()
+        };
+        let failures = apply_diff(&modified, &base, &report);
+        let rels: Vec<&PathBuf> = failures.iter().map(|(rel, _)| rel).collect();
+        assert_eq!(
+            rels,
+            vec![
+                &PathBuf::from("block1/a.txt"),
+                &PathBuf::from("block2/b.txt")
+            ],
+            "{failures:?}"
+        );
+        assert_eq!(fs::read_to_string(base.join("good.txt")).unwrap(), "good\n");
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
+    }
+
+    #[test]
+    fn apply_many_files_parallel_contents_and_modes() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        let (base, modified) = setup("applymany");
+        let mut added = Vec::new();
+        for i in 0..300 {
+            let rel = PathBuf::from(format!("d{i:03}/f.txt"));
+            fs::create_dir_all(modified.join(format!("d{i:03}"))).unwrap();
+            let path = modified.join(&rel);
+            fs::write(&path, format!("data-{i}")).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+            added.push(rel);
+        }
+        let report = DiffReport {
+            added,
+            ..Default::default()
+        };
+        let failures = apply_diff(&modified, &base, &report);
+        assert!(failures.is_empty(), "{failures:?}");
+        for i in [0usize, 7, 299] {
+            let path = base.join(format!("d{i:03}/f.txt"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("data-{i}"));
+            #[cfg(unix)]
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
+    }
+    #[test]
+    fn place_ready_parentless_dst_errors() {
+        let err = place_entry_from(Path::new("src"), Path::new(""), Path::new(""))
+            .err()
+            .unwrap();
+        assert!(err.contains("no parent"), "{err}");
+        let err = place_special_entry(Path::new(""), Path::new(""), "create symlink", &|_| Ok(()))
+            .err()
+            .unwrap();
+        assert!(err.contains("no parent"), "{err}");
+    }
+    #[cfg(not(unix))]
+    #[test]
+    fn symlink_and_fifo_entries_error_on_non_unix() {
+        assert!(symlink_entry(Path::new("t"), Path::new("l")).is_err());
+        assert!(fifo_entry(Path::new("l"), 0o666).is_err());
     }
 }

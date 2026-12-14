@@ -51,7 +51,7 @@ pub struct RunArgs {
     /// Keep the sandbox directory after exit (for debugging)
     #[arg(long = "keep-sandbox")]
     pub keep_sandbox: bool,
-    /// Kill the command after N seconds (exit code 137)
+    /// Stop the command after N seconds (SIGTERM to its process group, then SIGKILL)
     #[arg(long = "timeout", value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout: Option<u64>,
     /// Emit a single JSON report (never prompts unless --apply is also given)

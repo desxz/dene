@@ -374,7 +374,7 @@ fn timeout_kills_long_command_and_discards() {
         start.elapsed() < std::time::Duration::from_secs(4),
         "timeout did not kill the child promptly"
     );
-    assert_eq!(out.status.code(), Some(137), "{}", combined(&out));
+    assert_eq!(out.status.code(), Some(143), "{}", combined(&out));
     assert!(combined(&out).contains("Workspace untouched"));
     assert_eq!(p.read("src.txt").as_deref(), Some("hello\n"));
 }
@@ -683,7 +683,7 @@ fn run_cross_volume_uses_legacy_diff() {
     let tmp = std::env::temp_dir().join(format!("dene-xvol-run-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dene"))
+    let out = common::dene_command()
         .args(["run", "--", "sh", "-c", "true"])
         .current_dir("/System/Library/CoreServices")
         .env("TMPDIR", &tmp)
@@ -705,7 +705,7 @@ fn escaping_symlink_allowed_with_env_opt_in() {
     let p = Proj::new("symlink-allow");
     p.write("src.txt", "hello\n");
     let outside = escaping_fixture(&p);
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_dene"));
+    let mut cmd = common::dene_command();
     cmd.args([
         "run",
         "--apply",
@@ -780,4 +780,141 @@ fn no_network_flag_blocks_loopback() {
         "",
     );
     assert!(!out.status.success(), "{}", combined(&out));
+}
+
+#[test]
+fn apply_refused_when_sandbox_dir_unreadable() {
+    if running_as_root() {
+        return; // chmod 000 does not block root
+    }
+    let p = Proj::new("incomplete-apply");
+    p.write("sub/keep.txt", "important\n")
+        .write("top.txt", "top\n");
+    let out = p.dene(
+        &[
+            "run",
+            "--apply",
+            "--no-retain",
+            "--",
+            "sh",
+            "-c",
+            "chmod 000 sub; echo changed >> top.txt",
+        ],
+        "",
+    );
+    assert!(
+        !out.status.success(),
+        "apply must be refused: {}",
+        combined(&out)
+    );
+    assert_eq!(p.read("sub/keep.txt").as_deref(), Some("important\n"));
+    assert_eq!(
+        p.read("top.txt").as_deref(),
+        Some("top\n"),
+        "refusal must not partially apply"
+    );
+    assert!(combined(&out).contains("unreadable"), "{}", combined(&out));
+}
+
+#[test]
+fn timeout_kills_grandchildren() {
+    let p = Proj::new("timeout-group");
+    let pidfile = p.tmpdir.join("gc.pid");
+    let script = format!(
+        "sleep 60 >/dev/null 2>&1 & echo $! > {}; wait",
+        pidfile.display()
+    );
+    let out = p.dene(&["run", "--timeout", "1", "--", "sh", "-c", &script], "");
+    assert!(!out.status.success(), "{}", combined(&out));
+    let gc_pid: i32 = fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // A zombie has already been killed: on some Linux containers the
+    // orphaned grandchild is reparented to a PID 1 that does not reap
+    // it, and `kill -0` still succeeds for zombies.
+    let is_zombie = |pid: i32| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| {
+                s.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.trim_start().chars().next())
+            })
+            .is_some_and(|state| state == 'Z')
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut alive = true;
+    while std::time::Instant::now() < deadline {
+        let probe = std::process::Command::new("kill")
+            .args(["-0", &gc_pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !probe.is_ok_and(|s| s.success()) || is_zombie(gc_pid) {
+            alive = false;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if alive {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &gc_pid.to_string()])
+            .status();
+    }
+    assert!(!alive, "grandchild {gc_pid} survived the timeout kill");
+}
+
+#[test]
+fn timeout_kills_child_ignoring_sigterm() {
+    let p = Proj::new("timeout-term");
+    let start = std::time::Instant::now();
+    let out = p.dene(
+        &[
+            "run",
+            "--timeout",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "trap '' TERM; sleep 30",
+        ],
+        "",
+    );
+    assert!(!out.status.success(), "{}", combined(&out));
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(10),
+        "SIGTERM-ignoring child was not escalated to SIGKILL: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn apply_many_new_files_prints_full_change_list() {
+    let p = Proj::new("many-apply");
+    p.write("seed.txt", "seed\n");
+    let out = p.dene(
+        &[
+            "run",
+            "--apply",
+            "--no-retain",
+            "--",
+            "sh",
+            "-c",
+            "for i in $(seq 1 300); do echo x > new$i.txt; done",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let text = combined(&out);
+    let added_lines: Vec<&str> = text.lines().filter(|l| l.contains("  A  new")).collect();
+    assert_eq!(
+        added_lines.len(),
+        300,
+        "change list: {}",
+        &text[..text.len().min(2000)]
+    );
+    assert!(text.contains("A  new1.txt"), "{text}");
+    assert!(text.contains("A  new300.txt"), "{text}");
+    assert_eq!(p.read("new300.txt").as_deref(), Some("x\n"));
 }

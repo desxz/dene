@@ -17,6 +17,19 @@ use std::time::{Duration, Instant};
 /// the whole list (not one slot) is what lets `hammer` stop all workers.
 static ACTIVE_PIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
+/// Set when `hammer --fail-fast` gives up: any child spawned from then
+/// on is killed at registration too. Without this, a worker that was
+/// still snapshotting when its peer failed starts its command after
+/// the interrupt and runs it to completion (or forever).
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Cancel every child: kill the live ones now and refuse to let late
+/// ones run (registered children are killed immediately).
+pub fn cancel_children() {
+    CANCELLED.store(true, Ordering::SeqCst);
+    interrupt_children();
+}
+
 struct ChildRegistration(i32);
 
 /// Lock the active-pid list; a poisoned lock is recovered, never fatal.
@@ -30,11 +43,21 @@ impl Drop for ChildRegistration {
     }
 }
 
+/// Signal the child's whole process group (negative pid). The
+/// child leads its own group (see `build_command`'s `pre_exec`), so
+/// this reaches grandchildren a direct-pid signal would miss.
+/// Falls back to the direct pid when the group does not exist
+/// (yet): a just-spawned child may not have run `setpgid` yet.
+#[cfg(unix)]
+fn signal_group(pid: i32, sig: i32) {
+    if unsafe { libc::kill(-pid, sig) } != 0 {
+        unsafe { libc::kill(pid, sig) };
+    }
+}
+
 #[cfg(unix)]
 fn kill_pid(pid: i32) {
-    unsafe {
-        libc::kill(pid, libc::SIGINT);
-    }
+    signal_group(pid, libc::SIGINT);
 }
 
 /// Windows has no signal-to-process primitive in `libc`; interrupt
@@ -45,9 +68,10 @@ fn kill_pid(_pid: i32) {}
 
 fn register_child(pid: u32) -> ChildRegistration {
     lock_active().push(pid as i32);
-    // The signal may have arrived before this child was spawned
-    // (e.g. during a slow snapshot): interrupt it immediately.
-    if crate::INTERRUPTED.load(Ordering::SeqCst) {
+    // The signal (or a fail-fast cancellation) may have arrived
+    // before this child was spawned (e.g. during a slow snapshot):
+    // interrupt it immediately.
+    if crate::INTERRUPTED.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst) {
         kill_pid(pid as i32);
     }
     ChildRegistration(pid as i32)
@@ -182,7 +206,39 @@ fn build_command(
     let (program, args) = wrap_no_network(program, args, no_network);
     let mut cmd = Command::new(&program);
     cmd.args(&args).current_dir(cwd).envs(env.iter().cloned());
+    // Own process group: timeout/interrupt must reach the whole
+    // tree (shell scripts spawn compilers, servers, watchers), not
+    // just the direct child. One line on purpose: the closure body
+    // runs post-fork/pre-exec where coverage counters cannot follow
+    // (they die at execve), so the statement must share its line
+    // with the registration the parent executes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        #[rustfmt::skip]
+        unsafe { cmd.pre_exec(|| { libc::setpgid(0, 0); Ok(()) }) };
+    }
     cmd
+}
+
+/// Timeout escalation for unix children: SIGTERM to the process
+/// group, a short grace for cleanup, then SIGKILL. Returns the
+/// exit status when the child dies within the grace period.
+#[cfg(unix)]
+fn terminate_child_group(child: &mut std::process::Child) -> std::io::Result<Option<ExitStatus>> {
+    signal_group(child.id() as i32, libc::SIGTERM);
+    let grace = Instant::now() + Duration::from_millis(250);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= grace {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    signal_group(child.id() as i32, libc::SIGKILL);
+    Ok(None)
 }
 
 /// Wait for the child; with a timeout, poll so we can kill it.
@@ -201,6 +257,11 @@ fn wait_child(
             return Ok((status, false));
         }
         if Instant::now() >= deadline {
+            #[cfg(unix)]
+            if let Some(status) = terminate_child_group(child)? {
+                return Ok((status, true));
+            }
+            #[cfg(not(unix))]
             let _ = child.kill();
             return Ok((child.wait()?, true));
         }
@@ -383,20 +444,43 @@ pub fn apply_and_report(
         .collect()
 }
 
+/// The shared JSON envelope core (`schema_version: 1`) every
+/// command's `--json` output starts from; callers insert their
+/// command-specific fields. One site owns the version literal.
+pub(crate) fn envelope_map(
+    command: &str,
+    success: bool,
+    exit_code: i32,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    map.insert("command".to_string(), command.into());
+    map.insert("schema_version".to_string(), 1.into());
+    map.insert("success".to_string(), success.into());
+    map.insert("exit_code".to_string(), exit_code.into());
+    map
+}
+
+/// Merge a diff report's fields into an envelope object.
+pub(crate) fn merge_report(
+    envelope: &mut serde_json::Value,
+    report: &crate::diff_engine::DiffReport,
+) {
+    let obj = envelope.as_object_mut().unwrap();
+    for (k, v) in report.to_json().as_object().unwrap() {
+        obj.insert(k.clone(), v.clone());
+    }
+}
+
 /// Early-exit error that still honours the --json contract: agents get
 /// the same envelope, humans get the usual red line on stderr.
 pub fn report_error(command: &str, json: bool, code: i32, message: impl std::fmt::Display) -> i32 {
     if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "command": command,
-                "schema_version": 1,
-                "success": false,
-                "exit_code": code,
-                "error": message.to_string(),
-            })
-        );
+        let mut value = serde_json::Value::Object(envelope_map(command, false, code));
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("error".to_string(), message.to_string().into());
+        println!("{value}");
     } else {
         eprintln!("{} dene: {message}", crate::ui::red("✖"));
     }
@@ -431,18 +515,37 @@ mod tests {
         let _registration = register_child(child.id());
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut exited = false;
-        while Instant::now() < deadline {
-            if child.try_wait().unwrap().is_some() {
-                exited = true;
-                break;
-            }
+        while Instant::now() < deadline && !exited {
             std::thread::sleep(Duration::from_millis(10));
+            exited = child.try_wait().unwrap().is_some();
         }
         crate::INTERRUPTED.store(false, Ordering::SeqCst);
         let _ = child.wait();
         assert!(
             exited,
             "pre-interrupted child must be killed at registration"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_children_kills_late_registered_child() {
+        cancel_children();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let _registration = register_child(child.id());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut exited = false;
+        while Instant::now() < deadline && !exited {
+            std::thread::sleep(Duration::from_millis(10));
+            exited = child.try_wait().unwrap().is_some();
+        }
+        let _ = child.wait();
+        assert!(
+            exited,
+            "child registered after cancel_children must be killed"
         );
     }
 

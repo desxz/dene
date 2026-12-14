@@ -748,22 +748,23 @@ pub fn run(args: CiArgs) -> i32 {
                     } else {
                         DiffReport::default()
                     };
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "command": "ci",
-                            "schema_version": 1,
-                            "success": false,
-                            "exit_code": failed_code,
-                            "applied": false,
-                            "failed_step": { "index": idx + 1, "name": title },
-                            "stdout": failed_output.0,
-                            "stderr": failed_output.1,
-                            "discarded_changes": discarded.to_json(),
-                            "steps_run": steps_run,
-                            "steps_skipped": steps_skipped,
-                        })
+                    let mut value = serde_json::Value::Object(crate::runner::envelope_map(
+                        "ci",
+                        false,
+                        failed_code,
+                    ));
+                    let obj = value.as_object_mut().unwrap();
+                    obj.insert("applied".to_string(), false.into());
+                    obj.insert(
+                        "failed_step".to_string(),
+                        serde_json::json!({ "index": idx + 1, "name": title }),
                     );
+                    obj.insert("stdout".to_string(), failed_output.0.into());
+                    obj.insert("stderr".to_string(), failed_output.1.into());
+                    obj.insert("discarded_changes".to_string(), discarded.to_json());
+                    obj.insert("steps_run".to_string(), steps_run.into());
+                    obj.insert("steps_skipped".to_string(), steps_skipped.into());
+                    println!("{value}");
                 } else {
                     println!(
                         "{} CI aborted at step {} \"{title}\" (exit code {failed_code}). Workspace untouched.",
@@ -792,20 +793,17 @@ pub fn run(args: CiArgs) -> i32 {
             apply_and_report(ws.path(), &source, &report)
         };
         let success = failures.is_empty();
-        let mut value = serde_json::json!({
-            "command": "ci",
-            "schema_version": 1,
-            "success": success,
-            "exit_code": if success { 0 } else { 1 },
-            "applied": !args.discard && success,
-            "apply_failures": failures,
-            "steps_run": steps_run,
-            "steps_skipped": steps_skipped,
-        });
+        let mut value = serde_json::Value::Object(crate::runner::envelope_map(
+            "ci",
+            success,
+            if success { 0 } else { 1 },
+        ));
         let obj = value.as_object_mut().unwrap();
-        for (k, v) in report.to_json().as_object().unwrap() {
-            obj.insert(k.clone(), v.clone());
-        }
+        obj.insert("applied".to_string(), (!args.discard && success).into());
+        obj.insert("apply_failures".to_string(), serde_json::json!(failures));
+        obj.insert("steps_run".to_string(), steps_run.into());
+        obj.insert("steps_skipped".to_string(), steps_skipped.into());
+        crate::runner::merge_report(&mut value, &report);
         println!("{value}");
         return if success { 0 } else { 1 };
     }

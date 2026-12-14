@@ -323,3 +323,40 @@ fn base_snapshot_failure_is_json_error() {
         "{v}"
     );
 }
+
+#[test]
+fn fail_fast_interrupts_sleeping_peers() {
+    let p = Proj::new("hammer-ff");
+    p.write("src.txt", "hello\n").write("target/.keep", "");
+    // First invocation (shared counter in the symlinked target/)
+    // fails at once; later invocations sleep long. Fail-fast must
+    // interrupt the sleeping peer instead of waiting out its sleep.
+    // No lock directory: a peer killed while holding it would leave
+    // the lock stale and the spinner looping forever.
+    let script = "n=$(cat target/count 2>/dev/null || echo 0); n=$((n+1)); \
+                  echo $n > target/count; \
+                  if [ $n -eq 1 ]; then exit 3; fi; \
+                  exec sleep 30";
+    let start = std::time::Instant::now();
+    let out = p.dene(
+        &[
+            "hammer",
+            "-n",
+            "4",
+            "-j",
+            "2",
+            "--fail-fast",
+            "--",
+            "sh",
+            "-c",
+            script,
+        ],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(15),
+        "fail-fast did not interrupt the sleeping peer: {:?}",
+        start.elapsed()
+    );
+}

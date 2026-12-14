@@ -2,7 +2,10 @@
 //! budget eviction, and the delta checkpoint retained before a run
 //! applies its changes.
 
-use super::manifest::{Manifest, capture_preimage, path_strings, write_manifest};
+use super::manifest::{
+    Manifest, capture_entries_parallel, entry_to_manifest, path_strings, preimage_kind,
+    write_manifest, write_sidecar,
+};
 use super::store::{ensure_store, evict_to_budget, gc_throttled};
 use super::*;
 
@@ -130,7 +133,19 @@ pub(crate) fn try_retain_delta(
     let label = format!("run-{}", now_nanos());
     create_run_delta(workspace, report, &label)
         .ok()
-        .map(|m| m.label)
+        .and_then(|m| {
+            ensure_store()
+                .ok()
+                .and_then(|root| surviving_label(&root, &m))
+        })
+}
+
+/// The meta's label if that checkpoint still exists in the store,
+/// else None: budget eviction inside create may already have
+/// dropped the just-kept delta, and callers must not announce a
+/// checkpoint that is already gone.
+pub(super) fn surviving_label(root: &Path, meta: &Meta) -> Option<String> {
+    find_meta(root, &meta.workspace, &meta.label).map(|_| meta.label.clone())
 }
 
 /// Prune automatic checkpoints, then reclaim their blobs (throttled).
@@ -168,11 +183,22 @@ pub(super) fn create_run_delta_at(
         ));
     }
     let mut manifest = Manifest::default();
+    // Files capture in parallel (hash+clone); symlinks/fifos are
+    // metadata-only and stay inline. Order inside the manifest is
+    // irrelevant (deltas apply into a map); errors keep the same
+    // "cannot capture {rel}: ..." strings as the serial path.
+    let mut pending: Vec<(PathBuf, crate::diff_engine::EntryKind, Option<String>)> = Vec::new();
     for rel in report.modified.iter().chain(&report.deleted) {
-        manifest
-            .upserts
-            .push(capture_preimage(root, workspace, rel)?);
+        match preimage_kind(workspace, rel)? {
+            kind @ crate::diff_engine::EntryKind::File { .. } => {
+                pending.push((rel.clone(), kind, None));
+            }
+            other => manifest.upserts.push(entry_to_manifest(rel, &other, "")),
+        }
     }
+    manifest
+        .upserts
+        .extend(capture_entries_parallel(root, workspace, pending)?);
     write_manifest(root, id, &manifest)?;
     let meta = Meta {
         label: label.to_string(),
@@ -184,9 +210,7 @@ pub(super) fn create_run_delta_at(
         added_dirs: path_strings(&report.added_dirs),
         deleted_dirs: path_strings(&report.deleted_dirs),
     };
-    let sidecar = root.join(format!("{id}.json"));
-    fs::write(&sidecar, serde_json::to_string_pretty(&meta).unwrap())
-        .map_err(|e| format!("cannot write {}: {e}", sidecar.display()))?;
+    write_sidecar(root, id, &meta)?;
     let policy = retention_policy();
     prune_and_gc(root, &key, "run-", policy.keep_run, "run");
     evict_to_budget(root, policy.budget_bytes);
