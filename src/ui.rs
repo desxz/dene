@@ -1,5 +1,5 @@
 use std::io::{IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn styled(code: &str, text: &str, enabled: bool) -> String {
     if enabled {
@@ -71,8 +71,8 @@ pub fn change_line(status: &str, rel: &Path, base: &Path, modified: &Path) -> St
 pub(crate) fn change_line_with(
     status: &str,
     rel: &Path,
-    base_of: &dyn Fn(&Path) -> std::path::PathBuf,
-    mod_of: &dyn Fn(&Path) -> std::path::PathBuf,
+    base_of: &(dyn Fn(&Path) -> std::path::PathBuf + Sync),
+    mod_of: &(dyn Fn(&Path) -> std::path::PathBuf + Sync),
 ) -> String {
     let stats = crate::diff_engine::line_stats_paths(&base_of(rel), &mod_of(rel));
     let suffix = match (status, stats) {
@@ -84,6 +84,41 @@ pub(crate) fn change_line_with(
     format!("  {status}  {}{suffix}", rel.display())
 }
 
+/// Change lines for one status block, computed in parallel chunks
+/// for large blocks; output order matches the report's order.
+fn change_lines(
+    status: &str,
+    rels: &[PathBuf],
+    base_of: &(dyn Fn(&Path) -> std::path::PathBuf + Sync),
+    mod_of: &(dyn Fn(&Path) -> std::path::PathBuf + Sync),
+) -> Vec<String> {
+    if rels.len() <= 1 {
+        return rels
+            .iter()
+            .map(|rel| change_line_with(status, rel, base_of, mod_of))
+            .collect();
+    }
+    let workers = rels.len().div_ceil(256).clamp(1, 8);
+    let chunk = rels.len().div_ceil(workers).max(1);
+    let parts: Vec<Vec<String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = rels
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|rel| change_line_with(status, rel, base_of, mod_of))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("change line worker panicked"))
+            .collect()
+    });
+    parts.into_iter().flatten().collect()
+}
+
 /// Print the change list shared by `run` and `ci` summaries.
 pub fn print_change_list(report: &crate::diff_engine::DiffReport, base: &Path, modified: &Path) {
     print_change_list_with(report, &|r| base.join(r), &|r| modified.join(r));
@@ -93,21 +128,21 @@ pub fn print_change_list(report: &crate::diff_engine::DiffReport, base: &Path, m
 /// its file (blob-store paths for manifest checkpoints).
 pub(crate) fn print_change_list_with(
     report: &crate::diff_engine::DiffReport,
-    base_of: &dyn Fn(&Path) -> std::path::PathBuf,
-    mod_of: &dyn Fn(&Path) -> std::path::PathBuf,
+    base_of: &(dyn Fn(&Path) -> PathBuf + Sync),
+    mod_of: &(dyn Fn(&Path) -> PathBuf + Sync),
 ) {
     if report.is_empty() {
         println!("  (no changes)");
         return;
     }
-    for rel in &report.modified {
-        println!("{}", change_line_with("M", rel, base_of, mod_of));
-    }
-    for rel in &report.added {
-        println!("{}", change_line_with("A", rel, base_of, mod_of));
-    }
-    for rel in &report.deleted {
-        println!("{}", change_line_with("D", rel, base_of, mod_of));
+    for (status, rels) in [
+        ("M", &report.modified),
+        ("A", &report.added),
+        ("D", &report.deleted),
+    ] {
+        for line in change_lines(status, rels, base_of, mod_of) {
+            println!("{line}");
+        }
     }
     for rel in &report.added_dirs {
         println!("  A  {}/", rel.display());

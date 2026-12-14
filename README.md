@@ -310,7 +310,7 @@ workspace is guaranteed untouched.
 | `--discard` | Never apply (dry-run) |
 | `--no-cache-bypass` | Fully isolate cache dirs too (`target/` is cloned, not symlinked) |
 | `--keep-sandbox` | Keep the sandbox after exit and print its path (debugging) |
-| `--timeout <s>` | Kill the command after N seconds (exit code 137) |
+| `--timeout <s>` | Stop the command after N seconds (SIGTERM to its process group, then SIGKILL) |
 | `--json` | One JSON report on stdout; never prompts unless `--apply` is also given |
 | `--no-network` | Block all network access for the command, loopback included (macOS `sandbox-exec` / Linux network namespace) |
 
@@ -418,7 +418,7 @@ successful-but-regretted command can be undone too.
 | Wrapped command succeeds (changes applied or discarded) | 0 |
 | Wrapped command/step fails | the command's own exit code |
 | Executable not found | 127 |
-| Killed by `--timeout` | 137 |
+| Stopped by `--timeout` | 143 (137 if SIGTERM is ignored) |
 | Changes could not be written back | 1 |
 | `hammer`: flaky or deterministic failure | 1 |
 | Interrupted (Ctrl+C/SIGINT) | 130 |
@@ -552,7 +552,7 @@ still read.
 Measured numbers, method and ceilings live in
 [`docs/performance.md`](docs/performance.md) and are reproducible with
 `scripts/bench.sh` (add `--check` to fail on a regression). On a 10k-file
-tree: `dene run` ~0.28 s, first checkpoint ~1.1 s, warm checkpoint
+tree: `dene run` ~0.25 s, first checkpoint ~1.0 s, warm checkpoint
 ~0.05 s, `hammer` ~0.1 s per run.
 
 ## Platform support
@@ -576,6 +576,9 @@ Linux prebuilt binaries require glibc ≥ 2.35 (Ubuntu 22.04 era).
 - **Special files.** Sockets and device nodes are not cloned or
   applied. Applying a change to one name of a hardlinked file
   replaces that name, breaking the link.
+- **Windows: symlinks and FIFOs are not cloned into sandboxes**,
+  and applying a symlink change reports an error rather than
+  writing it.
 - **Symlinks escaping the workspace are neutralized** in sandboxes
   (replaced by a dangling link, with a warning) so commands cannot
   write outside the tree through them; set

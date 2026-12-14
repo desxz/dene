@@ -6,6 +6,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `dene run --apply` no longer deletes workspace files when part of
+  the sandbox tree is unreadable (e.g. a directory the command
+  `chmod 000`s): incomplete diffs are refused wholesale.
+- Corrupt or torn checkpoint manifests now fail hard instead of
+  resolving to an empty tree (which could delete workspace files on
+  restore or let GC delete referenced blobs); manifest and sidecar
+  writes are atomic (tmp + rename).
+- Timeout/interrupt now signal the command's whole process group
+  (SIGTERM, short grace, then SIGKILL): grandchildren no longer
+  leak past killed shells into later `hammer` iterations. Timeout
+  exit code is 143 (137 only when SIGTERM is ignored).
+- `hammer --fail-fast` interrupts in-flight runs instead of only
+  stopping new launches; failed hardlink relinks in worker reset
+  no longer report a diverged worker as pristine.
+- Hook classification: `env FOO=1 sed -i`, `time sed -i`,
+  `stdbuf`/`timeout` wrappers (also inside `$(...)`) no longer hide
+  the real verb from in-place/substitution checks.
+
+### Changed
+
+- Snapshot creation on macOS clones the whole tree with one kernel
+  `clonefile` (wide single-directory workspaces: 1.8 s → 0.3 s on
+  the 10k-file bench); placement, line stats, byte compares, and
+  run-delta capture run in parallel. A same-size edit in a 300 MB
+  file's turn checkpoint drops from 1.78 s to 0.17 s (hardware
+  SHA-256 via the `sha2` crate + single-hash capture against the
+  stored hash).
+- Checkpoint manifests are now binary (postcard, `DENE-MF2`
+  header; ~35% smaller) with legacy JSON manifests still readable.
+  Blobs materialize atomically (tmp + rename) and restore verifies
+  blob length against the manifest.
+- Windows: applying a symlink/fifo change now reports an error
+  instead of silently succeeding without writing it.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added

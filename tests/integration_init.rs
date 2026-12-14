@@ -1413,7 +1413,7 @@ fn hook_env_switches_and_unknown_agent() {
 #[test]
 fn hook_oversized_stdin_passes_through() {
     let p = Proj::new("hook-bigstdin");
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_dene"));
+    let mut cmd = common::dene_command();
     cmd.args(["hook", "claude"])
         .current_dir(&p.dir)
         .env("TMPDIR", &p.tmpdir)

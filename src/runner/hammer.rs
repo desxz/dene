@@ -138,6 +138,12 @@ pub fn run(args: HammerArgs) -> i32 {
                     }
                     if code != 0 {
                         any_failed.store(true, Ordering::SeqCst);
+                        if fail_fast {
+                            // Cancel peers still in-flight instead of
+                            // letting them run to completion; children
+                            // spawned after this point die at registration.
+                            crate::runner::cancel_children();
+                        }
                     }
                     lock_results(results).push(RunResult {
                         run: run_no,
@@ -183,24 +189,25 @@ pub fn run(args: HammerArgs) -> i32 {
                 })
             })
             .collect();
-        println!(
-            "{}",
-            serde_json::json!({
-                "command": "hammer",
-                "schema_version": 1,
-                "success": final_code == 0,
-                "exit_code": final_code,
-                "runs": total_runs,
-                "completed": completed,
-                "passed": passed,
-                "failed": failed,
-                "flaky": flaky,
-                "deterministic_failure": passed == 0 && !interrupted,
-                "interrupted": interrupted,
-                "avg_duration_ms": avg_ms,
-                "results": arr,
-            })
+        let mut value = serde_json::Value::Object(crate::runner::envelope_map(
+            "hammer",
+            final_code == 0,
+            final_code,
+        ));
+        let obj = value.as_object_mut().unwrap();
+        obj.insert("runs".to_string(), total_runs.into());
+        obj.insert("completed".to_string(), completed.into());
+        obj.insert("passed".to_string(), passed.into());
+        obj.insert("failed".to_string(), failed.into());
+        obj.insert("flaky".to_string(), flaky.into());
+        obj.insert(
+            "deterministic_failure".to_string(),
+            (passed == 0 && !interrupted).into(),
         );
+        obj.insert("interrupted".to_string(), interrupted.into());
+        obj.insert("avg_duration_ms".to_string(), serde_json::json!(avg_ms));
+        obj.insert("results".to_string(), serde_json::Value::Array(arr));
+        println!("{value}");
     } else if interrupted {
         println!(
             "{} Interrupted: {completed}/{total_runs} runs completed.",

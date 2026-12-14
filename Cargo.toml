@@ -21,6 +21,15 @@ clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10"
 serde_json = "1"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 similar = "2"
 libc = "0.2"
 ctrlc = { version = "3", features = ["termination"] }
+
+# sha2's asm backend (sha2-asm) fails to build under MSVC on Windows;
+# Windows gets the plain crate (its x86 SHA-NI path needs no asm crate).
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+sha2 = "0.10"
