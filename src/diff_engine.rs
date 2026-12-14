@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH as UNIX_EPOCH_CONST};
+use std::time::SystemTime;
 
 #[derive(Debug, Default)]
 pub struct DiffReport {
@@ -113,13 +113,15 @@ fn entry_or_flag<T>(
 /// Single source of truth so collect, the snapshot scan index,
 /// and checkpoint capture always agree on fingerprint values.
 pub(crate) fn stat_fields(md: &fs::Metadata) -> (u32, Option<SystemTime>, u64, u64) {
+    #[cfg(not(unix))]
+    let _ = md;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         (
             md.permissions().mode(),
             Some(
-                UNIX_EPOCH_CONST
+                std::time::UNIX_EPOCH
                     + std::time::Duration::new(md.ctime() as u64, md.ctime_nsec() as u32),
             ),
             md.ino(),

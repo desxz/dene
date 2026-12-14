@@ -24,7 +24,9 @@ pub use create::{clone_one_file, create_snapshot};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -32,12 +34,16 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 /// the sandbox root). Diffing normalizes both the original escaping
 /// target and this blocked target to one sentinel so a no-op run
 /// never reports (or applies) a rewritten link.
+#[cfg(unix)]
 pub(crate) const BLOCKED_SYMLINK_TARGET: &str = ".dene-blocked-symlink-target";
 
+#[cfg(unix)]
 static FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
 static SYMLINK_WARNED: AtomicBool = AtomicBool::new(false);
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(unix)]
 fn warn_fallback_once() {
     // Hook processes are one-shot: without this, every turn on a
     // copy-fallback filesystem repeats the warning. DENE_QUIET=1
@@ -119,7 +125,6 @@ impl SnapshotHandle {
         // (atomic, same volume) and let a background `rm` reap it,
         // so the command returns immediately. A replaced root is
         // handled synchronously (never recursed through).
-        #[cfg(unix)]
         if detach_cleanup(&self.path) {
             return;
         }

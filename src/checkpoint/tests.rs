@@ -1673,7 +1673,6 @@ fn same_size_edits_recapture_and_touched_reuse_blob() {
 
 #[test]
 fn same_content_fingerprint_and_hash_paths() {
-    use crate::diff_engine::EntryKind;
     let root = std::env::temp_dir().join(format!("dene-ckpt-samec-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let ws = root.join("ws");
@@ -1728,6 +1727,7 @@ fn same_content_fingerprint_and_hash_paths() {
     assert!(!same_content(&retained, &file));
     #[cfg(unix)]
     {
+        use crate::diff_engine::EntryKind;
         // Non-file retained entry against a readable file: the
         // fingerprint differs and the File destructure falls through.
         fs::remove_file(&file).unwrap();

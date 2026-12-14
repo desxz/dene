@@ -552,7 +552,7 @@ fn exec_contents(
 
 /// Relative paths of excluded entries (first match wins; excluded
 /// directories are not descended into).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 pub(super) fn collect_excluded(
     dir: &Path,
     rel_base: &Path,
@@ -578,7 +578,7 @@ pub(super) fn collect_excluded(
 /// (cache dirs and `.deneignore`/`.snapignore` matches). Mounted above the source
 /// layer, these symlinks shadow the real dirs, so excluded caches are
 /// shared without walking them — no whiteout per file.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 pub(super) fn build_excluded_links(
     source: &Path,
     links_root: &Path,
@@ -603,7 +603,7 @@ pub(super) fn build_excluded_links(
 /// self-referential FUSE mount that wedges every walk through it.
 /// The copy path already skips the sandbox subtree explicitly, so
 /// overlay snapshots must decline this case.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 pub(super) fn target_inside_source(source: &Path, target_parent: &Path) -> bool {
     let source_abs = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
     let parent_abs =
@@ -712,7 +712,7 @@ pub(super) fn warn_blocked_symlink_once() {
 
 /// Does any symlink under `dir` resolve outside `root`? Read errors
 /// count as escaping (conservative: callers fall back to copying).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 pub(super) fn has_escaping_symlink(dir: &Path, root: &Path) -> bool {
     let Ok(rd) = fs::read_dir(dir) else {
         return true;
