@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
-use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH as UNIX_EPOCH_CONST};
@@ -54,7 +53,7 @@ pub(crate) enum EntryKind {
         /// Metadata-change time and identity (git index stat data):
         /// part of the capture fingerprint so a same-mtime content
         /// replacement (cp -p, tar, touch -d) cannot masquerade as
-        /// unchanged. Diff equality (same_entry) ignores these.
+        /// unchanged. Diff equality (entry_eq_shallow) ignores these.
         ctime: Option<SystemTime>,
         ino: u64,
         dev: u64,
@@ -118,6 +117,20 @@ pub(crate) fn stat_fields(md: &fs::Metadata) -> (u32, Option<SystemTime>, u64, u
     #[cfg(not(unix))]
     {
         (0, None, 0, 0)
+    }
+}
+
+/// The `EntryKind::File` a metadata snapshot describes: the single
+/// construction used by collect and checkpoint fingerprint checks.
+pub(crate) fn file_entry_of(md: &fs::Metadata) -> EntryKind {
+    let (mode, ctime, ino, dev) = stat_fields(md);
+    EntryKind::File {
+        len: md.len(),
+        mtime: md.modified().ok(),
+        mode,
+        ctime,
+        ino,
+        dev,
     }
 }
 
@@ -328,36 +341,28 @@ fn collect_one(
     };
     out.2 |= md.is_none() && !strict;
     let Some(md) = md else { return Ok(()) };
-    let (mode, ctime, ino, dev) = stat_fields(&md);
-    out.0.insert(
-        rel,
-        EntryKind::File {
-            len: md.len(),
-            mtime: md.modified().ok(),
-            mode,
-            ctime,
-            ino,
-            dev,
-        },
-    );
+    out.0.insert(rel, file_entry_of(&md));
     Ok(())
 }
 
-pub(crate) fn file_hash(path: &Path) -> Option<u64> {
-    // Streamed hash: consulted only when len+mtime disagree, and never
-    // holds a whole (possibly huge) file in memory. None on read error —
-    // callers treat that as "changed", which is the safe direction.
-    let mut file = fs::File::open(path).ok()?;
-    let mut h = DefaultHasher::new();
-    let mut buf = [0u8; 65536];
+/// Byte-wise equality with early exit: stops at the first differing
+/// chunk instead of reading both files to completion (the common
+/// case for same-size different content). Any IO error counts as
+/// "changed", which is the safe direction for a diff.
+pub(crate) fn files_equal(a_path: &Path, b_path: &Path) -> bool {
+    let (fa, fb) = (fs::File::open(a_path), fs::File::open(b_path));
+    let (Ok(mut fa), Ok(mut fb)) = (fa, fb) else {
+        return false;
+    };
+    let mut bufa = [0u8; 65536];
+    let mut bufb = [0u8; 65536];
     loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => buf[..n].hash(&mut h),
-            Err(_) => return None,
+        match (fa.read(&mut bufa), fb.read(&mut bufb)) {
+            (Ok(0), Ok(0)) => return true,
+            (Ok(na), Ok(nb)) if na == nb && bufa[..na] == bufb[..nb] => {}
+            _ => return false,
         }
     }
-    Some(h.finish())
 }
 
 /// Probe the modified tree's filesystem timestamp resolution: write a
@@ -393,17 +398,18 @@ pub(crate) fn mtime_trusted(root: &Path) -> bool {
     probe(root).unwrap_or(false)
 }
 
-pub(crate) fn same_entry(
+/// Shallow entry equality: decides without reading file bytes when
+/// it can. `None` means "both files, same len+mode, fingerprint not
+/// trusted — the caller must compare bytes (`files_equal`)".
+pub(crate) fn entry_eq_shallow(
     a: &EntryKind,
     b: &EntryKind,
-    a_path: &Path,
-    b_path: &Path,
     trust_mtime: bool,
     strict_fp: bool,
-) -> bool {
+) -> Option<bool> {
     match (a, b) {
-        (EntryKind::Symlink(x), EntryKind::Symlink(y)) => x == y,
-        (EntryKind::Fifo { mode: a }, EntryKind::Fifo { mode: b }) => a == b,
+        (EntryKind::Symlink(x), EntryKind::Symlink(y)) => Some(x == y),
+        (EntryKind::Fifo { mode: a }, EntryKind::Fifo { mode: b }) => Some(a == b),
         (
             EntryKind::File {
                 len: la,
@@ -423,7 +429,7 @@ pub(crate) fn same_entry(
             },
         ) => {
             if la != lb || oa != ob {
-                return false;
+                return Some(false);
             }
             // With strict_fp (manifest comparisons against the same
             // workspace files), a forged mtime alone is not enough:
@@ -432,14 +438,11 @@ pub(crate) fn same_entry(
             // pass strict_fp=false and ignore identity fields.
             let fp_ok = !strict_fp || (ca == cb && ia == ib && da == db);
             if ma.is_some() && ma == mb && trust_mtime && fp_ok {
-                return true;
+                return Some(true);
             }
-            matches!(
-                (file_hash(a_path), file_hash(b_path)),
-                (Some(x), Some(y)) if x == y
-            )
+            None
         }
-        _ => false,
+        _ => Some(false),
     }
 }
 
@@ -525,29 +528,37 @@ fn normalize_for_diff(_files: &mut BTreeMap<PathBuf, EntryKind>, _root: &Path) {
 pub(crate) fn diff_collected(
     base: &(BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>),
     modified: &(BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>),
-    base_path_of: &dyn Fn(&Path) -> PathBuf,
-    mod_path_of: &dyn Fn(&Path) -> PathBuf,
+    base_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
+    mod_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
     trust_mtime: bool,
     strict_fp: bool,
 ) -> DiffReport {
     let (base_files, base_dirs) = base;
     let (mod_files, mod_dirs) = modified;
     let mut report = DiffReport::default();
+    // First pass: shallow verdicts. Same-len+mode files whose
+    // fingerprint cannot be trusted become byte-compare candidates,
+    // resolved in parallel below; the report keeps `mod_files`
+    // iteration order regardless of resolution order.
+    let mut shallow_modified: std::collections::HashSet<&PathBuf> =
+        std::collections::HashSet::new();
+    let mut candidates: Vec<&PathBuf> = Vec::new();
     for (rel, new) in mod_files {
         match base_files.get(rel) {
             None => report.added.push(rel.clone()),
-            Some(old) => {
-                if !same_entry(
-                    old,
-                    new,
-                    &base_path_of(rel),
-                    &mod_path_of(rel),
-                    trust_mtime,
-                    strict_fp,
-                ) {
-                    report.modified.push(rel.clone());
+            Some(old) => match entry_eq_shallow(old, new, trust_mtime, strict_fp) {
+                Some(true) => {}
+                Some(false) => {
+                    shallow_modified.insert(rel);
                 }
-            }
+                None => candidates.push(rel),
+            },
+        }
+    }
+    let changed = hash_changed_candidates(candidates, base_path_of, mod_path_of);
+    for rel in mod_files.keys() {
+        if shallow_modified.contains(rel) || changed.contains(rel) {
+            report.modified.push(rel.clone());
         }
     }
     for rel in base_files.keys() {
@@ -570,6 +581,50 @@ pub(crate) fn diff_collected(
         .cloned()
         .collect();
     report
+}
+
+/// Byte-compare same-len+mode candidates (fingerprint untrusted)
+/// across up to 8 scoped workers; returns the changed subset.
+fn hash_changed_candidates(
+    candidates: Vec<&PathBuf>,
+    base_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
+    mod_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
+) -> std::collections::HashSet<PathBuf> {
+    fn is_changed(
+        rel: &Path,
+        base_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
+        mod_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
+    ) -> Option<PathBuf> {
+        (!files_equal(&base_path_of(rel), &mod_path_of(rel))).then(|| rel.to_path_buf())
+    }
+    if candidates.len() <= 1 {
+        return candidates
+            .into_iter()
+            .filter_map(|rel| is_changed(rel, base_path_of, mod_path_of))
+            .collect();
+    }
+    let workers = candidates.len().div_ceil(256).clamp(1, 8);
+    let chunk = candidates.len().div_ceil(workers).max(1);
+    let results: Vec<HashSet<PathBuf>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .filter_map(|rel| is_changed(rel, base_path_of, mod_path_of))
+                        .collect()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("hash worker panicked"))
+            .collect()
+    });
+    results.into_iter().fold(HashSet::new(), |mut acc, part| {
+        acc.extend(part);
+        acc
+    })
 }
 
 /// Copy one entry (file or symlink) from `src_root` onto `dst_root`,
@@ -1173,7 +1228,10 @@ mod tests {
     #[test]
     fn hash_of_directory_is_none() {
         let (base, _modified) = setup("hashdir");
-        assert_eq!(file_hash(&base), None);
+        assert!(
+            !files_equal(&base, &base),
+            "directories never compare equal"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1314,5 +1372,67 @@ mod tests {
         let ok: Option<u32> =
             entry_or_flag(Ok(7), false, &mut incomplete, "list", Path::new("d")).unwrap();
         assert_eq!(ok, Some(7));
+    }
+    #[test]
+    fn files_equal_cases() {
+        let root = std::env::temp_dir().join(format!("dene-eq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.bin");
+        let b = root.join("b.bin");
+        fs::write(&a, vec![b'x'; 200_000]).unwrap();
+        fs::write(&b, vec![b'x'; 200_000]).unwrap();
+        assert!(files_equal(&a, &b));
+        // Differ at the last byte.
+        let mut data = vec![b'x'; 200_000];
+        data[199_999] = b'y';
+        fs::write(&b, &data).unwrap();
+        assert!(!files_equal(&a, &b));
+        // Common prefix, different length.
+        fs::write(&b, vec![b'x'; 100_000]).unwrap();
+        assert!(!files_equal(&a, &b));
+        // Missing and directory paths are never equal.
+        assert!(!files_equal(&a, &root.join("missing")));
+        assert!(
+            !files_equal(&root, &a),
+            "reading a directory fails -> changed"
+        );
+        // Empty files are equal.
+        fs::write(&a, b"").unwrap();
+        fs::write(&b, b"").unwrap();
+        assert!(files_equal(&a, &b));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diff_collected_parallel_hash_candidates_keep_order() {
+        let (base, modified) = setup("parhash");
+        for i in 0..300 {
+            let name = format!("f{i:03}.txt");
+            fs::write(base.join(&name), format!("value-{i:03}\n")).unwrap();
+            // Same len; even indexes changed byte 0, odd unchanged but
+            // with a differing mtime so they reach the byte compare.
+            let content = if i % 2 == 0 {
+                format!("Value-{i:03}\n")
+            } else {
+                format!("value-{i:03}\n")
+            };
+            let path = modified.join(&name);
+            fs::write(&path, content).unwrap();
+            let later = base.join(&name).metadata().unwrap().modified().unwrap()
+                + std::time::Duration::from_secs(60);
+            let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(later))
+                .unwrap();
+            drop(f);
+        }
+        let report = compute_diff(&base, &modified, &[]);
+        let expected: Vec<PathBuf> = (0..300)
+            .step_by(2)
+            .map(|i| PathBuf::from(format!("f{i:03}.txt")))
+            .collect();
+        assert_eq!(report.modified, expected);
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
     }
 }

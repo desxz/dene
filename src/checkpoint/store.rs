@@ -51,16 +51,27 @@ pub(super) fn materialize_blob(
     shards: &mut HashSet<PathBuf>,
 ) -> Option<String> {
     let hash = crate::sha256::hash_file_hex(src)?;
-    let dst = blob_path(root, &hash);
+    materialize_blob_with_hash(root, src, &hash, shards)
+}
+
+/// Clone `src` to the blob path for an already-known content hash
+/// (capture probed the hash against the previous manifest entry).
+pub(super) fn materialize_blob_with_hash(
+    root: &Path,
+    src: &Path,
+    hash: &str,
+    shards: &mut HashSet<PathBuf>,
+) -> Option<String> {
+    let dst = blob_path(root, hash);
     ensure_shard(dst.parent()?, shards).ok()?;
     match crate::backend::clone_one_file(src, &dst) {
-        Ok(()) => Some(hash),
+        Ok(()) => Some(hash.to_string()),
         // Content addresses make concurrent writers harmless: the
         // blob already exists, and any non-file squatter is refused.
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => fs::symlink_metadata(&dst)
             .ok()
             .filter(|md| md.is_file())
-            .map(|_| hash),
+            .map(|_| hash.to_string()),
         Err(_) => None,
     }
 }

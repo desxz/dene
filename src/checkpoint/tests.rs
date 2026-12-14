@@ -1204,6 +1204,7 @@ fn capture_entries_parallel_handles_specials_and_errors() {
         vec![(
             PathBuf::from("link"),
             EntryKind::Symlink(PathBuf::from("a.txt")),
+            None,
         )],
     )
     .unwrap();
@@ -1226,6 +1227,7 @@ fn capture_entries_parallel_handles_specials_and_errors() {
                         ino: 0,
                         dev: 0,
                     },
+                    None,
                 ),
                 (
                     PathBuf::from("b.txt"),
@@ -1237,6 +1239,7 @@ fn capture_entries_parallel_handles_specials_and_errors() {
                         ino: 0,
                         dev: 0,
                     },
+                    None,
                 ),
             ],
         )
@@ -1327,6 +1330,7 @@ fn capture_many_same_shard_files_creates_one_blob() {
                 ino: 0,
                 dev: 0,
             },
+            None,
         ));
     }
     let entries = capture_entries_parallel(&root, &ws, pending).unwrap();
@@ -1492,4 +1496,163 @@ fn write_manifest_under_a_file_errors() {
         .unwrap();
     assert!(err.contains("cannot write"), "{err}");
     let _ = fs::remove_file(&root);
+}
+
+#[test]
+fn same_size_edits_recapture_and_touched_reuse_blob() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-probe-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    for i in 0..300 {
+        fs::write(ws.join(format!("f{i:03}.txt")), format!("content-{i:03}\n")).unwrap();
+    }
+    create_at(&root, &ws, "base", "").unwrap();
+    assert_eq!(blob_files(&root).len(), 300);
+    // Two same-size edits (fingerprint changes, content differs) and
+    // one touch (mtime only). The edits must recapture; the touch
+    // must reuse its blob via the stored hash.
+    fs::write(ws.join("f000.txt"), "Content-000\n").unwrap();
+    fs::write(ws.join("f001.txt"), "Content-001\n").unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(ws.join("f002.txt"))
+        .unwrap();
+    f.set_times(fs::FileTimes::new().set_modified(later))
+        .unwrap();
+    drop(f);
+    create_at(&root, &ws, "second", "").unwrap();
+    assert_eq!(
+        blob_files(&root).len(),
+        302,
+        "only the two edits store new blobs"
+    );
+    restore_at(&root, &ws, "second", true).unwrap();
+    assert_eq!(
+        fs::read_to_string(ws.join("f000.txt")).unwrap(),
+        "Content-000\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("f001.txt")).unwrap(),
+        "Content-001\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("f002.txt")).unwrap(),
+        "content-002\n"
+    );
+    restore_at(&root, &ws, "base", true).unwrap();
+    assert_eq!(
+        fs::read_to_string(ws.join("f000.txt")).unwrap(),
+        "content-000\n"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn same_content_fingerprint_and_hash_paths() {
+    use crate::diff_engine::EntryKind;
+    let root = std::env::temp_dir().join(format!("dene-ckpt-samec-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let file = ws.join("f.txt");
+    fs::write(&file, "payload-data\n").unwrap();
+    let md = fs::metadata(&file).unwrap();
+    let retained = ResolvedEntry {
+        entry: crate::diff_engine::file_entry_of(&md),
+        hash: crate::sha256::hash_file_hex(&file).unwrap(),
+    };
+    // Identical fingerprint: no hashing needed.
+    assert!(same_content(&retained, &file));
+    // Touched mtime, same bytes: hash compare against stored hash.
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+    let f = fs::OpenOptions::new().write(true).open(&file).unwrap();
+    f.set_times(fs::FileTimes::new().set_modified(later))
+        .unwrap();
+    drop(f);
+    assert!(same_content(&retained, &file), "touched file keeps content");
+    // Same-size edit: modified.
+    fs::write(&file, "payload-DATA\n").unwrap();
+    assert!(!same_content(&retained, &file));
+    // Mode-only change with identical bytes still counts as changed.
+    fs::write(&file, "payload-data\n").unwrap();
+    let f = fs::OpenOptions::new().write(true).open(&file).unwrap();
+    f.set_times(fs::FileTimes::new().set_modified(later))
+        .unwrap();
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(
+        !same_content(&retained, &file),
+        "mode change alone is a change"
+    );
+    // Dangling symlink at the path: metadata fails, not same.
+    fs::remove_file(&file).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("nowhere", &file).unwrap();
+    assert!(!same_content(&retained, &file));
+    #[cfg(unix)]
+    {
+        // Non-file retained entry against a readable file: the
+        // fingerprint differs and the File destructure falls through.
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, "payload-data\n").unwrap();
+        let link_retained = ResolvedEntry {
+            entry: EntryKind::Symlink(PathBuf::from("payload-data\n")),
+            hash: String::new(),
+        };
+        assert!(!same_content(&link_retained, &file));
+        // Empty stored hash with a touched file: not same.
+        let no_hash = ResolvedEntry {
+            entry: retained.entry.clone(),
+            hash: String::new(),
+        };
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, "payload-data\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+            let f = fs::OpenOptions::new().write(true).open(&file).unwrap();
+            f.set_times(fs::FileTimes::new().set_modified(later))
+                .unwrap();
+            drop(f);
+        }
+        assert!(!same_content(&no_hash, &file));
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn empty_hash_file_entry_uses_workspace_fallback() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-nohash-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("f.txt"), "payload\n").unwrap();
+    create_at(&root, &ws, "base", "").unwrap();
+    // Tamper: file entry loses its hash (hand-edited/legacy manifest).
+    let (id, _) = find_meta(&root, &workspace_key(&ws), "base").unwrap();
+    let mut manifest = load_manifest(&root, &id).unwrap();
+    manifest.upserts[0].hash = String::new();
+    write_manifest(&root, &id, &manifest).unwrap();
+    // Fingerprint moves (mtime), len+mode hold: status byte-compares
+    // via the workspace fallback path and sees the file unchanged.
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(ws.join("f.txt"))
+        .unwrap();
+    f.set_times(fs::FileTimes::new().set_modified(later))
+        .unwrap();
+    drop(f);
+    let st = status_at(&root, &ws, "base").unwrap();
+    assert!(st.modified.is_empty(), "{st:?}");
+    restore_at(&root, &ws, "base", true).unwrap();
+    assert_eq!(fs::read_to_string(ws.join("f.txt")).unwrap(), "payload\n");
+    let _ = fs::remove_dir_all(&root);
 }

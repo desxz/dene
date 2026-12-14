@@ -29,7 +29,7 @@ CEILINGS = {
     # baseline and tighten as the fix tasks land.
     "run_wide_s": 2.10,
     "run_touch_all_s": 5.40,
-    "checkpoint_large_edit_s": 2.10,
+    "checkpoint_large_edit_s": 0.40,
     "turn_steady_s": 0.23,
 }
 
