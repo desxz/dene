@@ -14,11 +14,11 @@ scripts/bench.sh --check  # fail on a regression past the ceilings
 
 | Scenario | Current |
 |---|---|
-| `dene run --apply` (one file changed) | 0.28 s |
-| `dene run` (no changes, no retention) | 0.32–0.36 s |
-| First checkpoint (10k unique files) | 1.14 s |
+| `dene run --apply` (one file changed) | 0.30 s |
+| `dene run` (no changes, no retention) | 0.36–0.38 s |
+| First checkpoint (10k unique files) | 1.13 s |
 | Warm checkpoint (one file changed) | 0.05 s |
-| `hammer` per run (4 workers, `true`) | 0.10–0.11 s |
+| `hammer` per run (4 workers, `true`) | 0.10 s |
 | Store manifests after 20+ checkpoints | 1.67 MB |
 | Blob contents (logical) | 1.85 MB |
 

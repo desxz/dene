@@ -216,7 +216,44 @@ fn detach_cleanup_with(path: &Path, trash: &Path, rm_bin: &Path) -> bool {
     true
 }
 
-#[cfg(not(unix))]
+/// Windows: rename into the private trash dir and reap with a
+/// detached `cmd /C rmdir /s /q` (no console window). Falls back to
+/// synchronous deletion when the move or spawn fails.
+#[cfg(windows)]
+fn detach_cleanup(path: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if !fs::symlink_metadata(path).is_ok_and(|md| md.is_dir() && !md.file_type().is_symlink()) {
+        return false;
+    }
+    let trash = std::env::temp_dir().join("dene_trash");
+    if ensure_private_sandbox_root(&trash).is_err() {
+        return false;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("sandbox"));
+    let dest = trash.join(name);
+    if fs::rename(path, &dest).is_err() {
+        return false;
+    }
+    let spawned = Command::new("cmd")
+        .args(["/C", "rmdir", "/s", "/q"])
+        .arg(&dest)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if spawned.is_err() {
+        remove_tree_fast(&dest);
+    }
+    true
+}
+
+#[cfg(not(any(unix, windows)))]
 fn detach_cleanup(_path: &Path) -> bool {
     false
 }

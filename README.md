@@ -542,8 +542,8 @@ still read.
 4. **Cleanup.** A finished sandbox is renamed into
    `$TMPDIR/dene_trash` and reaped by a detached `rm -rf`, so
    teardown (~200 ms per 10k files of pure APFS unlink cost) never
-   blocks the command; leftovers from a SIGKILL are swept after an
-   hour. Overlay mounts are unmounted first. `hammer` reuses one
+   blocks the command (Windows uses a detached `rmdir`); leftovers
+   from a SIGKILL are swept after an hour. Overlay mounts are unmounted first. `hammer` reuses one
    worker sandbox per thread and resets it in place from the base
    (diff + relink + socket sweep) instead of cloning again.
 

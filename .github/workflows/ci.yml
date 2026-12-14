@@ -39,14 +39,24 @@ jobs:
           cargo llvm-cov --locked --lcov --output-path target/coverage.lcov
           python3 - <<'PYEOF'
           import sys
+          cur = None
+          missed = []
           hit = miss = 0
           for line in open("target/coverage.lcov"):
-              if line.startswith("DA:"):
-                  h = int(line.strip()[3:].split(",")[1])
-                  hit += h > 0
-                  miss += h == 0
+              line = line.strip()
+              if line.startswith("SF:"):
+                  cur = line[3:].split("/dene/")[-1]
+              elif line.startswith("DA:"):
+                  n, h = line[3:].split(",")[:2]
+                  if int(h) > 0:
+                      hit += 1
+                  else:
+                      miss += 1
+                      missed.append(f"{cur}:{n}")
           total = hit + miss
           print(f"line coverage: {hit}/{total} = {100 * hit / total:.2f}%")
+          for loc in missed[:100]:
+              print(f"missed line: {loc}")
           sys.exit(0 if miss == 0 else 1)
           PYEOF
       - name: Upload coverage report

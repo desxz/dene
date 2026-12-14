@@ -504,7 +504,7 @@ OpenCode 2.x（`setup` + `execute.before`）与 1.x
    部分应用绝不宣称成功。
 4. **清理。** 完成的沙盒会被重命名到 `$TMPDIR/dene_trash`，由后台
    `rm -rf` 回收，因此清理（10k 文件约 200ms 的纯 APFS unlink 成本）
-   不再阻塞命令；SIGKILL 留下的残留会在一小时后清扫。OverlayFS 挂载
+   不再阻塞命令（Windows 使用分离的 `rmdir`）；SIGKILL 留下的残留会在一小时后清扫。OverlayFS 挂载
    会先卸载。`hammer` 每个线程复用一个 worker 沙盒，并在运行之间就地
    重置（diff + 重连硬链接 + 清扫 socket），而不是重新克隆。
 
