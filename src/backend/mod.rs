@@ -268,62 +268,11 @@ fn remove_dir_fast(path: &Path) {
     }
 }
 
-/// Unlink collected (parent, name) pairs in parallel, partitioned
-/// into contiguous chunks. On Unix each worker caches an open
-/// dirfd per parent directory and unlinks by name (`unlinkat`),
-/// skipping the full-path walk per file; elsewhere plain
-/// path-based `remove_file`.
-#[cfg(unix)]
-fn remove_files(files: &mut [(PathBuf, std::ffi::OsString)]) {
-    use std::os::unix::ffi::OsStrExt;
-    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let workers = (files.len().div_ceil(1024)).clamp(1, 8);
-    let chunk = files.len().div_ceil(workers).max(1);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for part in files.chunks(chunk) {
-            handles.push(scope.spawn(move || {
-                let mut fd: libc::c_int = -1;
-                let mut cur = PathBuf::new();
-                for (parent, name) in part {
-                    dirfd_for(parent, &mut cur, &mut fd);
-                    let _unlinked = fd >= 0
-                        && std::ffi::CString::new(name.as_os_str().as_bytes()).is_ok_and(|c| {
-                            unsafe { libc::unlinkat(fd, c.as_ptr(), 0) };
-                            true
-                        });
-                }
-                let _closed = fd >= 0 && {
-                    unsafe { libc::close(fd) };
-                    true
-                };
-            }));
-        }
-        for handle in handles {
-            let _ = handle.join();
-        }
-    });
-}
-
-/// Position `fd`/`cur` on `parent` for `unlinkat`: reopen only when
-/// the parent directory changes (files arrive grouped and sorted).
-#[cfg(unix)]
-fn dirfd_for(parent: &Path, cur: &mut PathBuf, fd: &mut libc::c_int) {
-    use std::os::unix::ffi::OsStrExt;
-    if parent == cur.as_path() {
-        return;
-    }
-    if *fd >= 0 {
-        unsafe { libc::close(*fd) };
-    }
-    *fd = std::ffi::CString::new(parent.as_os_str().as_bytes())
-        .map(|c| unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) })
-        .unwrap_or(-1);
-    cur.clear();
-    cur.push(parent);
-}
-
-#[cfg(not(unix))]
+/// Unlink collected (parent, name) pairs with up to 8 workers.
+/// This is the synchronous fallback: normal sandbox teardown is
+/// detached to `/bin/rm` (see `detach_cleanup`), so an extra
+/// per-directory fd cache would add complexity for a path that is
+/// rarely taken.
 fn remove_files(files: &mut [(PathBuf, std::ffi::OsString)]) {
     let workers = (files.len().div_ceil(1024)).clamp(1, 8);
     let next = std::sync::atomic::AtomicUsize::new(0);
