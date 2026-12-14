@@ -37,7 +37,7 @@ impl Proj {
         self.dir.join(rel).exists()
     }
     pub fn dene(&self, args: &[&str], stdin: &str) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dene"));
+        let mut cmd = dene_command();
         cmd.args(args)
             .current_dir(&self.dir)
             .env("TMPDIR", &self.tmpdir)
@@ -57,7 +57,7 @@ impl Proj {
 }
 
 pub fn dene_env(p: &Proj, args: &[&str], envs: &[(&str, &str)], stdin: &str) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_dene"));
+    let mut cmd = dene_command();
     cmd.args(args)
         .current_dir(&p.dir)
         .env("TMPDIR", &p.tmpdir)
@@ -124,8 +124,22 @@ pub fn send_sigint(pid: u32) {
     assert!(status.success(), "kill -INT {pid} failed");
 }
 
+/// Command for the dene binary under test with ambient DENE_* knobs
+/// stripped. Agent hooks export DENE_QUIET=1 (and friends) into
+/// wrapped shells, so a `cargo test` launched from one would inherit
+/// hook mode: run retention off, output silenced, assertions broken.
+pub fn dene_command() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_dene"));
+    for (key, _) in std::env::vars() {
+        if key.starts_with("DENE_") || key == "SNAP_NO_OVERLAY" {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
 pub fn spawn_dene(p: &Proj, args: &[&str]) -> std::process::Child {
-    Command::new(env!("CARGO_BIN_EXE_dene"))
+    dene_command()
         .args(args)
         .current_dir(&p.dir)
         .env("TMPDIR", &p.tmpdir)

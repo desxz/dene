@@ -95,11 +95,12 @@ pub fn try_mount(
         }
         Err(e) => return Err(e),
     }
-    // Lower layers must exist even when no excluded links were
-    // built into them (the caller only creates parents of links).
-    for dir in lower_dirs {
-        fs::create_dir_all(dir)?;
-    }
+    // Only upper/work are created here. A lower layer root exists
+    // only when the caller built excluded-link entries into it: with
+    // no exclusions the mount fails and the copy fallback is used.
+    // (Do not create lower roots unconditionally: fuse-overlayfs
+    // diverges from copy snapshots on read-only lower dirs and
+    // special files, so broad activation needs Linux-side work.)
     fs::create_dir_all(upper)?;
     fs::create_dir_all(work)?;
     let lower = lower_dirs

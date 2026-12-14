@@ -683,7 +683,7 @@ fn run_cross_volume_uses_legacy_diff() {
     let tmp = std::env::temp_dir().join(format!("dene-xvol-run-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dene"))
+    let out = common::dene_command()
         .args(["run", "--", "sh", "-c", "true"])
         .current_dir("/System/Library/CoreServices")
         .env("TMPDIR", &tmp)
@@ -705,7 +705,7 @@ fn escaping_symlink_allowed_with_env_opt_in() {
     let p = Proj::new("symlink-allow");
     p.write("src.txt", "hello\n");
     let outside = escaping_fixture(&p);
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_dene"));
+    let mut cmd = common::dene_command();
     cmd.args([
         "run",
         "--apply",
@@ -831,6 +831,18 @@ fn timeout_kills_grandchildren() {
         .trim()
         .parse()
         .unwrap();
+    // A zombie has already been killed: on some Linux containers the
+    // orphaned grandchild is reparented to a PID 1 that does not reap
+    // it, and `kill -0` still succeeds for zombies.
+    let is_zombie = |pid: i32| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| {
+                s.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.trim_start().chars().next())
+            })
+            .is_some_and(|state| state == 'Z')
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut alive = true;
     while std::time::Instant::now() < deadline {
@@ -839,7 +851,7 @@ fn timeout_kills_grandchildren() {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
-        if !probe.is_ok_and(|s| s.success()) {
+        if !probe.is_ok_and(|s| s.success()) || is_zombie(gc_pid) {
             alive = false;
             break;
         }

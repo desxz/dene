@@ -3,7 +3,7 @@ mod common;
 
 use common::{Proj, combined, wait_timeout};
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 const BASIC: &str = r#"
 name: CI
 on: [push]
@@ -180,7 +180,7 @@ fn ci_rollback_and_retry_recovers() {
 fn ci_shell_in_snapshot_then_abort() {
     let p = Proj::new("ci-shell");
     p.write("ci.yml", FAILING);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_dene"));
+    let mut cmd = common::dene_command();
     cmd.args(["ci", "ci.yml"])
         .current_dir(&p.dir)
         .env("TMPDIR", &p.tmpdir)
@@ -374,13 +374,13 @@ fn ci_step_pause_proceeds_and_abort_letters() {
 #[test]
 fn ci_step_shell_then_proceed() {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let p = Proj::new("ci-step-shell");
     p.write(
         "ci.yml",
         "jobs:\n  b:\n    steps:\n      - run: printf 'step\\n' > step.txt\n",
     );
-    let mut child = Command::new(env!("CARGO_BIN_EXE_dene"))
+    let mut child = common::dene_command()
         .args(["ci", "--step", "ci.yml"])
         .current_dir(&p.dir)
         .env("TMPDIR", &p.tmpdir)

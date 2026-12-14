@@ -140,8 +140,9 @@ pub fn run(args: HammerArgs) -> i32 {
                         any_failed.store(true, Ordering::SeqCst);
                         if fail_fast {
                             // Cancel peers still in-flight instead of
-                            // letting them run to completion.
-                            crate::runner::interrupt_children();
+                            // letting them run to completion; children
+                            // spawned after this point die at registration.
+                            crate::runner::cancel_children();
                         }
                     }
                     lock_results(results).push(RunResult {

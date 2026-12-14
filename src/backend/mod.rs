@@ -902,6 +902,30 @@ mod tests {
     }
 
     #[test]
+    fn overlay_declines_target_inside_source() {
+        let root = std::env::temp_dir().join(format!("dene-tis-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let inside = src.join("sandbox");
+        let outside = root.join("other");
+        fs::create_dir_all(&inside).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        assert!(
+            target_inside_source(&src, &inside),
+            "target inside source must decline overlay"
+        );
+        assert!(
+            target_inside_source(&src, &src),
+            "target directly in source must decline overlay"
+        );
+        assert!(
+            !target_inside_source(&src, &outside),
+            "sibling target is fine for overlay"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn legacy_copy_parallel_large_tree_preserves_contents_and_modes() {
         use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("dene-copypar-{}", std::process::id()));
@@ -1021,7 +1045,10 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
     }
-    #[cfg(unix)]
+    // macOS whole-tree clone fixups. On Linux an excluded entry puts
+    // the snapshot on the OverlayFS path (fuse-overlayfs), where the
+    // source's socket stays visible through the lower layer by design.
+    #[cfg(target_os = "macos")]
     #[test]
     fn whole_clone_removes_sockets_and_replaces_excluded_file() {
         let root = std::env::temp_dir().join(format!("dene-whole-{}", std::process::id()));

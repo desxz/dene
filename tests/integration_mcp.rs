@@ -4,7 +4,7 @@ mod common;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 use common::{Proj, combined, send_sigint, wait_timeout};
 
@@ -16,7 +16,7 @@ struct Mcp {
 
 impl Mcp {
     fn spawn(p: &Proj) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_dene"))
+        let mut child = common::dene_command()
             .arg("mcp")
             .current_dir(&p.dir)
             .env("TMPDIR", &p.tmpdir)
