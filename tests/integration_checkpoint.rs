@@ -3,7 +3,7 @@ mod common;
 
 use std::fs;
 
-use common::{Proj, combined, dene_env};
+use common::{Proj, combined, dene_env, lock_dir, running_as_root, unlock_dir};
 
 #[test]
 fn checkpoint_create_list_restore_drop() {
@@ -798,4 +798,24 @@ fn run_keep_sandbox_still_retains_delta() {
         "{}",
         combined(&out)
     );
+}
+
+#[test]
+fn checkpoint_status_warns_on_unreadable_workspace() {
+    if running_as_root() {
+        return; // chmod 000 does not block root
+    }
+    let p = Proj::new("status-locked");
+    p.write("sub/keep.txt", "x\n");
+    let out = p.dene(&["checkpoint", "create", "base"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    lock_dir(&p, "sub");
+    let out = p.dene(&["checkpoint", "status"], "");
+    unlock_dir(&p, "sub");
+    assert!(
+        combined(&out).contains("could not be read"),
+        "{}",
+        combined(&out)
+    );
+    assert_eq!(p.read("sub/keep.txt").as_deref(), Some("x\n"));
 }

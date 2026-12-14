@@ -290,6 +290,7 @@ fn delta_capture_restore_and_status() {
     // Simulated run report: mod.txt modified, del.txt deleted,
     // new.txt added — captured while ws still holds pre-state.
     let report = crate::diff_engine::DiffReport {
+        incomplete: false,
         added: vec![PathBuf::from("new.txt")],
         modified: vec![PathBuf::from("mod.txt")],
         deleted: vec![PathBuf::from("del.txt")],
@@ -380,6 +381,7 @@ fn delta_capture_failure_cleans_up() {
     fs::create_dir_all(&ws).unwrap();
     // Report names a file that does not exist in the workspace.
     let report = crate::diff_engine::DiffReport {
+        incomplete: false,
         modified: vec![PathBuf::from("ghost.txt")],
         ..Default::default()
     };
@@ -391,6 +393,7 @@ fn delta_capture_failure_cleans_up() {
     // Duplicate label is rejected before any capture.
     fs::write(ws.join("real.txt"), "x").unwrap();
     let report2 = crate::diff_engine::DiffReport {
+        incomplete: false,
         modified: vec![PathBuf::from("real.txt")],
         ..Default::default()
     };
@@ -417,6 +420,7 @@ fn delta_symlink_lifecycle() {
     fs::write(ws.join("mod.txt"), "v1").unwrap();
     std::os::unix::fs::symlink("mod.txt", ws.join("link.txt")).unwrap();
     let report = crate::diff_engine::DiffReport {
+        incomplete: false,
         modified: vec![PathBuf::from("link.txt")],
         ..Default::default()
     };
@@ -455,6 +459,7 @@ fn delta_status_broken_symlink_counts_modified() {
     fs::create_dir_all(&ws).unwrap();
     fs::write(ws.join("mod.txt"), "v1").unwrap();
     let report = crate::diff_engine::DiffReport {
+        incomplete: false,
         modified: vec![PathBuf::from("mod.txt")],
         ..Default::default()
     };
@@ -476,6 +481,7 @@ fn restore_delta_error_paths() {
     fs::create_dir_all(ws.join("sub")).unwrap();
     fs::write(ws.join("sub/f.txt"), "v1").unwrap();
     let report = crate::diff_engine::DiffReport {
+        incomplete: false,
         modified: vec![PathBuf::from("sub/f.txt")],
         ..Default::default()
     };
@@ -493,6 +499,7 @@ fn restore_delta_error_paths() {
     assert_eq!(fs::read_to_string(ws.join("sub/f.txt")).unwrap(), "v1");
     // Deleted-dir recreate blocked by a regular file.
     let report2 = crate::diff_engine::DiffReport {
+        incomplete: false,
         deleted_dirs: vec![PathBuf::from("blocked")],
         ..Default::default()
     };
@@ -733,6 +740,7 @@ fn delta_fifo_lifecycle_and_drop() {
         .unwrap();
     assert!(status.success());
     let report = crate::diff_engine::DiffReport {
+        incomplete: false,
         modified: vec![PathBuf::from("pipe"), PathBuf::from("file.txt")],
         ..Default::default()
     };
@@ -966,6 +974,7 @@ fn restore_apply_deleted_dir_removed_wholesale() {
     fs::create_dir_all(ws.join("tree/sub")).unwrap();
     fs::write(ws.join("tree/sub/f.txt"), "x").unwrap();
     let report = crate::diff_engine::DiffReport {
+        incomplete: false,
         deleted: vec![PathBuf::from("tree")],
         ..Default::default()
     };
@@ -1015,6 +1024,7 @@ fn delta_capture_unreadable_preimage_errors() {
         fs::write(ws.join("locked.txt"), "y").unwrap();
         fs::set_permissions(ws.join("locked.txt"), fs::Permissions::from_mode(0o000)).unwrap();
         let report = crate::diff_engine::DiffReport {
+            incomplete: false,
             modified: vec![PathBuf::from("locked.txt")],
             ..Default::default()
         };
@@ -1339,4 +1349,29 @@ fn ensure_shard_retries_after_failure() {
     assert!(ensure_shard(&shard, &mut fresh).is_err());
     assert!(fresh.is_empty(), "failed shard not cached");
     let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_and_status_flag_unreadable_workspace() {
+    use std::os::unix::fs::PermissionsExt;
+    (unsafe { libc::geteuid() } != 0).then(|| {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-locked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::write(ws.join("sub/keep.txt"), "important\n").unwrap();
+        create_at(&root, &ws, "base", "").unwrap();
+        fs::set_permissions(ws.join("sub"), fs::Permissions::from_mode(0o000)).unwrap();
+        let st = status_at(&root, &ws, "base").unwrap();
+        assert!(st.incomplete, "status must flag unreadable entries: {st:?}");
+        let err = restore_at(&root, &ws, "base", true).err().unwrap();
+        fs::set_permissions(ws.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(err.contains("unreadable"), "{err}");
+        assert_eq!(
+            fs::read_to_string(ws.join("sub/keep.txt")).unwrap(),
+            "important\n"
+        );
+        let _ = fs::remove_dir_all(&root);
+    });
 }

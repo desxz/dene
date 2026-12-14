@@ -379,16 +379,29 @@ pub(crate) fn remove_special_files(root: &Path) {
 pub(crate) fn remove_special_files(_root: &Path) {}
 
 /// Restore hardlink sharing under `root` for the given groups:
-/// every name after the first is relinked onto the first.
-pub(crate) fn relink_hardlink_groups(root: &Path, groups: &[Vec<PathBuf>]) {
+/// every name after the first is relinked onto the first. Returns
+/// false when any name could not be relinked: a swallowed failure
+/// would leave the worker silently diverged from its base.
+pub(crate) fn relink_hardlink_groups(root: &Path, groups: &[Vec<PathBuf>]) -> bool {
     for group in groups {
-        let anchor = root.join(&group[0]);
-        for rel in &group[1..] {
+        let Some((first, rest)) = group.split_first() else {
+            continue;
+        };
+        let anchor = root.join(first);
+        for rel in rest {
             let dst = root.join(rel);
-            let _ = fs::remove_file(&dst);
-            let _ = fs::hard_link(&anchor, &dst);
+            let removed = fs::remove_file(&dst);
+            if removed.is_err()
+                && removed.as_ref().unwrap_err().kind() != std::io::ErrorKind::NotFound
+            {
+                return false;
+            }
+            if fs::hard_link(&anchor, &dst).is_err() {
+                return false;
+            }
         }
     }
+    true
 }
 
 /// Reset a reused hammer worker in place: make the worker tree
@@ -413,6 +426,7 @@ pub(crate) fn reset_worker(
     // inverse from the base tree (worker-only paths deleted,
     // base-only paths restored).
     let reset = crate::diff_engine::DiffReport {
+        incomplete: report.incomplete,
         added: report.deleted,
         modified: report.modified,
         deleted: report.added,
@@ -424,8 +438,7 @@ pub(crate) fn reset_worker(
         return false;
     }
     remove_special_files(worker.path());
-    relink_hardlink_groups(worker.path(), base.hardlink_groups());
-    true
+    relink_hardlink_groups(worker.path(), base.hardlink_groups())
 }
 
 /// Remove a tree we created, but never through a planted symlink:
@@ -503,7 +516,7 @@ fn create_snapshot_inner(
             return Ok(SnapshotHandle {
                 path: target.to_path_buf(),
                 keep: false,
-                base_index: Some((plan.index_files, plan.index_dirs)),
+                base_index: Some((plan.index_files, plan.index_dirs, false)),
                 hardlink_groups: plan.hardlink_groups,
                 overlay_aux: None,
             });
@@ -1958,5 +1971,49 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&root);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn relink_hardlink_groups_reports_failure() {
+        use std::os::unix::fs::MetadataExt;
+        let root = std::env::temp_dir().join(format!("dene-relink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), "x").unwrap();
+        fs::write(root.join("b.txt"), "y").unwrap();
+        let groups = vec![vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]];
+        assert!(relink_hardlink_groups(&root, &groups));
+        assert_eq!(
+            fs::metadata(root.join("a.txt")).unwrap().ino(),
+            fs::metadata(root.join("b.txt")).unwrap().ino()
+        );
+        // Missing anchor: linking fails and must be reported, not
+        // swallowed into a silently diverged worker.
+        let groups = vec![vec![PathBuf::from("nope.txt"), PathBuf::from("b.txt")]];
+        assert!(!relink_hardlink_groups(&root, &groups));
+        // An empty group is a no-op, never a panic.
+        assert!(relink_hardlink_groups(&root, &[Vec::new()]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relink_hardlink_groups_reports_remove_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        (!running_as_root()).then(|| {
+            let root = std::env::temp_dir().join(format!("dene-relink2-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let sub = root.join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("a.txt"), "x").unwrap();
+            fs::write(sub.join("b.txt"), "y").unwrap();
+            // Removing b.txt inside a read-only dir fails with EACCES
+            // (not NotFound): the relink must report failure.
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
+            let groups = vec![vec![PathBuf::from("sub/a.txt"), PathBuf::from("sub/b.txt")]];
+            assert!(!relink_hardlink_groups(&root, &groups));
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_dir_all(&root);
+        });
     }
 }

@@ -434,7 +434,7 @@ pub(super) fn create_at(
     let excludes = crate::cache_bypass::diff_excludes(workspace, true);
     let chain = full_chain(root, &key);
     let (prev_files, prev_dirs) = resolve_chain(root, &chain);
-    let (ws_files, ws_dirs) = crate::diff_engine::collect_strict(workspace, &excludes)
+    let (ws_files, ws_dirs, _) = crate::diff_engine::collect_strict(workspace, &excludes)
         .map_err(|e| format!("cannot create checkpoint: {e}"))?;
     let mut manifest = Manifest::default();
     for (rel, mode) in &ws_dirs {
@@ -764,6 +764,7 @@ pub(super) fn restore_delta(
         let _ = fs::remove_dir(workspace.join(&rel));
     }
     Ok(crate::diff_engine::DiffReport {
+        incomplete: false,
         added: before.deleted,
         modified: before.modified,
         deleted: before.added,
@@ -781,7 +782,10 @@ pub(super) fn restore_manifest(
     workspace: &Path,
 ) -> Result<crate::diff_engine::DiffReport, String> {
     let excludes = crate::cache_bypass::diff_excludes(workspace, true);
-    let (ws_files, ws_dirs) = crate::diff_engine::collect(workspace, &excludes);
+    let (ws_files, ws_dirs, ws_incomplete) = crate::diff_engine::collect(workspace, &excludes);
+    if ws_incomplete {
+        return Err("cannot restore: unreadable entries in workspace; left unchanged".to_string());
+    }
     let trust = crate::diff_engine::mtime_trusted(workspace);
     let report = crate::diff_engine::diff_collected(
         &(ws_files, ws_dirs),

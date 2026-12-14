@@ -13,6 +13,10 @@ pub struct DiffReport {
     pub deleted: Vec<PathBuf>,
     pub added_dirs: Vec<PathBuf>,
     pub deleted_dirs: Vec<PathBuf>,
+    /// A lenient walk could not read part of a tree, so the report
+    /// may be missing entries. Applying it could delete real files
+    /// that were merely unreadable; `apply_diff` refuses instead.
+    pub incomplete: bool,
 }
 
 impl DiffReport {
@@ -61,13 +65,36 @@ pub(crate) enum EntryKind {
     },
 }
 
-/// A collected tree snapshot: (files, dir modes by relative path).
-pub(crate) type Collected = (BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>);
+/// A collected tree snapshot: (files, dir modes by relative path,
+/// incomplete). `incomplete` is set when a lenient walk had to skip
+/// unreadable entries; strict walks always error instead.
+pub(crate) type Collected = (BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>, bool);
 
 pub(crate) fn cap_ok<T>(r: std::io::Result<T>, what: &str, path: &Path) -> Result<T, String> {
     match r {
         Ok(v) => Ok(v),
         Err(e) => Err(format!("cannot {what} {}: {e}", path.display())),
+    }
+}
+
+/// One `read_dir` iterator item under strict/lenient rules: strict
+/// turns IO errors into `Err`; lenient records `incomplete` and
+/// skips the item (a skipped entry must never look like a deletion
+/// downstream, so callers must not apply an incomplete diff).
+fn entry_or_flag<T>(
+    item: Result<T, std::io::Error>,
+    strict: bool,
+    incomplete: &mut bool,
+    what: &str,
+    path: &Path,
+) -> Result<Option<T>, String> {
+    match item {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if strict => Err(format!("cannot {what} {}: {e}", path.display())),
+        Err(_) => {
+            *incomplete = true;
+            Ok(None)
+        }
     }
 }
 
@@ -113,11 +140,15 @@ fn collect_impl(root: &Path, excludes: &[PathBuf], strict: bool) -> Result<Colle
         fs::read_dir(root).ok()
     };
     let Some(rd) = rd else {
-        return Ok((BTreeMap::new(), BTreeMap::new()));
+        return Ok((BTreeMap::new(), BTreeMap::new(), !strict));
     };
-    let entries: Vec<fs::DirEntry> = rd.filter_map(|e| e.ok()).collect();
+    let mut incomplete = false;
+    let mut entries: Vec<fs::DirEntry> = Vec::new();
+    for item in rd {
+        entries.extend(entry_or_flag(item, strict, &mut incomplete, "list", root)?);
+    }
     if entries.len() <= 1 {
-        let mut out = (BTreeMap::new(), BTreeMap::new());
+        let mut out = (BTreeMap::new(), BTreeMap::new(), incomplete);
         collect_into(root, Path::new(""), &matcher, &mut out, strict)?;
         return Ok(out);
     }
@@ -126,7 +157,7 @@ fn collect_impl(root: &Path, excludes: &[PathBuf], strict: bool) -> Result<Colle
     // worker (at most 8 threads) into its own maps, then merged.
     // Relative paths are disjoint across subtrees, so merging is
     // a plain extend and results are identical to the serial walk.
-    let mut out = (BTreeMap::new(), BTreeMap::new());
+    let mut out = (BTreeMap::new(), BTreeMap::new(), incomplete);
     let mut dir_tasks: Vec<(PathBuf, PathBuf)> = Vec::new();
     for entry in &entries {
         let rel = PathBuf::from(entry.file_name());
@@ -138,9 +169,12 @@ fn collect_impl(root: &Path, excludes: &[PathBuf], strict: bool) -> Result<Colle
         } else {
             entry.file_type().ok()
         };
+        out.2 |= ft.is_none() && !strict;
         let Some(ft) = ft else { continue };
         if ft.is_dir() {
-            out.1.insert(rel.clone(), dir_mode_of(entry, strict)?);
+            let (mode, ok) = dir_mode_of(entry, strict)?;
+            out.2 |= !ok;
+            out.1.insert(rel.clone(), mode);
             dir_tasks.push((rel, entry.path()));
         } else {
             collect_one(entry, rel, &matcher, &mut out, strict)?;
@@ -158,7 +192,7 @@ fn collect_impl(root: &Path, excludes: &[PathBuf], strict: bool) -> Result<Colle
         for group in dir_tasks.chunks(group_size) {
             let matcher = &matcher;
             handles.push(scope.spawn(move || {
-                let mut local = (BTreeMap::new(), BTreeMap::new());
+                let mut local = (BTreeMap::new(), BTreeMap::new(), false);
                 for (rel, dir) in group {
                     collect_into(dir, rel, matcher, &mut local, strict)?;
                 }
@@ -172,29 +206,33 @@ fn collect_impl(root: &Path, excludes: &[PathBuf], strict: bool) -> Result<Colle
     });
     for result in results {
         let local = result?;
+        out.2 |= local.2;
         out.0.extend(local.0);
         out.1.extend(local.1);
     }
     Ok(out)
 }
 
-fn dir_mode_of(entry: &fs::DirEntry, strict: bool) -> Result<u32, String> {
+/// Directory mode plus whether it could be read: a lenient walk
+/// that cannot stat a dir falls back to mode 0 but reports `false`
+/// so the caller can flag the collect incomplete.
+fn dir_mode_of(entry: &fs::DirEntry, strict: bool) -> Result<(u32, bool), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if strict {
-            cap_ok(entry.metadata(), "stat", &entry.path()).map(|md| md.permissions().mode())
+            cap_ok(entry.metadata(), "stat", &entry.path())
+                .map(|md| (md.permissions().mode(), true))
         } else {
-            Ok(entry
-                .metadata()
-                .map(|md| md.permissions().mode())
-                .unwrap_or(0))
+            let md = entry.metadata();
+            let ok = md.is_ok();
+            Ok((md.map(|md| md.permissions().mode()).unwrap_or(0), ok))
         }
     }
     #[cfg(not(unix))]
     {
         let _ = (entry, strict);
-        Ok(0)
+        Ok((0, true))
     }
 }
 
@@ -210,13 +248,20 @@ fn collect_into(
     } else {
         fs::read_dir(dir).ok()
     };
-    let Some(rd) = rd else { return Ok(()) };
-    for entry in rd.filter_map(|e| e.ok()) {
+    let Some(rd) = rd else {
+        out.2 |= !strict;
+        return Ok(());
+    };
+    let mut entries: Vec<fs::DirEntry> = Vec::new();
+    for item in rd {
+        entries.extend(entry_or_flag(item, strict, &mut out.2, "list", dir)?);
+    }
+    for entry in &entries {
         let rel = rel_base.join(entry.file_name());
         if matcher.is_excluded(&rel) {
             continue;
         }
-        collect_one(&entry, rel, matcher, out, strict)?;
+        collect_one(entry, rel, matcher, out, strict)?;
     }
     Ok(())
 }
@@ -233,6 +278,7 @@ fn collect_one(
     } else {
         entry.file_type().ok()
     };
+    out.2 |= ft.is_none() && !strict;
     let Some(ft) = ft else { return Ok(()) };
     if ft.is_symlink() {
         let target = if strict {
@@ -244,11 +290,14 @@ fn collect_one(
         } else {
             fs::read_link(entry.path()).ok()
         };
+        out.2 |= target.is_none() && !strict;
         out.0.extend(target.map(|t| (rel, EntryKind::Symlink(t))));
         return Ok(());
     }
     if ft.is_dir() {
-        out.1.insert(rel.clone(), dir_mode_of(entry, strict)?);
+        let (mode, ok) = dir_mode_of(entry, strict)?;
+        out.2 |= !ok;
+        out.1.insert(rel.clone(), mode);
         collect_into(&entry.path(), &rel, matcher, out, strict)?;
         return Ok(());
     }
@@ -262,10 +311,9 @@ fn collect_one(
                 .permissions()
                 .mode()
         } else {
-            entry
-                .metadata()
-                .map(|md| md.permissions().mode())
-                .unwrap_or(0)
+            let md = entry.metadata();
+            out.2 |= md.is_err();
+            md.map(|md| md.permissions().mode()).unwrap_or(0)
         };
         out.0.insert(rel, EntryKind::Fifo { mode });
         return Ok(());
@@ -278,6 +326,7 @@ fn collect_one(
     } else {
         entry.metadata().ok()
     };
+    out.2 |= md.is_none() && !strict;
     let Some(md) = md else { return Ok(()) };
     let (mode, ctime, ino, dev) = stat_fields(&md);
     out.0.insert(
@@ -397,25 +446,28 @@ pub(crate) fn same_entry(
 pub fn compute_diff(base: &Path, modified: &Path, excludes: &[PathBuf]) -> DiffReport {
     // The two sides are independent walks; run them concurrently
     // (a panicked worker re-collects inline rather than failing).
-    let ((base_files, base_dirs), (mod_files, mod_dirs)) = std::thread::scope(|scope| {
-        let handle = scope.spawn(|| collect(modified, excludes));
-        let base_side = collect(base, excludes);
-        let mod_side = handle.join().expect("collect worker thread panicked");
-        (base_side, mod_side)
-    });
+    let ((base_files, base_dirs, base_inc), (mod_files, mod_dirs, mod_inc)) =
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| collect(modified, excludes));
+            let base_side = collect(base, excludes);
+            let mod_side = handle.join().expect("collect worker thread panicked");
+            (base_side, mod_side)
+        });
     let trust_mtime = mtime_trusted(modified);
     let (mut base_files, base_dirs) = (base_files, base_dirs);
     let (mut mod_files, mod_dirs) = (mod_files, mod_dirs);
     normalize_for_diff(&mut base_files, base);
     normalize_for_diff(&mut mod_files, modified);
-    diff_collected(
+    let mut report = diff_collected(
         &(base_files, base_dirs),
         &(mod_files, mod_dirs),
         &|rel| base.join(rel),
         &|rel| modified.join(rel),
         trust_mtime,
         false,
-    )
+    );
+    report.incomplete = base_inc || mod_inc;
+    report
 }
 
 /// Diff a live tree against an index recorded at snapshot time
@@ -430,19 +482,21 @@ pub fn compute_diff_indexed(
     let matcher = crate::cache_bypass::ExcludeMatcher::new(excludes);
     base.0.retain(|rel, _| !matcher.is_excluded(rel));
     base.1.retain(|rel, _| !matcher.is_excluded(rel));
-    let (mod_files, mod_dirs) = collect(modified, excludes);
+    let (mod_files, mod_dirs, mod_inc) = collect(modified, excludes);
     let trust_mtime = mtime_trusted(modified);
     let mut mod_files = mod_files;
     normalize_for_diff(&mut base.0, base_root);
     normalize_for_diff(&mut mod_files, modified);
-    diff_collected(
-        &base,
+    let mut report = diff_collected(
+        &(base.0, base.1),
         &(mod_files, mod_dirs),
         &|rel| base_root.join(rel),
         &|rel| modified.join(rel),
         trust_mtime,
         false,
-    )
+    );
+    report.incomplete = base.2 || mod_inc;
+    report
 }
 
 /// Neutralized escaping symlinks (sandbox side: the blocked
@@ -668,6 +722,15 @@ fn symlink_entry(_target: &Path, _link: &Path) -> std::io::Result<()> {
 /// Best-effort per file: one bad entry never aborts the rest, but every
 /// failure is returned so the caller can report it and exit non-zero.
 pub fn apply_diff(modified: &Path, target: &Path, report: &DiffReport) -> Vec<(PathBuf, String)> {
+    // An incomplete report may list files as deleted merely because
+    // they were unreadable during the walk. Applying it would delete
+    // real workspace files, so refuse wholesale.
+    if report.incomplete {
+        return vec![(
+            PathBuf::from("."),
+            "cannot apply: unreadable entries during diff; workspace left unchanged".to_string(),
+        )];
+    }
     let mut failures = Vec::new();
     for rel in &report.deleted {
         let p = target.join(rel);
@@ -1190,7 +1253,66 @@ mod tests {
     #[test]
     fn collect_missing_root_is_empty() {
         let missing = std::env::temp_dir().join(format!("dene-missing-{}", std::process::id()));
-        let (files, dirs) = collect(&missing, &[]);
+        let (files, dirs, incomplete) = collect(&missing, &[]);
         assert!(files.is_empty() && dirs.is_empty());
+        assert!(incomplete, "missing root must not look like an empty tree");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn compute_diff_incomplete_on_unreadable_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        (unsafe { libc::geteuid() } != 0).then(|| {
+            let (base, modified) = setup("incomplete");
+            fs::create_dir_all(base.join("sub")).unwrap();
+            fs::create_dir_all(modified.join("sub")).unwrap();
+            fs::write(base.join("sub/keep.txt"), "important\n").unwrap();
+            fs::write(modified.join("sub/keep.txt"), "important\n").unwrap();
+            fs::write(base.join("top.txt"), "top\n").unwrap();
+            fs::write(modified.join("top.txt"), "top\n").unwrap();
+            fs::set_permissions(modified.join("sub"), fs::Permissions::from_mode(0o000)).unwrap();
+            let report = compute_diff(&base, &modified, &[]);
+            fs::set_permissions(modified.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                report.incomplete,
+                "unreadable dir must mark diff incomplete: {report:?}"
+            );
+            let _ = fs::remove_dir_all(&base);
+            let _ = fs::remove_dir_all(&modified);
+        });
+    }
+
+    #[test]
+    fn apply_diff_refuses_incomplete_report() {
+        let (base, modified) = setup("incomplete-apply");
+        fs::write(base.join("a.txt"), "new\n").unwrap();
+        fs::write(modified.join("a.txt"), "old\n").unwrap();
+        let mut report = DiffReport {
+            incomplete: true,
+            ..Default::default()
+        };
+        report.modified.push(PathBuf::from("a.txt"));
+        let failures = apply_diff(&base, &modified, &report);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].1.contains("unreadable"), "{failures:?}");
+        assert_eq!(fs::read_to_string(modified.join("a.txt")).unwrap(), "old\n");
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&modified);
+    }
+
+    #[test]
+    fn entry_or_flag_covers_strict_and_lenient_errors() {
+        let mut incomplete = false;
+        let err = std::io::Error::other("boom");
+        let got: Option<u32> =
+            entry_or_flag(Err(err), false, &mut incomplete, "list", Path::new("d")).unwrap();
+        assert_eq!(got, None);
+        assert!(incomplete);
+        let err = std::io::Error::other("boom");
+        assert!(
+            entry_or_flag::<u32>(Err(err), true, &mut incomplete, "list", Path::new("d")).is_err()
+        );
+        let ok: Option<u32> =
+            entry_or_flag(Ok(7), false, &mut incomplete, "list", Path::new("d")).unwrap();
+        assert_eq!(ok, Some(7));
     }
 }

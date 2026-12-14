@@ -205,9 +205,9 @@ pub(crate) fn status_at(
     }
     let (resolved_files, resolved_dirs) = resolved_for(root, &key, &id);
     let excludes = crate::cache_bypass::diff_excludes(workspace, true);
-    let (ws_files, ws_dirs) = crate::diff_engine::collect(workspace, &excludes);
+    let (ws_files, ws_dirs, ws_incomplete) = crate::diff_engine::collect(workspace, &excludes);
     let trust = crate::diff_engine::mtime_trusted(workspace);
-    Ok(crate::diff_engine::diff_collected(
+    let mut report = crate::diff_engine::diff_collected(
         &(resolved_entry_map(&resolved_files), resolved_dirs),
         &(ws_files, ws_dirs),
         &|rel| match resolved_files.get(rel) {
@@ -217,7 +217,9 @@ pub(crate) fn status_at(
         &|rel| workspace.join(rel),
         trust,
         true,
-    ))
+    );
+    report.incomplete = ws_incomplete;
+    Ok(report)
 }
 
 /// Create a checkpoint (used by the CLI and the SessionStart hook).
@@ -417,6 +419,11 @@ pub fn run(args: CheckpointArgs) -> i32 {
             });
             match result {
                 Ok((label, resolver, report)) => {
+                    if report.incomplete {
+                        eprintln!(
+                            "dene: warning: some workspace entries could not be read; status may be incomplete"
+                        );
+                    }
                     if report.is_empty() {
                         println!("dene: no changes since checkpoint {label}");
                     } else {

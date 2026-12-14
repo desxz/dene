@@ -781,3 +781,37 @@ fn no_network_flag_blocks_loopback() {
     );
     assert!(!out.status.success(), "{}", combined(&out));
 }
+
+#[test]
+fn apply_refused_when_sandbox_dir_unreadable() {
+    if running_as_root() {
+        return; // chmod 000 does not block root
+    }
+    let p = Proj::new("incomplete-apply");
+    p.write("sub/keep.txt", "important\n")
+        .write("top.txt", "top\n");
+    let out = p.dene(
+        &[
+            "run",
+            "--apply",
+            "--no-retain",
+            "--",
+            "sh",
+            "-c",
+            "chmod 000 sub; echo changed >> top.txt",
+        ],
+        "",
+    );
+    assert!(
+        !out.status.success(),
+        "apply must be refused: {}",
+        combined(&out)
+    );
+    assert_eq!(p.read("sub/keep.txt").as_deref(), Some("important\n"));
+    assert_eq!(
+        p.read("top.txt").as_deref(),
+        Some("top\n"),
+        "refusal must not partially apply"
+    );
+    assert!(combined(&out).contains("unreadable"), "{}", combined(&out));
+}

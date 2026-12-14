@@ -100,6 +100,9 @@ pub fn run(args: RunArgs) -> i32 {
         );
     }
     let report = diff_report(&mut handle, &source, &diff_excludes);
+    if report.incomplete && !args.json {
+        eprintln!("dene: warning: some sandbox entries could not be read; refusing to apply");
+    }
 
     if code != 0 {
         if args.json {
