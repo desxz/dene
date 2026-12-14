@@ -328,15 +328,15 @@ fn base_snapshot_failure_is_json_error() {
 fn fail_fast_interrupts_sleeping_peers() {
     let p = Proj::new("hammer-ff");
     p.write("src.txt", "hello\n").write("target/.keep", "");
-    // First invocation (serialized by the mkdir lock) fails at once;
-    // later invocations sleep long. Fail-fast must interrupt the
-    // sleeping peer instead of waiting out its sleep.
-    let script = "while ! mkdir target/.lock 2>/dev/null; do sleep 0.01; done; \
-                  printf 'x\\n' >> target/count; \
-                  n=$(wc -l < target/count | tr -d ' '); \
-                  rmdir target/.lock; \
+    // First invocation (shared counter in the symlinked target/)
+    // fails at once; later invocations sleep long. Fail-fast must
+    // interrupt the sleeping peer instead of waiting out its sleep.
+    // No lock directory: a peer killed while holding it would leave
+    // the lock stale and the spinner looping forever.
+    let script = "n=$(cat target/count 2>/dev/null || echo 0); n=$((n+1)); \
+                  echo $n > target/count; \
                   if [ $n -eq 1 ]; then exit 3; fi; \
-                  sleep 30";
+                  exec sleep 30";
     let start = std::time::Instant::now();
     let out = p.dene(
         &[

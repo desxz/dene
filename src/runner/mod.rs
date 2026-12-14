@@ -17,6 +17,19 @@ use std::time::{Duration, Instant};
 /// the whole list (not one slot) is what lets `hammer` stop all workers.
 static ACTIVE_PIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
+/// Set when `hammer --fail-fast` gives up: any child spawned from then
+/// on is killed at registration too. Without this, a worker that was
+/// still snapshotting when its peer failed starts its command after
+/// the interrupt and runs it to completion (or forever).
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Cancel every child: kill the live ones now and refuse to let late
+/// ones run (registered children are killed immediately).
+pub fn cancel_children() {
+    CANCELLED.store(true, Ordering::SeqCst);
+    interrupt_children();
+}
+
 struct ChildRegistration(i32);
 
 /// Lock the active-pid list; a poisoned lock is recovered, never fatal.
@@ -55,9 +68,10 @@ fn kill_pid(_pid: i32) {}
 
 fn register_child(pid: u32) -> ChildRegistration {
     lock_active().push(pid as i32);
-    // The signal may have arrived before this child was spawned
-    // (e.g. during a slow snapshot): interrupt it immediately.
-    if crate::INTERRUPTED.load(Ordering::SeqCst) {
+    // The signal (or a fail-fast cancellation) may have arrived
+    // before this child was spawned (e.g. during a slow snapshot):
+    // interrupt it immediately.
+    if crate::INTERRUPTED.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst) {
         kill_pid(pid as i32);
     }
     ChildRegistration(pid as i32)
@@ -501,18 +515,37 @@ mod tests {
         let _registration = register_child(child.id());
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut exited = false;
-        while Instant::now() < deadline {
-            if child.try_wait().unwrap().is_some() {
-                exited = true;
-                break;
-            }
+        while Instant::now() < deadline && !exited {
             std::thread::sleep(Duration::from_millis(10));
+            exited = child.try_wait().unwrap().is_some();
         }
         crate::INTERRUPTED.store(false, Ordering::SeqCst);
         let _ = child.wait();
         assert!(
             exited,
             "pre-interrupted child must be killed at registration"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_children_kills_late_registered_child() {
+        cancel_children();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let _registration = register_child(child.id());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut exited = false;
+        while Instant::now() < deadline && !exited {
+            std::thread::sleep(Duration::from_millis(10));
+            exited = child.try_wait().unwrap().is_some();
+        }
+        let _ = child.wait();
+        assert!(
+            exited,
+            "child registered after cancel_children must be killed"
         );
     }
 

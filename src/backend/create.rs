@@ -492,6 +492,20 @@ pub(super) fn build_excluded_links(
     Ok(())
 }
 
+/// Would the sandbox (its mountpoint and the upper/work/lower
+/// sibling dirs) land inside the source tree? Then the overlay's own
+/// lowerdir would contain the mountpoint and its auxiliary dirs: a
+/// self-referential FUSE mount that wedges every walk through it.
+/// The copy path already skips the sandbox subtree explicitly, so
+/// overlay snapshots must decline this case.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn target_inside_source(source: &Path, target_parent: &Path) -> bool {
+    let source_abs = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+    let parent_abs =
+        fs::canonicalize(target_parent).unwrap_or_else(|_| target_parent.to_path_buf());
+    parent_abs.starts_with(&source_abs)
+}
+
 /// Try an OverlayFS mount snapshot. On any failure the partial mount is
 /// torn down and Err returned; the caller falls back to copying.
 #[cfg(target_os = "linux")]
@@ -501,6 +515,13 @@ pub(super) fn try_overlay_snapshot(
     excludes: &[PathBuf],
 ) -> Result<SnapshotHandle> {
     let parent = target.parent().ok_or("sandbox path has no parent")?;
+    if target_inside_source(source, parent) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "sandbox target is inside the workspace",
+        )
+        .into());
+    }
     let stem = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
