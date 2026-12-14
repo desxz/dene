@@ -1,0 +1,167 @@
+//! Checkpoint store: private roots, content-addressed blobs, budget
+//! eviction and garbage collection.
+
+use super::manifest::{drop_full, load_manifest, remove_meta_files};
+use super::*;
+
+pub(crate) fn ensure_store() -> Result<PathBuf, String> {
+    let workspaces = std::env::temp_dir().join("dene_workspaces");
+    crate::backend::ensure_private_sandbox_root(&workspaces)
+        .map_err(|e| format!("cannot create checkpoint store: {e}"))?;
+    let root = workspaces.join("checkpoints");
+    ensure_private_dir(&root)?;
+    ensure_private_dir(&root.join("blobs"))?;
+    Ok(root)
+}
+
+pub(super) fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+            }
+            Ok(())
+        }
+        Ok(_) => Err(format!(
+            "checkpoint store {} is not a usable directory",
+            path.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(path).map_err(|e| format!("cannot create checkpoint store: {e}"))?;
+            ensure_private_dir(path)
+        }
+        Err(e) => Err(format!("cannot create checkpoint store: {e}")),
+    }
+}
+pub(super) fn blob_path(root: &Path, hash: &str) -> PathBuf {
+    let shard = hash.get(..2).unwrap_or("invalid");
+    root.join("blobs").join(shard).join(hash)
+}
+
+/// Content-address a file into the blob store (CoW clone, never a
+/// byte copy). Returns the SHA-256 identity, None when the file
+/// cannot be read or cloned. Blob names are content hashes, so a
+/// direct clone to the final path is atomic: a concurrent writer
+/// surfaces EEXIST, which simply means the blob already exists.
+pub(super) fn materialize_blob(root: &Path, src: &Path) -> Option<String> {
+    let hash = crate::sha256::hash_file_hex(src)?;
+    let dst = blob_path(root, &hash);
+    let parent = dst.parent()?;
+    fs::create_dir_all(parent).ok()?;
+    match crate::backend::clone_one_file(src, &dst) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o444));
+            }
+            Some(hash)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => fs::symlink_metadata(&dst)
+            .ok()
+            .filter(|md| md.is_file())
+            .map(|_| hash),
+        Err(_) => None,
+    }
+}
+
+/// Blob files currently in the store (in-flight `.tmp-` clones
+/// excluded: another process may be writing them).
+pub(super) fn blob_files(root: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(root.join("blobs")) else {
+        return Vec::new();
+    };
+    rd.filter_map(|e| e.ok())
+        .filter_map(|e| fs::read_dir(e.path()).ok())
+        .flat_map(|rd| rd.filter_map(|e| e.ok()))
+        .filter(|e| !e.file_name().to_string_lossy().starts_with(".tmp-"))
+        .map(|e| e.path())
+        .collect()
+}
+
+pub(super) fn blob_bytes(root: &Path) -> u64 {
+    blob_files(root)
+        .iter()
+        .filter_map(|path| fs::metadata(path).ok())
+        .map(|md| md.len())
+        .sum()
+}
+
+/// Delete blobs no manifest references (superseded contents whose
+/// checkpoints were dropped). Referenced-by-any-upsert is the safe
+/// approximation: a blob only becomes unreachable once every
+/// manifest that ever upserted it is gone.
+pub(super) fn gc_blobs(root: &Path) {
+    let mut reachable: HashSet<String> = HashSet::new();
+    for (id, _) in read_metas(root) {
+        for entry in load_manifest(root, &id).upserts {
+            if !entry.hash.is_empty() {
+                reachable.insert(entry.hash);
+            }
+        }
+    }
+    for path in blob_files(root) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !reachable.contains(&name) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Run `gc_blobs` at most once per interval, tracked by a marker
+/// in the store root. Automatic pruning can fire on every turn; a
+/// full manifest scan each time would tax the hook path, while
+/// explicit drops and budget eviction always collect immediately.
+pub(super) fn gc_throttled(root: &Path, min_interval: std::time::Duration) {
+    gc_throttled_at(root, min_interval, now_secs());
+}
+
+pub(super) fn gc_throttled_at(root: &Path, min_interval: std::time::Duration, now: u64) {
+    let marker = root.join(".gc-ts");
+    let fresh = fs::read_to_string(&marker)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .is_some_and(|ts| now.saturating_sub(ts) < min_interval.as_secs());
+    if fresh {
+        return;
+    }
+    gc_blobs(root);
+    // Best-effort marker update: a failed write only means the next
+    // prune pays for another GC.
+    let tmp = root.join(format!(".gc-ts.tmp-{}", std::process::id()));
+    let _ = fs::write(&tmp, now.to_string());
+    let _ = fs::rename(&tmp, &marker);
+}
+
+/// Evict oldest automatic checkpoints (run/turn origins) until the
+/// blob store fits the budget, garbage-collecting unreachable blobs
+/// after each drop. Manual checkpoints are never evicted; with
+/// nothing left to evict this stops.
+pub(super) fn evict_to_budget(root: &Path, budget: u64) {
+    while blob_bytes(root) > budget {
+        let oldest = read_metas(root)
+            .into_iter()
+            .filter(|(_, m)| m.origin == "run" || m.origin == "turn")
+            .min_by_key(|(id, m)| sort_key(id, m));
+        match oldest {
+            Some((id, meta)) => {
+                let dropped = if meta.kind == "full" {
+                    drop_full(root, &meta.workspace, &id)
+                } else {
+                    remove_meta_files(root, &id);
+                    Ok(())
+                };
+                if dropped.is_err() {
+                    break;
+                }
+                gc_blobs(root);
+            }
+            None => break,
+        }
+    }
+}
