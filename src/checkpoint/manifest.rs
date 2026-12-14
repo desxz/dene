@@ -214,15 +214,29 @@ pub(super) fn manifest_path(root: &Path, id: &str) -> PathBuf {
     root.join(format!("{id}.manifest.json"))
 }
 
+/// Binary manifest format marker. Manifests written by this
+/// version are postcard-encoded behind this header (~40% smaller
+/// than the JSON tuple form, faster to parse); files without the
+/// header are legacy JSON and still readable (the store is
+/// ephemeral TMPDIR state, but old checkpoints in a live store
+/// keep working across the upgrade).
+const MANIFEST_MAGIC: &[u8] = b"DENE-MF2\n";
+
 /// Load a manifest. Any read/parse failure is an error, never an
 /// empty manifest: resolving against a silently-empty state would
 /// make restore delete workspace files the checkpoint describes.
 pub(super) fn load_manifest(root: &Path, id: &str) -> Result<Manifest, String> {
     let path = manifest_path(root, id);
-    let content = fs::read_to_string(&path)
+    let bytes = fs::read(&path)
         .map_err(|e| format!("cannot read checkpoint manifest {}: {e}", path.display()))?;
-    serde_json::from_str(&content)
-        .map_err(|e| format!("corrupt checkpoint manifest {}: {e}", path.display()))
+    let corrupt = |e: String| format!("corrupt checkpoint manifest {}: {e}", path.display());
+    match bytes.strip_prefix(MANIFEST_MAGIC) {
+        Some(payload) => postcard::from_bytes(payload).map_err(|e| corrupt(e.to_string())),
+        None => {
+            let content = String::from_utf8(bytes).map_err(|e| corrupt(e.to_string()))?;
+            serde_json::from_str(&content).map_err(|e| corrupt(e.to_string()))
+        }
+    }
 }
 
 /// Write `content` to `path` atomically: sibling tmp file + rename,
@@ -246,7 +260,12 @@ pub(super) fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
 
 pub(super) fn write_manifest(root: &Path, id: &str, manifest: &Manifest) -> Result<(), String> {
     let path = manifest_path(root, id);
-    atomic_write(&path, serde_json::to_string(manifest).unwrap().as_bytes())
+    // Serializing these plain-data structs cannot fail short of
+    // OOM; if it ever did, the MAGIC-only file loads as corrupt
+    // (fail-hard) rather than panicking the checkpoint create.
+    let mut bytes = MANIFEST_MAGIC.to_vec();
+    bytes.extend(postcard::to_stdvec(manifest).unwrap_or_default());
+    atomic_write(&path, &bytes)
 }
 
 /// Sidecar (`<id>.json`) write: atomic and compact (the pretty form

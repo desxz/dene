@@ -1852,3 +1852,49 @@ fn run_delta_capture_many_files_restores_preimages() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn manifest_v2_binary_roundtrip_smaller_and_legacy_json_loads() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-binmf-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    for i in 0..200 {
+        fs::write(ws.join(format!("f{i:03}.txt")), format!("content-{i:03}\n")).unwrap();
+    }
+    create_at(&root, &ws, "base", "").unwrap();
+    let (id, _) = find_meta(&root, &workspace_key(&ws), "base").unwrap();
+    let path = manifest_path(&root, &id);
+    let bytes = fs::read(&path).unwrap();
+    assert!(bytes.starts_with(b"DENE-MF2\n"), "v2 magic header");
+    let loaded = load_manifest(&root, &id).unwrap();
+    assert_eq!(loaded.upserts.len(), 200);
+    let json_len = serde_json::to_string(&loaded).unwrap().len();
+    assert!(
+        bytes.len() * 10 < json_len * 7,
+        "binary manifest {}B should be <70% of JSON {}B",
+        bytes.len(),
+        json_len
+    );
+    // Legacy JSON form (no magic) still loads to the same manifest.
+    atomic_write(&path, serde_json::to_string(&loaded).unwrap().as_bytes()).unwrap();
+    let legacy = load_manifest(&root, &id).unwrap();
+    assert_eq!(legacy.upserts.len(), 200);
+    assert_eq!(legacy.upserts[0].hash, loaded.upserts[0].hash);
+    assert_eq!(legacy.upserts[0].path, loaded.upserts[0].path);
+    // Truncated binary payload is a corrupt-manifest error.
+    write_manifest(&root, &id, &loaded).unwrap();
+    let full = fs::read(&path).unwrap();
+    fs::write(&path, &full[..full.len() - 8]).unwrap();
+    let err = load_manifest(&root, &id).err().unwrap();
+    assert!(err.contains("corrupt"), "{err}");
+    // Restore through the v2 manifest still works end to end.
+    write_manifest(&root, &id, &loaded).unwrap();
+    fs::write(ws.join("f000.txt"), "changed\n").unwrap();
+    restore_at(&root, &ws, "base", true).unwrap();
+    assert_eq!(
+        fs::read_to_string(ws.join("f000.txt")).unwrap(),
+        "content-000\n"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
