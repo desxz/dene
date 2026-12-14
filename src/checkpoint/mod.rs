@@ -28,6 +28,7 @@ use crate::cli::CheckpointArgs;
 use crate::runner::{current_workspace, report_error};
 
 mod manifest;
+pub(crate) mod pack;
 mod retention;
 mod store;
 
@@ -37,7 +38,7 @@ use manifest::{
 };
 use retention::prune_and_gc;
 use retention::retention_policy;
-use store::{blob_path, evict_to_budget, gc_blobs};
+use store::{evict_to_budget, gc_blobs};
 
 pub(crate) use retention::try_retain_delta;
 pub(crate) use store::ensure_store;
@@ -234,10 +235,12 @@ fn status_with_resolver(
         &(resolved_entry_map(&resolved_files), resolved_dirs),
         &(ws_files, ws_dirs),
         &|rel| match resolved_files.get(rel) {
-            Some(entry) if !entry.hash.is_empty() => blob_path(root, &entry.hash),
-            _ => workspace.join(rel),
+            Some(entry) if !entry.hash.is_empty() => {
+                manifest::resolved_file_ref(root, workspace, rel, entry)
+            }
+            _ => crate::diff_engine::FileRef::Path(workspace.join(rel)),
         },
-        &|rel| workspace.join(rel),
+        &|rel| crate::diff_engine::FileRef::Path(workspace.join(rel)),
         trust,
         true,
     );
@@ -246,9 +249,9 @@ fn status_with_resolver(
     Ok((report, resolver))
 }
 
-/// Resolve a checkpoint's files to readable paths for display
-/// (blob paths for files, workspace paths otherwise).
-type PathResolver = Box<dyn Fn(&Path) -> PathBuf + Sync>;
+/// Resolve a checkpoint's files to readable content for display
+/// (blob paths/packed records for files, workspace paths otherwise).
+type PathResolver = Box<dyn Fn(&Path) -> crate::diff_engine::FileRef + Sync>;
 
 pub(crate) fn create_for(workspace: &Path, label: &str) -> Result<Meta, String> {
     let root = ensure_store()?;
@@ -315,16 +318,18 @@ pub(crate) fn drop_at(root: &Path, workspace: &Path, label: &str) -> Result<(), 
     Ok(())
 }
 
-/// Resolver over an already-resolved file map (blob paths for
-/// files, workspace paths otherwise).
+/// Resolver over an already-resolved file map (loose blobs/packed
+/// records for files, workspace paths otherwise).
 fn files_resolver(
     root: PathBuf,
     workspace: PathBuf,
     files: manifest::ResolvedFiles,
 ) -> PathResolver {
     Box::new(move |rel: &Path| match files.get(rel) {
-        Some(entry) if !entry.hash.is_empty() => blob_path(&root, &entry.hash),
-        _ => workspace.join(rel),
+        Some(entry) if !entry.hash.is_empty() => {
+            manifest::resolved_file_ref(&root, &workspace, rel, entry)
+        }
+        _ => crate::diff_engine::FileRef::Path(workspace.join(rel)),
     })
 }
 
@@ -335,7 +340,11 @@ pub(crate) fn restore_at(
     assume_yes: bool,
 ) -> Result<(), String> {
     let (report, resolver) = restore_core_with_resolver(root, workspace, label, assume_yes)?;
-    crate::ui::print_change_list_with(&report, &|rel| workspace.join(rel), &*resolver);
+    crate::ui::print_change_list_with(
+        &report,
+        &|rel| crate::diff_engine::FileRef::Path(workspace.join(rel)),
+        &*resolver,
+    );
     Ok(())
 }
 
@@ -457,7 +466,7 @@ pub fn run(args: CheckpointArgs) -> i32 {
                         println!("dene: no changes since checkpoint {label}");
                     } else {
                         crate::ui::print_change_list_with(&report, &*resolver, &|rel| {
-                            workspace.join(rel)
+                            crate::diff_engine::FileRef::Path(workspace.join(rel))
                         });
                     }
                     0

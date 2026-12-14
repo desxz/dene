@@ -565,6 +565,8 @@ fn budget_eviction_keeps_manual_and_drops_oldest_auto() {
             ctime_nanos: 0,
             ino: 0,
             dev: 0,
+            pack: 0,
+            offset: 0,
         }],
         ..Default::default()
     };
@@ -586,6 +588,8 @@ fn budget_eviction_keeps_manual_and_drops_oldest_auto() {
         ctime_nanos: 0,
         ino: 0,
         dev: 0,
+        pack: 0,
+        offset: 0,
     });
     write_manifest(&root, "dene-1-300-0", &manual).unwrap();
     evict_to_budget(&root, 1_000_000);
@@ -644,6 +648,8 @@ fn evict_stops_when_rebase_write_fails() {
                 ctime_nanos: 0,
                 ino: 0,
                 dev: 0,
+                pack: 0,
+                offset: 0,
             }],
             ..Default::default()
         },
@@ -678,6 +684,122 @@ fn retention_policy_env_parsing() {
     assert_eq!(retention_policy().keep_run, 20);
     unsafe { std::env::remove_var("DENE_CHECKPOINT_KEEP_RUN") };
     unsafe { std::env::remove_var("DENE_CHECKPOINT_BUDGET_MB") };
+}
+
+#[test]
+fn resolved_file_ref_handles_packed_nonfile_and_empty_hash() {
+    use crate::diff_engine::{EntryKind, FileRef};
+    let root = Path::new("/store");
+    let ws = Path::new("/ws");
+    let packed = ResolvedEntry {
+        entry: EntryKind::Symlink(PathBuf::from("target")),
+        hash: String::new(),
+        pack: 9,
+        offset: 3,
+    };
+    assert_eq!(
+        resolved_file_ref(root, ws, Path::new("x"), &packed),
+        FileRef::Packed {
+            path: crate::checkpoint::pack::pack_path(root, 9),
+            offset: 3,
+            len: 0,
+        }
+    );
+    let empty_hash = ResolvedEntry {
+        entry: EntryKind::Symlink(PathBuf::from("target")),
+        hash: String::new(),
+        pack: 0,
+        offset: 0,
+    };
+    assert_eq!(
+        resolved_file_ref(root, ws, Path::new("x"), &empty_hash),
+        FileRef::Path(ws.join("x"))
+    );
+}
+
+#[test]
+fn compose_manifests_overlays_upserts_deletes_dirs_and_locators() {
+    use crate::diff_engine::EntryKind;
+    let mk = |path: &str, len: u64, pack: u64, offset: u64| {
+        let mut e = entry_to_manifest(
+            Path::new(path),
+            &EntryKind::Symlink(PathBuf::from(path)),
+            "",
+        );
+        e.len = len;
+        e.pack = pack;
+        e.offset = offset;
+        e
+    };
+    let first = Manifest {
+        upserts: vec![mk("a", 1, 7, 11), mk("b", 2, 0, 0)],
+        deletes: vec!["c".to_string(), "d".to_string()],
+        dir_upserts: vec![("dir1".to_string(), 0o755)],
+        dir_deletes: vec!["dir2".to_string()],
+    };
+    let second = Manifest {
+        upserts: vec![mk("b", 3, 8, 22), mk("c", 4, 9, 33)],
+        deletes: vec!["a".to_string()],
+        dir_upserts: vec![("dir2".to_string(), 0o700)],
+        dir_deletes: vec!["dir1".to_string(), "dir3".to_string()],
+    };
+    let merged = compose_manifests(&first, &second);
+    let ups: Vec<&str> = merged.upserts.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(ups, vec!["b", "c"]);
+    assert_eq!(
+        (
+            merged.upserts[0].len,
+            merged.upserts[0].pack,
+            merged.upserts[0].offset
+        ),
+        (3, 8, 22)
+    );
+    assert_eq!(
+        (
+            merged.upserts[1].len,
+            merged.upserts[1].pack,
+            merged.upserts[1].offset
+        ),
+        (4, 9, 33)
+    );
+    assert_eq!(merged.deletes, vec!["a".to_string(), "d".to_string()]);
+    assert_eq!(merged.dir_upserts, vec![("dir2".to_string(), 0o700)]);
+    assert_eq!(
+        merged.dir_deletes,
+        vec!["dir1".to_string(), "dir3".to_string()]
+    );
+}
+
+#[test]
+fn drop_full_composes_successor_without_resolving_prefix_manifests() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-compose-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    for i in 0..50 {
+        fs::write(ws.join(format!("f{i:02}.txt")), format!("base-{i}\n")).unwrap();
+    }
+    create_at(&root, &ws, "c1", "").unwrap();
+    fs::write(ws.join("f00.txt"), "c2-edit\n").unwrap();
+    fs::write(ws.join("added2.txt"), "a2\n").unwrap();
+    create_at(&root, &ws, "c2", "").unwrap();
+    fs::write(ws.join("f01.txt"), "c3-edit\n").unwrap();
+    fs::remove_file(ws.join("added2.txt")).unwrap();
+    fs::write(ws.join("f00.txt"), "c3-edit\n").unwrap();
+    create_at(&root, &ws, "c3", "").unwrap();
+    let key = workspace_key(&ws);
+    let (c1_id, _) = find_meta(&root, &key, "c1").unwrap();
+    let (c3_id, _) = find_meta(&root, &key, "c3").unwrap();
+    // Dropping c2 must only need c2's and c3's manifests; a corrupt
+    // prefix (c1) must not break the rebase.
+    fs::write(manifest_path(&root, &c1_id), "garbage").unwrap();
+    drop_at(&root, &ws, "c2").unwrap();
+    let merged = load_manifest(&root, &c3_id).unwrap();
+    let ups: Vec<&str> = merged.upserts.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(ups, vec!["f00.txt", "f01.txt"]);
+    assert_eq!(merged.upserts[0].len, 8, "c2 edit then c3 edit composes");
+    assert_eq!(merged.deletes, vec!["added2.txt".to_string()]);
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1562,6 +1684,8 @@ fn same_content_fingerprint_and_hash_paths() {
     let retained = ResolvedEntry {
         entry: crate::diff_engine::file_entry_of(&md),
         hash: crate::sha256::hash_file_hex(&file).unwrap(),
+        pack: 0,
+        offset: 0,
     };
     // Identical fingerprint: no hashing needed.
     assert!(same_content(&retained, &file));
@@ -1611,12 +1735,16 @@ fn same_content_fingerprint_and_hash_paths() {
         let link_retained = ResolvedEntry {
             entry: EntryKind::Symlink(PathBuf::from("payload-data\n")),
             hash: String::new(),
+            pack: 0,
+            offset: 0,
         };
         assert!(!same_content(&link_retained, &file));
         // Empty stored hash with a touched file: not same.
         let no_hash = ResolvedEntry {
             entry: retained.entry.clone(),
             hash: String::new(),
+            pack: 0,
+            offset: 0,
         };
         fs::remove_file(&file).unwrap();
         fs::write(&file, "payload-data\n").unwrap();
@@ -1861,6 +1989,336 @@ fn run_delta_capture_many_files_restores_preimages() {
 }
 
 #[test]
+fn packed_small_files_roundtrip_compress_gc_and_restore() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-pack-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(ws.join("sub")).unwrap();
+    let mut raw_total = 0usize;
+    for i in 0..600 {
+        let body = format!("pack-content-{i:03}-{}", "abcdef".repeat(20));
+        raw_total += body.len();
+        fs::write(ws.join(format!("f{i:03}.txt")), &body).unwrap();
+    }
+    fs::write(ws.join("sub/exec.sh"), "#!/bin/sh\necho hi\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(ws.join("sub/exec.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    create_at(&root, &ws, "base", "").unwrap();
+    assert!(
+        blob_files(&root).is_empty(),
+        "small batch should pack, not create 600 loose blobs"
+    );
+    let packs = pack_files(&root);
+    assert!(!packs.is_empty() && packs.len() < 16, "{packs:?}");
+    let manifest = load_manifest(
+        &root,
+        &find_meta(&root, &workspace_key(&ws), "base").unwrap().0,
+    )
+    .unwrap();
+    assert!(manifest.upserts.iter().all(|e| e.pack != 0));
+    assert!(
+        blob_bytes(&root) < raw_total as u64,
+        "compressed packs {} should beat raw {}",
+        blob_bytes(&root),
+        raw_total
+    );
+    fs::write(ws.join("f000.txt"), "changed\n").unwrap();
+    fs::remove_file(ws.join("f001.txt")).unwrap();
+    fs::write(ws.join("added.txt"), "new\n").unwrap();
+    let st = status_at(&root, &ws, "base").unwrap();
+    assert_eq!(st.modified, vec![PathBuf::from("f000.txt")]);
+    assert_eq!(st.deleted, vec![PathBuf::from("f001.txt")]);
+    assert_eq!(st.added, vec![PathBuf::from("added.txt")]);
+    restore_at(&root, &ws, "base", true).unwrap();
+    assert!(
+        fs::read_to_string(ws.join("f000.txt"))
+            .unwrap()
+            .starts_with("pack-content-000-")
+    );
+    assert!(ws.join("f001.txt").exists());
+    assert!(!ws.join("added.txt").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(ws.join("sub/exec.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+    }
+    drop_at(&root, &ws, "base").unwrap();
+    assert!(pack_files(&root).is_empty(), "unreferenced packs collected");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn packed_incompressible_corrupt_pack_reports_restore_failure() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-packerr-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    for i in 0..600 {
+        let mut x = 0x9e37_79b9u32 ^ (i as u32).wrapping_mul(2654435761);
+        let data: Vec<u8> = (0..300)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x & 0xff) as u8
+            })
+            .collect();
+        fs::write(ws.join(format!("f{i:03}.bin")), data).unwrap();
+    }
+    create_at(&root, &ws, "base", "").unwrap();
+    let (id, _) = find_meta(&root, &workspace_key(&ws), "base").unwrap();
+    let manifest = load_manifest(&root, &id).unwrap();
+    let entry = manifest
+        .upserts
+        .iter()
+        .find(|e| e.path == "f000.bin")
+        .unwrap();
+    assert_ne!(entry.pack, 0);
+    let pack = crate::checkpoint::pack::pack_path(&root, entry.pack);
+    assert!(pack.exists());
+    let original = fs::read(&pack).unwrap();
+    fs::write(&pack, &original[..entry.offset as usize + 2]).unwrap();
+    fs::write(ws.join("f000.bin"), b"tampered").unwrap();
+    let err = restore_at(&root, &ws, "base", true).err().unwrap();
+    assert!(err.contains("restore incomplete"), "{err}");
+    assert_eq!(fs::read(ws.join("f000.bin")).unwrap(), b"tampered");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn packed_same_size_edits_touch_keep_locator_and_dedupe_content() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-packcmp-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    for i in 0..600 {
+        fs::write(ws.join(format!("f{i:03}.txt")), "same payload 123\n").unwrap();
+    }
+    create_at(&root, &ws, "base", "").unwrap();
+    let (base_id, _) = find_meta(&root, &workspace_key(&ws), "base").unwrap();
+    let base_manifest = load_manifest(&root, &base_id).unwrap();
+    assert!(base_manifest.upserts.iter().all(|e| e.pack != 0));
+    let loc = (
+        base_manifest.upserts[1].pack,
+        base_manifest.upserts[1].offset,
+    );
+    let packs = pack_files(&root);
+    assert_eq!(packs.len(), 1);
+    assert!(
+        fs::metadata(&packs[0]).unwrap().len() < 600,
+        "identical contents stored once in the pack"
+    );
+    // Touched same content: fingerprint moves, byte compare against
+    // packed record proves unchanged; locator is preserved on recapture.
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(ws.join("f001.txt"))
+        .unwrap();
+    f.set_times(fs::FileTimes::new().set_modified(later))
+        .unwrap();
+    drop(f);
+    let st = status_at(&root, &ws, "base").unwrap();
+    assert!(st.is_empty(), "{st:?}");
+    create_at(&root, &ws, "second", "").unwrap();
+    let (second_id, _) = find_meta(&root, &workspace_key(&ws), "second").unwrap();
+    let second = load_manifest(&root, &second_id).unwrap();
+    let touched = second
+        .upserts
+        .iter()
+        .find(|e| e.path == "f001.txt")
+        .unwrap();
+    assert_eq!(
+        (touched.pack, touched.offset),
+        loc,
+        "touched entry keeps pack locator"
+    );
+    // Same-size edit f002 differs: packed byte compare detects it.
+    fs::write(ws.join("f002.txt"), "Same payload 123\n").unwrap();
+    let st = status_at(&root, &ws, "base").unwrap();
+    assert_eq!(st.modified, vec![PathBuf::from("f002.txt")]);
+    restore_at(&root, &ws, "base", true).unwrap();
+    assert_eq!(
+        fs::read_to_string(ws.join("f002.txt")).unwrap(),
+        "same payload 123\n"
+    );
+    // Dropping the second checkpoint runs GC while base's packed
+    // manifest keeps its pack reachable; a stray pack is collected.
+    let base_pack = packs[0].clone();
+    let stray = crate::checkpoint::pack::pack_path(&root, 0xdead_beef);
+    fs::write(&stray, "stray").unwrap();
+    drop_at(&root, &ws, "second").unwrap();
+    assert!(!stray.exists(), "unreachable pack collected");
+    assert!(base_pack.exists(), "referenced pack kept");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn packed_update_uses_precomputed_hashes_and_missing_source_errors() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-packupd-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    for i in 0..600 {
+        fs::write(ws.join(format!("f{i:03}.txt")), format!("value-{i:03}\n")).unwrap();
+    }
+    create_at(&root, &ws, "base", "").unwrap();
+    let (base_id, _) = find_meta(&root, &workspace_key(&ws), "base").unwrap();
+    let base_manifest = load_manifest(&root, &base_id).unwrap();
+    let base_upsert = &base_manifest.upserts[0];
+    // Same-length edits for all files except f000 (touched only):
+    // probe_touched computes hashes and passes them precomputed.
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(ws.join("f000.txt"))
+        .unwrap();
+    f.set_times(fs::FileTimes::new().set_modified(later))
+        .unwrap();
+    drop(f);
+    for i in 1..600 {
+        fs::write(ws.join(format!("f{i:03}.txt")), format!("Value-{i:03}\n")).unwrap();
+    }
+    create_at(&root, &ws, "second", "").unwrap();
+    let (second_id, _) = find_meta(&root, &workspace_key(&ws), "second").unwrap();
+    let second = load_manifest(&root, &second_id).unwrap();
+    assert_eq!(second.upserts.len(), 600);
+    assert!(second.upserts.iter().all(|e| e.pack != 0));
+    let touched = second
+        .upserts
+        .iter()
+        .find(|e| e.path == "f000.txt")
+        .unwrap();
+    assert_eq!(
+        (touched.pack, touched.offset, &touched.hash),
+        (base_upsert.pack, base_upsert.offset, &base_upsert.hash)
+    );
+    restore_core(&root, &ws, "base", true).unwrap();
+    assert_eq!(
+        fs::read_to_string(ws.join("f001.txt")).unwrap(),
+        "value-001\n"
+    );
+    // A vanished source in a pack-mode batch surfaces as a capture error.
+    let mut pending = Vec::new();
+    for i in 0..600 {
+        let rel = PathBuf::from(format!("missing-{i:03}.txt"));
+        pending.push((
+            rel,
+            crate::diff_engine::EntryKind::File {
+                len: 10,
+                mtime: None,
+                mode: 0o644,
+                ctime: None,
+                ino: 0,
+                dev: 0,
+            },
+            None,
+        ));
+    }
+    let err = capture_entries_parallel(&root, &ws, pending).unwrap_err();
+    assert!(err.contains("unreadable"), "{err}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn packed_gc_removes_stray_pack_and_tmp_files_are_ignored() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-packgc-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(crate::checkpoint::pack::packs_dir(&root)).unwrap();
+    fs::write(
+        crate::checkpoint::pack::packs_dir(&root).join(".tmp-keep"),
+        "in-flight",
+    )
+    .unwrap();
+    fs::write(
+        crate::checkpoint::pack::packs_dir(&root).join("not-a-pack"),
+        "stray",
+    )
+    .unwrap();
+    assert_eq!(pack_files(&root).len(), 1, "tmp filtered, stray listed");
+    assert!(
+        crate::checkpoint::pack::packs_dir(&root)
+            .join(".tmp-keep")
+            .exists()
+    );
+    gc_blobs(&root);
+    assert!(
+        !crate::checkpoint::pack::packs_dir(&root)
+            .join("not-a-pack")
+            .exists()
+    );
+    assert!(
+        crate::checkpoint::pack::packs_dir(&root)
+            .join(".tmp-keep")
+            .exists()
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn manifest_v3_binary_roundtrip_shrinks_shared_prefixes_and_keeps_v2_readable() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-mf3-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    for i in 0..200 {
+        let rel = format!("packages/pkg{:03}/file{:03}.txt", i / 20, i);
+        fs::create_dir_all(ws.join(&rel).parent().unwrap()).unwrap();
+        fs::write(ws.join(rel), format!("content-{i:03}\n")).unwrap();
+    }
+    create_at(&root, &ws, "base", "").unwrap();
+    let (id, _) = find_meta(&root, &workspace_key(&ws), "base").unwrap();
+    let path = manifest_path(&root, &id);
+    let bytes = fs::read(&path).unwrap();
+    assert!(bytes.starts_with(b"DENE-MF3\n"), "v3 magic header");
+    let loaded = load_manifest(&root, &id).unwrap();
+    assert_eq!(loaded.upserts.len(), 200);
+    let mut v2 = b"DENE-MF2\n".to_vec();
+    v2.extend(postcard::to_stdvec(&loaded).unwrap());
+    assert!(
+        bytes.len() * 2 < v2.len(),
+        "v3 {}B should be under half v2 {}B with shared prefixes",
+        bytes.len(),
+        v2.len()
+    );
+    // Legacy v2 binary and JSON manifests still load to the same state.
+    atomic_write(&path, &v2).unwrap();
+    let from_v2 = load_manifest(&root, &id).unwrap();
+    assert_eq!(from_v2.upserts.len(), 200);
+    assert_eq!(from_v2.upserts[0].path, loaded.upserts[0].path);
+    assert_eq!(from_v2.upserts[0].hash, loaded.upserts[0].hash);
+    atomic_write(&path, serde_json::to_string(&loaded).unwrap().as_bytes()).unwrap();
+    let from_json = load_manifest(&root, &id).unwrap();
+    assert_eq!(from_json.upserts.len(), 200);
+    assert_eq!(from_json.upserts[199].hash, loaded.upserts[199].hash);
+    // Truncated v3 payload is a corrupt-manifest error.
+    write_manifest(&root, &id, &loaded).unwrap();
+    let full = fs::read(&path).unwrap();
+    fs::write(&path, &full[..full.len() - 8]).unwrap();
+    let err = load_manifest(&root, &id).err().unwrap();
+    assert!(err.contains("corrupt"), "{err}");
+    // Restore through the rewritten v3 manifest still works end to end.
+    write_manifest(&root, &id, &loaded).unwrap();
+    fs::write(ws.join("packages/pkg000/file000.txt"), "changed\n").unwrap();
+    restore_at(&root, &ws, "base", true).unwrap();
+    assert_eq!(
+        fs::read_to_string(ws.join("packages/pkg000/file000.txt")).unwrap(),
+        "content-000\n"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn manifest_v2_binary_roundtrip_smaller_and_legacy_json_loads() {
     let root = std::env::temp_dir().join(format!("dene-ckpt-binmf-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -1873,7 +2331,7 @@ fn manifest_v2_binary_roundtrip_smaller_and_legacy_json_loads() {
     let (id, _) = find_meta(&root, &workspace_key(&ws), "base").unwrap();
     let path = manifest_path(&root, &id);
     let bytes = fs::read(&path).unwrap();
-    assert!(bytes.starts_with(b"DENE-MF2\n"), "v2 magic header");
+    assert!(bytes.starts_with(b"DENE-MF3\n"), "v3 magic header");
     let loaded = load_manifest(&root, &id).unwrap();
     assert_eq!(loaded.upserts.len(), 200);
     let json_len = serde_json::to_string(&loaded).unwrap().len();

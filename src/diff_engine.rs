@@ -69,6 +69,18 @@ pub(crate) enum EntryKind {
 /// unreadable entries; strict walks always error instead.
 pub(crate) type Collected = (BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>, bool);
 
+/// A readable content location: a real file or a record in a packed
+/// checkpoint blob file.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FileRef {
+    Path(PathBuf),
+    Packed {
+        path: PathBuf,
+        offset: u64,
+        len: u64,
+    },
+}
+
 pub(crate) fn cap_ok<T>(r: std::io::Result<T>, what: &str, path: &Path) -> Result<T, String> {
     match r {
         Ok(v) => Ok(v),
@@ -209,23 +221,12 @@ fn collect_impl(root: &Path, excludes: &[PathBuf], strict: bool) -> Result<Colle
         }
         return Ok(out);
     }
-    let group_size = dir_tasks.len().div_ceil(8).max(1);
-    let results: Vec<Result<Collected, String>> = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for group in dir_tasks.chunks(group_size) {
-            let matcher = &matcher;
-            handles.push(scope.spawn(move || {
-                let mut local = (BTreeMap::new(), BTreeMap::new(), false);
-                for (rel, dir) in group {
-                    collect_into(dir, rel, matcher, &mut local, strict)?;
-                }
-                Ok(local)
-            }));
+    let results = crate::parallel::map_chunks(&dir_tasks, 8, |group| {
+        let mut local = (BTreeMap::new(), BTreeMap::new(), false);
+        for (rel, dir) in group {
+            collect_into(dir, rel, &matcher, &mut local, strict)?;
         }
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("collect worker panicked"))
-            .collect()
+        Ok::<Collected, String>(local)
     });
     for result in results {
         let local = result?;
@@ -502,8 +503,8 @@ pub fn compute_diff(base: &Path, modified: &Path, excludes: &[PathBuf]) -> DiffR
     let mut report = diff_collected(
         &(base_files, base_dirs),
         &(mod_files, mod_dirs),
-        &|rel| base.join(rel),
-        &|rel| modified.join(rel),
+        &|rel| FileRef::Path(base.join(rel)),
+        &|rel| FileRef::Path(modified.join(rel)),
         trust_mtime,
         false,
     );
@@ -531,8 +532,8 @@ pub fn compute_diff_indexed(
     let mut report = diff_collected(
         &(base.0, base.1),
         &(mod_files, mod_dirs),
-        &|rel| base_root.join(rel),
-        &|rel| modified.join(rel),
+        &|rel| FileRef::Path(base_root.join(rel)),
+        &|rel| FileRef::Path(modified.join(rel)),
         trust_mtime,
         false,
     );
@@ -566,8 +567,8 @@ fn normalize_for_diff(_files: &mut BTreeMap<PathBuf, EntryKind>, _root: &Path) {
 pub(crate) fn diff_collected(
     base: &(BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>),
     modified: &(BTreeMap<PathBuf, EntryKind>, BTreeMap<PathBuf, u32>),
-    base_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
-    mod_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
+    base_path_of: &(dyn Fn(&Path) -> FileRef + Sync),
+    mod_path_of: &(dyn Fn(&Path) -> FileRef + Sync),
     trust_mtime: bool,
     strict_fp: bool,
 ) -> DiffReport {
@@ -625,44 +626,110 @@ pub(crate) fn diff_collected(
 /// across up to 8 scoped workers; returns the changed subset.
 fn hash_changed_candidates(
     candidates: Vec<&PathBuf>,
-    base_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
-    mod_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
+    base_path_of: &(dyn Fn(&Path) -> FileRef + Sync),
+    mod_path_of: &(dyn Fn(&Path) -> FileRef + Sync),
 ) -> std::collections::HashSet<PathBuf> {
     fn is_changed(
         rel: &Path,
-        base_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
-        mod_path_of: &(dyn Fn(&Path) -> PathBuf + Sync),
+        base_path_of: &(dyn Fn(&Path) -> FileRef + Sync),
+        mod_path_of: &(dyn Fn(&Path) -> FileRef + Sync),
     ) -> Option<PathBuf> {
-        (!files_equal(&base_path_of(rel), &mod_path_of(rel))).then(|| rel.to_path_buf())
-    }
-    if candidates.len() <= 1 {
-        return candidates
-            .into_iter()
-            .filter_map(|rel| is_changed(rel, base_path_of, mod_path_of))
-            .collect();
+        (!files_refs_equal(&base_path_of(rel), &mod_path_of(rel))).then(|| rel.to_path_buf())
     }
     let workers = candidates.len().div_ceil(256).clamp(1, 8);
-    let chunk = candidates.len().div_ceil(workers).max(1);
-    let results: Vec<HashSet<PathBuf>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = candidates
-            .chunks(chunk)
-            .map(|part| {
-                scope.spawn(move || {
-                    part.iter()
-                        .filter_map(|rel| is_changed(rel, base_path_of, mod_path_of))
-                        .collect()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("hash worker panicked"))
-            .collect()
+    let results = crate::parallel::map_chunks(&candidates, workers, |part| {
+        part.iter()
+            .filter_map(|rel| is_changed(rel, base_path_of, mod_path_of))
+            .collect::<HashSet<PathBuf>>()
     });
     results.into_iter().fold(HashSet::new(), |mut acc, part| {
         acc.extend(part);
         acc
     })
+}
+
+/// Equality across file/packed sources: two loose paths stream-compare
+/// with early exit; a packed record (always <= pack threshold) is read
+/// and compared against the other side; two packed records are decoded
+/// and compared directly.
+fn files_refs_equal(a: &FileRef, b: &FileRef) -> bool {
+    match (a, b) {
+        (FileRef::Path(a), FileRef::Path(b)) => files_equal(a, b),
+        (FileRef::Packed { path, offset, len }, FileRef::Path(file))
+        | (FileRef::Path(file), FileRef::Packed { path, offset, len }) => {
+            packed_matches_file(path, *offset, *len, file)
+        }
+        (
+            FileRef::Packed {
+                path: pa,
+                offset: oa,
+                len: la,
+            },
+            FileRef::Packed {
+                path: pb,
+                offset: ob,
+                len: lb,
+            },
+        ) => {
+            if la != lb {
+                return false;
+            }
+            match (
+                crate::checkpoint::pack::read_packed_path(pa, *oa, *la),
+                crate::checkpoint::pack::read_packed_path(pb, *ob, *lb),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            }
+        }
+    }
+}
+
+fn packed_matches_file(pack: &Path, offset: u64, len: u64, file_path: &Path) -> bool {
+    let Ok(expected) = crate::checkpoint::pack::read_packed_path(pack, offset, len) else {
+        return false;
+    };
+    let Ok(mut file) = fs::File::open(file_path) else {
+        return false;
+    };
+    let mut actual = vec![0u8; expected.len()];
+    if file.read_exact(&mut actual).is_err() {
+        return false;
+    }
+    let mut extra = [0u8; 1];
+    file.read(&mut extra).is_ok_and(|n| n == 0) && expected == actual
+}
+
+/// Write raw bytes (a packed blob record) onto `dst_root/rel` via a
+/// sibling temp file + rename, restoring the manifest mode on unix.
+pub(crate) fn place_bytes_at(
+    dst_root: &Path,
+    rel: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), String> {
+    let dst = dst_root.join(rel);
+    let parent = dst
+        .parent()
+        .ok_or_else(|| "destination has no parent directory".to_string())?;
+    let tmp = tmp_for(parent, rel);
+    let _ = fs::remove_file(&tmp);
+    let written = (|| -> std::io::Result<()> {
+        fs::write(&tmp, bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write: {e}"));
+    }
+    commit_tmp(&tmp, &dst)
 }
 
 /// Copy the entry at `src` onto `dst_root/rel`, atomically via a
@@ -742,15 +809,28 @@ fn tmp_for(parent: &Path, rel: &Path) -> PathBuf {
 }
 
 fn commit_tmp(tmp: &Path, dst: &Path) -> Result<(), String> {
-    if let Ok(md) = fs::symlink_metadata(dst)
-        && md.is_dir()
-        && !md.file_type().is_symlink()
-        && let Err(e) = fs::remove_dir_all(dst)
-    {
-        let _ = fs::remove_file(tmp);
-        return Err(format!("cannot replace directory {}: {e}", dst.display()));
+    // Fast path: rename replaces files/symlinks/missing paths without
+    // a prior lstat per file. Only an existing real directory needs
+    // the explicit remove_dir_all fallback.
+    match fs::rename(tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let is_dir = fs::symlink_metadata(dst)
+                .is_ok_and(|md| md.is_dir() && !md.file_type().is_symlink());
+            if !is_dir {
+                let _ = fs::remove_file(tmp);
+                return Err(format!("cannot write {}: {e}", dst.display()));
+            }
+            if let Err(remove_err) = fs::remove_dir_all(dst) {
+                let _ = fs::remove_file(tmp);
+                return Err(format!(
+                    "cannot replace directory {}: {remove_err}",
+                    dst.display()
+                ));
+            }
+            rename_into_place(tmp, dst)
+        }
     }
-    rename_into_place(tmp, dst)
 }
 
 fn rename_into_place(tmp: &Path, dst: &Path) -> Result<(), String> {
@@ -874,23 +954,10 @@ pub(crate) fn place_parallel<T: Sync + Send>(
         // populated-dirs placement (APFS contention past 4:
         // 1->4.2s, 2->3.3s, 4->2.9s, 8->3.2s touch-all apply).
         let workers = runnable.len().div_ceil(256).clamp(1, 4);
-        let chunk = runnable.len().div_ceil(workers).max(1);
-        let parts: Vec<Vec<(usize, Result<(), String>)>> = std::thread::scope(|scope| {
-            let items = &items;
-            let handles: Vec<_> = runnable
-                .chunks(chunk)
-                .map(|part| {
-                    scope.spawn(move || {
-                        part.iter()
-                            .map(|&idx| (idx, place(&items[idx])))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("placement worker panicked"))
-                .collect()
+        let parts = crate::parallel::map_chunks(&runnable, workers, |part| {
+            part.iter()
+                .map(|&idx| (idx, place(&items[idx])))
+                .collect::<Vec<_>>()
         });
         for part in parts {
             for (idx, result) in part {
@@ -956,9 +1023,17 @@ pub fn sync_dir(src: &Path, dst: &Path, excludes: &[PathBuf]) -> Vec<(PathBuf, S
 }
 
 /// (added_lines, removed_lines) for a text file; `None` for binary/oversized.
+#[cfg(test)]
 pub(crate) fn line_stats_paths(base: &Path, modified: &Path) -> Option<(usize, usize)> {
-    let old = read_text(base);
-    let new = read_text(modified);
+    line_stats_sources(
+        &FileRef::Path(base.to_path_buf()),
+        &FileRef::Path(modified.to_path_buf()),
+    )
+}
+
+pub(crate) fn line_stats_sources(base: &FileRef, modified: &FileRef) -> Option<(usize, usize)> {
+    let old = read_text_ref(base);
+    let new = read_text_ref(modified);
     if old.is_none() && new.is_none() {
         return None;
     }
@@ -975,6 +1050,16 @@ pub(crate) fn line_stats_paths(base: &Path, modified: &Path) -> Option<(usize, u
         }
     }
     Some((added, removed))
+}
+
+fn read_text_ref(source: &FileRef) -> Option<String> {
+    match source {
+        FileRef::Path(path) => read_text(path),
+        FileRef::Packed { path, offset, len } => {
+            let bytes = crate::checkpoint::pack::read_packed_path(path, *offset, *len).ok()?;
+            String::from_utf8(bytes).ok()
+        }
+    }
 }
 
 fn read_text(path: &Path) -> Option<String> {
@@ -1641,6 +1726,115 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.contains("no parent"), "{err}");
+        let err = place_bytes_at(Path::new(""), Path::new(""), b"x", 0o644)
+            .err()
+            .unwrap();
+        assert!(err.contains("no parent"), "{err}");
+    }
+
+    #[test]
+    fn file_refs_compare_packed_and_loose_sources() {
+        let root = std::env::temp_dir().join(format!("dene-fref-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("a.txt");
+        fs::write(&file, b"abc").unwrap();
+        let short = root.join("short.txt");
+        fs::write(&short, b"ab").unwrap();
+        let long = root.join("long.txt");
+        fs::write(&long, b"abcd").unwrap();
+        let mut builder = crate::checkpoint::pack::PackBuilder::new(&root);
+        let (pid, off_a) = builder.append(b"abc").unwrap();
+        let (_, off_b) = builder.append(b"abd").unwrap();
+        builder.finish().unwrap();
+        let pack = crate::checkpoint::pack::pack_path(&root, pid);
+        let a = FileRef::Packed {
+            path: pack.clone(),
+            offset: off_a,
+            len: 3,
+        };
+        let b = FileRef::Packed {
+            path: pack.clone(),
+            offset: off_b,
+            len: 3,
+        };
+        let path = FileRef::Path(file.clone());
+        assert!(files_refs_equal(&a, &path));
+        assert!(files_refs_equal(&path, &a));
+        assert!(!files_refs_equal(&b, &path));
+        assert!(!files_refs_equal(&a, &FileRef::Path(root.join("missing"))));
+        assert!(!files_refs_equal(&a, &FileRef::Path(short)));
+        assert!(!files_refs_equal(
+            &FileRef::Packed {
+                path: root.join("missing.pack"),
+                offset: 0,
+                len: 3,
+            },
+            &path
+        ));
+        assert!(!files_refs_equal(&a, &FileRef::Path(long)));
+        assert!(files_refs_equal(&a, &a.clone()));
+        assert!(!files_refs_equal(&a, &b));
+        let wrong_len = FileRef::Packed {
+            path: pack.clone(),
+            offset: off_a,
+            len: 2,
+        };
+        assert!(!files_refs_equal(&a, &wrong_len));
+        let missing = FileRef::Packed {
+            path: root.join("missing.pack"),
+            offset: 0,
+            len: 3,
+        };
+        assert!(!files_refs_equal(&a, &missing));
+        assert!(!files_refs_equal(&missing, &a));
+        assert!(!files_refs_equal(&missing, &missing));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn place_bytes_at_roundtrips_and_reports_errors() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("dene-pbytes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        place_bytes_at(&root, Path::new("f.txt"), b"hello", 0o640).unwrap();
+        assert_eq!(fs::read(root.join("f.txt")).unwrap(), b"hello");
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(root.join("f.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+        #[cfg(unix)]
+        (unsafe { libc::geteuid() } != 0).then(|| {
+            let ro = root.join("ro");
+            fs::create_dir_all(&ro).unwrap();
+            fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+            let err = place_bytes_at(&ro, Path::new("x"), b"x", 0o644).unwrap_err();
+            fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(err.contains("cannot write"), "{err}");
+            assert!(fs::read_dir(&ro).unwrap().next().is_none());
+        });
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn commit_tmp_reports_non_dir_rename_failure() {
+        let root = std::env::temp_dir().join(format!("dene-committmp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("tmpdir")).unwrap();
+        let tmp = root.join("tmpdir");
+        let dst = root.join("file");
+        fs::write(&dst, "keep").unwrap();
+        let err = commit_tmp(&tmp, &dst).unwrap_err();
+        assert!(err.contains("cannot write"), "{err}");
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "keep");
+        let _ = fs::remove_dir_all(&root);
     }
     #[cfg(not(unix))]
     #[test]

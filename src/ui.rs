@@ -65,16 +65,21 @@ pub fn prompt_line(prompt: &str) -> Option<String> {
 /// One compact change line: "  M  src/main.rs (+18, -4)" / "  A  new.rs (+45)" / "  D  old.rs (-3)".
 #[cfg(test)]
 pub fn change_line(status: &str, rel: &Path, base: &Path, modified: &Path) -> String {
-    change_line_with(status, rel, &|r| base.join(r), &|r| modified.join(r))
+    change_line_with(
+        status,
+        rel,
+        &|r| crate::diff_engine::FileRef::Path(base.join(r)),
+        &|r| crate::diff_engine::FileRef::Path(modified.join(r)),
+    )
 }
 
 pub(crate) fn change_line_with(
     status: &str,
     rel: &Path,
-    base_of: &(dyn Fn(&Path) -> std::path::PathBuf + Sync),
-    mod_of: &(dyn Fn(&Path) -> std::path::PathBuf + Sync),
+    base_of: &(dyn Fn(&Path) -> crate::diff_engine::FileRef + Sync),
+    mod_of: &(dyn Fn(&Path) -> crate::diff_engine::FileRef + Sync),
 ) -> String {
-    let stats = crate::diff_engine::line_stats_paths(&base_of(rel), &mod_of(rel));
+    let stats = crate::diff_engine::line_stats_sources(&base_of(rel), &mod_of(rel));
     let suffix = match (status, stats) {
         (_, None) => " (binary)".to_string(),
         ("A", Some((a, _))) => format!(" (+{a})"),
@@ -89,47 +94,33 @@ pub(crate) fn change_line_with(
 fn change_lines(
     status: &str,
     rels: &[PathBuf],
-    base_of: &(dyn Fn(&Path) -> std::path::PathBuf + Sync),
-    mod_of: &(dyn Fn(&Path) -> std::path::PathBuf + Sync),
+    base_of: &(dyn Fn(&Path) -> crate::diff_engine::FileRef + Sync),
+    mod_of: &(dyn Fn(&Path) -> crate::diff_engine::FileRef + Sync),
 ) -> Vec<String> {
-    if rels.len() <= 1 {
-        return rels
-            .iter()
-            .map(|rel| change_line_with(status, rel, base_of, mod_of))
-            .collect();
-    }
     let workers = rels.len().div_ceil(256).clamp(1, 8);
-    let chunk = rels.len().div_ceil(workers).max(1);
-    let parts: Vec<Vec<String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = rels
-            .chunks(chunk)
-            .map(|part| {
-                scope.spawn(move || {
-                    part.iter()
-                        .map(|rel| change_line_with(status, rel, base_of, mod_of))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("change line worker panicked"))
-            .collect()
+    let parts = crate::parallel::map_chunks(rels, workers, |part| {
+        part.iter()
+            .map(|rel| change_line_with(status, rel, base_of, mod_of))
+            .collect::<Vec<_>>()
     });
     parts.into_iter().flatten().collect()
 }
 
 /// Print the change list shared by `run` and `ci` summaries.
 pub fn print_change_list(report: &crate::diff_engine::DiffReport, base: &Path, modified: &Path) {
-    print_change_list_with(report, &|r| base.join(r), &|r| modified.join(r));
+    print_change_list_with(
+        report,
+        &|r| crate::diff_engine::FileRef::Path(base.join(r)),
+        &|r| crate::diff_engine::FileRef::Path(modified.join(r)),
+    );
 }
 
 /// As `print_change_list`, but each side resolves a relative path to
-/// its file (blob-store paths for manifest checkpoints).
+/// its content source (loose blob, packed record, or workspace file).
 pub(crate) fn print_change_list_with(
     report: &crate::diff_engine::DiffReport,
-    base_of: &(dyn Fn(&Path) -> PathBuf + Sync),
-    mod_of: &(dyn Fn(&Path) -> PathBuf + Sync),
+    base_of: &(dyn Fn(&Path) -> crate::diff_engine::FileRef + Sync),
+    mod_of: &(dyn Fn(&Path) -> crate::diff_engine::FileRef + Sync),
 ) {
     if report.is_empty() {
         println!("  (no changes)");

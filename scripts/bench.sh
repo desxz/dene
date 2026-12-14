@@ -22,15 +22,19 @@ DENE = os.environ.get("DENE") or os.path.join(ROOT, "target", "release", "dene")
 CEILINGS = {
     "run_apply_s": 0.60,
     "run_no_change_s": 0.50,
-    "checkpoint_first_s": 2.00,
-    "checkpoint_warm_s": 0.20,
+    "checkpoint_first_s": 1.20,
+    "checkpoint_warm_s": 0.15,
     "hammer_per_run_s": 0.20,
     # Audit scenarios (2026-12-14): ceilings start at the measured
     # baseline and tighten as the fix tasks land.
     "run_wide_s": 0.60,
     "run_touch_all_s": 3.60,
     "checkpoint_large_edit_s": 0.40,
-    "turn_steady_s": 0.17,
+    "turn_steady_s": 0.11,
+    "store_manifest_mb": 0.80,
+    "store_blob_mb": 1.20,
+    "store_logical_mb": 3.00,
+    "checkpoint_first_disk_mb": 2.50,
 }
 
 
@@ -50,14 +54,18 @@ def make_tree(base, files):
             made += 1
 
 
-def timed(cmd, cwd, env, reps=3):
+def timed(cmd, cwd, env, reps=3, wait_tmp=None):
     times = []
     for _ in range(reps):
+        if wait_tmp:
+            wait_trash_empty(wait_tmp)
         start = time.perf_counter()
         res = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
         times.append(time.perf_counter() - start)
         if res.returncode != 0:
             sys.exit(f"command failed ({res.returncode}): {' '.join(cmd)}\n{res.stderr}")
+    if wait_tmp:
+        wait_trash_empty(wait_tmp)
     return statistics.median(times), times
 
 
@@ -77,6 +85,28 @@ def store_mb(path):
     return round(manifests / 1048576, 2), round(blobs / 1048576, 2)
 
 
+def disk_used_bytes(path):
+    st = os.statvfs(path)
+    return (st.f_blocks - st.f_bavail) * st.f_frsize
+
+
+def sync_disks():
+    if hasattr(os, "sync"):
+        os.sync()
+
+
+def wait_trash_empty(tmp):
+    trash = os.path.join(tmp, "dene_trash")
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        try:
+            if not os.listdir(trash):
+                return
+        except FileNotFoundError:
+            return
+        time.sleep(0.02)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--files", type=int, default=10000)
@@ -93,23 +123,38 @@ def main():
     tmp = os.path.join(base, "tmp")
     os.makedirs(ws); os.makedirs(tmp)
     make_tree(ws, args.files)
-    env = dict(os.environ, TMPDIR=tmp)
+    # Strip ambient DENE_* hook knobs (quiet mode disables retention and
+    # summaries) so the benchmark measures the normal CLI.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("DENE_") and k != "SNAP_NO_OVERLAY"}
+    env["TMPDIR"] = tmp
     results = {}
 
     try:
         results["run_apply_s"], _ = timed(
-            [DENE, "run", "--apply", "--", "sh", "-c", "echo x >> pkg000/f000.txt"], ws, env)
+            [DENE, "run", "--apply", "--", "sh", "-c", "echo x >> pkg000/f000.txt"], ws, env,
+            wait_tmp=tmp)
         results["run_no_change_s"], _ = timed(
-            [DENE, "run", "--no-retain", "--", "true"], ws, env)
+            [DENE, "run", "--no-retain", "--", "true"], ws, env, wait_tmp=tmp)
+        # Let async teardown of the run sandboxes finish before timing
+        # the store, so background rm does not contend with capture.
+        wait_trash_empty(tmp)
         # Fresh store per repetition: the first capture hashes everything.
         first = []
-        for i in range(2):
+        first_disk = []
+        for i in range(3):
             shutil.rmtree(os.path.join(tmp, "dene_workspaces"), ignore_errors=True)
+            sync_disks()
+            before = disk_used_bytes(tmp)
             start = time.perf_counter()
             subprocess.run([DENE, "checkpoint", "create", f"first{i}"], cwd=ws, env=env,
                            check=True, capture_output=True)
             first.append(time.perf_counter() - start)
+            sync_disks()
+            first_disk.append(max(0, disk_used_bytes(tmp) - before))
         results["checkpoint_first_s"] = statistics.median(first)
+        # min over trials filters unrelated system writes to the shared volume.
+        results["checkpoint_first_disk_mb"] = round(min(first_disk) / 1048576, 2)
         warm = []
         for i in range(3):
             with open(os.path.join(ws, "pkg001", "f001.txt"), "a") as fh:
@@ -129,12 +174,15 @@ def main():
         results["store_manifest_mb"], results["store_blob_mb"] = store_mb(store)
         results["store_logical_mb"] = round(int(subprocess.run(
             ["du", "-sk", store], capture_output=True, text=True).stdout.split()[0]) / 1024, 2)
+        results["store_files"] = sum(
+            len(names) for _, _, names in os.walk(store))
 
         n = 8
         start = time.perf_counter()
         subprocess.run([DENE, "hammer", "-n", str(n), "-j", "4", "--", "true"],
                        cwd=ws, env=env, check=True, capture_output=True)
         results["hammer_per_run_s"] = (time.perf_counter() - start) / n
+        wait_trash_empty(tmp)
 
         # Wide tree: every file sits in the workspace root, so no
         # subdirectory can be kernel-cloned as one subtree.
@@ -144,7 +192,7 @@ def main():
             with open(os.path.join(ws_wide, f"f{i:05d}.txt"), "w") as fh:
                 fh.write("x" * 200)
         results["run_wide_s"], _ = timed(
-            [DENE, "run", "--no-retain", "--", "true"], ws_wide, env)
+            [DENE, "run", "--no-retain", "--", "true"], ws_wide, env, wait_tmp=tmp)
 
         # Touch-all apply: the mutator appends one byte to every file,
         # so diff, retention (off), line stats, and apply all see the
@@ -154,7 +202,7 @@ def main():
                    " for n in ns:\n  open(os.path.join(dp,n),'a').write('a')\n")
         results["run_touch_all_s"], _ = timed(
             [DENE, "run", "--apply", "--no-retain", "--", "python3", "-c", mutator],
-            ws, env, reps=2)
+            ws, env, reps=2, wait_tmp=tmp)
 
         # Large-file turn: one 300 MB file, same-size 4 KB edit. The
         # fingerprint changes at equal len+mode, forcing hash compares
@@ -208,13 +256,15 @@ def main():
         print(f"| store manifests | {results['store_manifest_mb']} MB |")
         print(f"| store blob contents (logical) | {results['store_blob_mb']} MB |")
         print(f"| store logical (du) | {results['store_logical_mb']} MB |")
+        print(f"| first checkpoint actual disk | {results['checkpoint_first_disk_mb']} MB |")
+        print(f"| store files | {results['store_files']} |")
         print()
 
         if args.check:
             failed = {k: v for k, v in CEILINGS.items() if results.get(k, 0) > v}
             if failed:
                 for key, ceiling in failed.items():
-                    print(f"REGRESSION {key}={results[key]:.3f}s > {ceiling:.2f}s")
+                    print(f"REGRESSION {key}={results[key]} > {ceiling}")
                 sys.exit(1)
             print("bench --check: within ceilings")
     finally:

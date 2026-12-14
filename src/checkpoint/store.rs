@@ -127,6 +127,7 @@ pub(super) fn blob_files(root: &Path) -> Vec<PathBuf> {
         return Vec::new();
     };
     rd.filter_map(|e| e.ok())
+        .filter(|e| e.file_name() != "packs")
         .filter_map(|e| fs::read_dir(e.path()).ok())
         .flat_map(|rd| rd.filter_map(|e| e.ok()))
         .filter(|e| !e.file_name().to_string_lossy().starts_with(".tmp-"))
@@ -134,8 +135,15 @@ pub(super) fn blob_files(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+pub(super) fn pack_files(root: &Path) -> Vec<PathBuf> {
+    crate::checkpoint::pack::pack_files(root)
+}
+
 pub(super) fn blob_bytes(root: &Path) -> u64 {
-    let files = blob_files(root);
+    let files: Vec<PathBuf> = blob_files(root)
+        .into_iter()
+        .chain(pack_files(root))
+        .collect();
     if files.len() <= 256 {
         return files
             .iter()
@@ -144,23 +152,11 @@ pub(super) fn blob_bytes(root: &Path) -> u64 {
             .sum();
     }
     let workers = files.len().div_ceil(256).clamp(1, 8);
-    let chunk = files.len().div_ceil(workers).max(1);
-    let parts: Vec<u64> = std::thread::scope(|scope| {
-        let handles: Vec<_> = files
-            .chunks(chunk)
-            .map(|part| {
-                scope.spawn(move || {
-                    part.iter()
-                        .filter_map(|path| fs::metadata(path).ok())
-                        .map(|md| md.len())
-                        .sum::<u64>()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("blob sizing worker panicked"))
-            .collect()
+    let parts = crate::parallel::map_chunks(&files, workers, |part| {
+        part.iter()
+            .filter_map(|path| fs::metadata(path).ok())
+            .map(|md| md.len())
+            .sum::<u64>()
     });
     parts.iter().sum()
 }
@@ -171,6 +167,7 @@ pub(super) fn blob_bytes(root: &Path) -> u64 {
 /// manifest that ever upserted it is gone.
 pub(super) fn gc_blobs(root: &Path) {
     let mut reachable: HashSet<String> = HashSet::new();
+    let mut reachable_packs: HashSet<u64> = HashSet::new();
     for (id, _) in read_metas(root) {
         // Fail-safe: an unreadable manifest might reference any
         // blob, so collecting with partial reachability could
@@ -183,6 +180,9 @@ pub(super) fn gc_blobs(root: &Path) {
             if !entry.hash.is_empty() {
                 reachable.insert(entry.hash);
             }
+            if entry.pack != 0 {
+                reachable_packs.insert(entry.pack);
+            }
         }
     }
     for path in blob_files(root) {
@@ -191,6 +191,15 @@ pub(super) fn gc_blobs(root: &Path) {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         if !reachable.contains(&name) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    for path in pack_files(root) {
+        let id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| u64::from_str_radix(s, 16).ok());
+        if !id.is_some_and(|id| reachable_packs.contains(&id)) {
             let _ = fs::remove_file(&path);
         }
     }

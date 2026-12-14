@@ -392,10 +392,11 @@ dene undo [LABEL] [--yes]        # one word: restore the latest (or named) check
 Checkpoints are content-addressed under
 `$TMPDIR/dene_workspaces/checkpoints/` (mode 0700), scoped to the
 workspace they were taken from: unique file contents live once in
-a shared blob store, and each checkpoint is a small manifest
-referencing blobs (full checkpoints chain against the previous
-one), so capturing costs O(changed bytes) however large the tree
-is. Shared cache dirs (`target/`, `node_modules/`, …) and `.git`
+a shared blob store (batches of small files are packed and
+compressed into bounded pack files, larger files stay as reflinked
+blobs), and each checkpoint is a small manifest referencing blobs
+(full checkpoints chain against the previous one), so capturing
+costs O(changed bytes) however large the tree is. Shared cache dirs (`target/`, `node_modules/`, …) and `.git`
 are not captured or restored — caches are write-through by
 design, as with `run`. Restore overwrites current workspace changes back to
 the checkpoint state; it asks first unless `--yes` is given. With
@@ -552,7 +553,7 @@ still read.
 Measured numbers, method and ceilings live in
 [`docs/performance.md`](docs/performance.md) and are reproducible with
 `scripts/bench.sh` (add `--check` to fail on a regression). On a 10k-file
-tree: `dene run` ~0.25 s, first checkpoint ~1.0 s, warm checkpoint
+tree: `dene run` ~0.2 s, first checkpoint ~0.2 s, warm checkpoint
 ~0.05 s, `hammer` ~0.1 s per run.
 
 ## Platform support

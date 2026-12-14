@@ -724,6 +724,47 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn plan_index_skips_git_but_clone_and_fixups_cover_it() {
+        let root = std::env::temp_dir().join(format!("dene-gitindex-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        fs::create_dir_all(src.join(".git/objects/pack")).unwrap();
+        fs::write(src.join(".git/objects/pack/p.idx"), "git data").unwrap();
+        make_fifo(&src.join(".git/pipe"), 0o644).unwrap();
+        fs::write(src.join("main.rs"), "fn main(){}").unwrap();
+        fs::write(root.join("outside.txt"), "out").unwrap();
+        std::os::unix::fs::symlink("../../outside.txt", src.join(".git/escape")).unwrap();
+        let dst = root.join("dst");
+        let handle = create_snapshot(&src, &dst, &[]).unwrap();
+        assert_eq!(
+            fs::read_to_string(dst.join(".git/objects/pack/p.idx")).unwrap(),
+            "git data",
+            "whole-tree clone still includes .git"
+        );
+        let blocked = fs::read_link(dst.join(".git/escape")).unwrap();
+        assert!(
+            blocked.ends_with(".dene-blocked-symlink-target"),
+            "escaping symlink inside .git is still neutralized: {blocked:?}"
+        );
+        let (files, dirs, _) = handle.base_index().unwrap();
+        assert!(
+            !files.keys().any(|p| p.to_string_lossy().contains(".git")),
+            ".git files must not be indexed"
+        );
+        assert!(
+            !dirs.keys().any(|p| p.to_string_lossy().contains(".git")),
+            ".git dirs must not be indexed"
+        );
+        assert!(
+            files.keys().any(|p| p == Path::new("main.rs")),
+            "regular files still indexed"
+        );
+        drop(handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn absolute_of_root_is_root() {
         assert_eq!(absolute_of(Path::new("/")), Path::new("/"));
     }

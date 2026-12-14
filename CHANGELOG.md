@@ -35,10 +35,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file's turn checkpoint drops from 1.78 s to 0.17 s (hardware
   SHA-256 via the `sha2` crate + single-hash capture against the
   stored hash).
-- Checkpoint manifests are now binary (postcard, `DENE-MF2`
-  header; ~35% smaller) with legacy JSON manifests still readable.
-  Blobs materialize atomically (tmp + rename) and restore verifies
-  blob length against the manifest.
+- Checkpoint manifests are now v3 binary (`DENE-MF3` header: raw
+  32-byte digests, tagged kinds, front-coded sorted paths, and
+  delta-encoded stat fields; 1.14 MB → 0.57 MB for a 10k-file
+  checkpoint) with legacy `DENE-MF2` and JSON manifests still
+  readable. Dropping a checkpoint composes adjacent delta manifests
+  directly instead of re-resolving the tree.
+- Batches of 512+ small files (≤512 bytes) are stored in bounded
+  LZ4/raw compressed pack files instead of one inode per file:
+  a first 10k-file checkpoint drops from ~6.3 MiB to ~1.4 MiB actual
+  disk, 1.16 s → ~0.15 s, and the store creates 10 files instead of
+  10,002. Larger files and small batches keep reflink blobs; GC and
+  budget eviction cover both. Adds the pure-Rust `lz4_flex` crate.
+- Snapshot planning scans top-level entries in parallel and skips
+  indexing `.git` (still cloned and fixup-scanned); apply's atomic
+  rename fast path no longer lstats every destination first; the
+  repeated scoped-thread pool pattern is consolidated in
+  `parallel::map_chunks`.
+- `scripts/bench.sh` strips ambient `DENE_*` knobs, waits for async
+  teardown between scenarios, records actual first-checkpoint disk
+  allocation, and tightens regression ceilings (including storage).
 - Windows: applying a symlink/fifo change now reports an error
   instead of silently succeeding without writing it.
 

@@ -142,14 +142,50 @@ struct SnapshotPlan {
     whole_clone_ok: bool,
 }
 
+/// Per-worker plan output, merged by the parent thread. Paths are
+/// disjoint across top-level entries, so merges are plain extends.
 #[cfg(target_os = "macos")]
-fn mark_descend(plan: &mut SnapshotPlan, rel: &Path) {
+#[derive(Default)]
+struct PlanPart {
+    excluded: std::collections::HashSet<PathBuf>,
+    descend: std::collections::HashSet<PathBuf>,
+    skip: std::collections::HashSet<PathBuf>,
+    escaping: Vec<PathBuf>,
+    groups: std::collections::HashMap<(u64, u64), Vec<PathBuf>>,
+    index_files: std::collections::BTreeMap<PathBuf, crate::diff_engine::EntryKind>,
+    index_dirs: std::collections::BTreeMap<PathBuf, u32>,
+}
+
+#[cfg(target_os = "macos")]
+impl PlanPart {
+    fn merge(&mut self, other: PlanPart) {
+        self.excluded.extend(other.excluded);
+        self.descend.extend(other.descend);
+        self.skip.extend(other.skip);
+        self.escaping.extend(other.escaping);
+        for (key, group) in other.groups {
+            self.groups.entry(key).or_default().extend(group);
+        }
+        self.index_files.extend(other.index_files);
+        self.index_dirs.extend(other.index_dirs);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mark_descend(descend: &mut std::collections::HashSet<PathBuf>, rel: &Path) {
     for ancestor in rel.ancestors().skip(1) {
         if ancestor.as_os_str().is_empty() {
             break;
         }
-        plan.descend.insert(ancestor.to_path_buf());
+        descend.insert(ancestor.to_path_buf());
     }
+}
+
+#[cfg(target_os = "macos")]
+struct PlanItem {
+    rel: PathBuf,
+    src: PathBuf,
+    ft: fs::FileType,
 }
 
 /// Scan the source once for everything a whole-subtree kernel clone
@@ -157,40 +193,76 @@ fn mark_descend(plan: &mut SnapshotPlan, rel: &Path) {
 /// entries to skip (the target/store inside the source, sockets and
 /// devices), symlinks escaping the root (neutralized after cloning),
 /// and hardlink groups (relinked after cloning, since clonefile
-/// copies each name as its own inode).
+/// copies each name as its own inode). Top-level entries run in
+/// parallel; `.git` is still cloned and scanned for fixups but never
+/// indexed (diffs exclude it).
 #[cfg(target_os = "macos")]
 fn plan_snapshot(source: &Path, target: &Path, excludes: &[PathBuf]) -> io::Result<SnapshotPlan> {
     let source_abs = fs::canonicalize(source)?;
-    let mut plan = SnapshotPlan {
-        excluded: std::collections::HashSet::new(),
-        descend: std::collections::HashSet::new(),
-        skip: std::collections::HashSet::new(),
-        escaping: Vec::new(),
-        hardlink_groups: Vec::new(),
-        index_files: std::collections::BTreeMap::new(),
-        index_dirs: std::collections::BTreeMap::new(),
-        whole_clone_ok: false,
-    };
     let target_abs = absolute_of(target);
     let skip_dir_abs = target.parent().map(absolute_of);
-    let mut skip_groups: std::collections::HashMap<(u64, u64), Vec<PathBuf>> =
-        std::collections::HashMap::new();
     let matcher = crate::cache_bypass::ExcludeMatcher::new(excludes);
-    plan_walk(
-        &source_abs,
-        &source_abs,
-        Path::new(""),
-        &matcher,
-        &mut plan,
-        &mut skip_groups,
-    )?;
+    let mut items = Vec::new();
+    for entry in fs::read_dir(&source_abs)?.filter_map(|e| e.ok()) {
+        items.push(PlanItem {
+            rel: PathBuf::from(entry.file_name()),
+            src: entry.path(),
+            ft: entry.file_type()?,
+        });
+    }
+    let mut combined = PlanPart::default();
+    if items.len() <= 1 {
+        for item in items {
+            plan_one(
+                &source_abs,
+                &source_abs,
+                item.rel,
+                item.src,
+                item.ft,
+                &matcher,
+                true,
+                &mut combined,
+            )?;
+        }
+    } else {
+        let workers = items.len().clamp(1, 8);
+        let parts = crate::parallel::map_chunks(&items, workers, |part| {
+            let mut local = PlanPart::default();
+            for item in part {
+                plan_one(
+                    &source_abs,
+                    &source_abs,
+                    item.rel.clone(),
+                    item.src.clone(),
+                    item.ft,
+                    &matcher,
+                    true,
+                    &mut local,
+                )?;
+            }
+            Ok::<PlanPart, io::Error>(local)
+        });
+        for part in parts {
+            combined.merge(part?);
+        }
+    }
+    let mut plan = SnapshotPlan {
+        excluded: combined.excluded,
+        descend: combined.descend,
+        skip: combined.skip,
+        escaping: combined.escaping,
+        hardlink_groups: Vec::new(),
+        index_files: combined.index_files,
+        index_dirs: combined.index_dirs,
+        whole_clone_ok: false,
+    };
     let target_rel = target_abs
         .strip_prefix(&source_abs)
         .ok()
         .filter(|rel| !rel.as_os_str().is_empty());
     if let Some(rel) = &target_rel {
         plan.skip.insert(rel.to_path_buf());
-        mark_descend(&mut plan, rel);
+        mark_descend(&mut plan.descend, rel);
     }
     let skip_rel = skip_dir_abs
         .as_ref()
@@ -198,10 +270,11 @@ fn plan_snapshot(source: &Path, target: &Path, excludes: &[PathBuf]) -> io::Resu
         .filter(|rel| !rel.as_os_str().is_empty());
     if let Some(rel) = &skip_rel {
         plan.skip.insert(rel.to_path_buf());
-        mark_descend(&mut plan, rel);
+        mark_descend(&mut plan.descend, rel);
     }
     plan.whole_clone_ok = target_rel.is_none() && skip_rel.is_none();
-    plan.hardlink_groups = skip_groups
+    plan.hardlink_groups = combined
+        .groups
         .into_values()
         .filter(|group| group.len() > 1)
         .collect();
@@ -219,63 +292,67 @@ pub(super) fn absolute_of(path: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
-fn plan_walk(
+#[allow(clippy::too_many_arguments)]
+fn plan_one(
     src_dir: &Path,
     src_root: &Path,
-    rel_base: &Path,
+    rel: PathBuf,
+    src: PathBuf,
+    ft: fs::FileType,
     matcher: &crate::cache_bypass::ExcludeMatcher,
-    plan: &mut SnapshotPlan,
-    groups: &mut std::collections::HashMap<(u64, u64), Vec<PathBuf>>,
+    index: bool,
+    part: &mut PlanPart,
 ) -> io::Result<()> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    for entry in fs::read_dir(src_dir)?.filter_map(|e| e.ok()) {
-        let name = entry.file_name();
-        let rel = rel_base.join(&name);
-        let src = entry.path();
-        if matcher.is_excluded(&rel) {
-            plan.excluded.insert(rel.clone());
-            mark_descend(plan, &rel);
-            continue;
-        }
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
-            let link = fs::read_link(&src)?;
-            plan.index_files.insert(
+    if matcher.is_excluded(&rel) {
+        part.excluded.insert(rel.clone());
+        mark_descend(&mut part.descend, &rel);
+        return Ok(());
+    }
+    let indexed = index && rel.file_name().is_none_or(|name| name != ".git");
+    if ft.is_symlink() {
+        let link = fs::read_link(&src)?;
+        if indexed {
+            part.index_files.insert(
                 rel.clone(),
                 crate::diff_engine::EntryKind::Symlink(link.clone()),
             );
-            let allowed = std::env::var_os("DENE_ALLOW_EXTERNAL_SYMLINKS").is_some();
-            if !allowed && symlink_escapes(src_dir, &link, src_root) {
-                plan.escaping.push(rel);
-            }
-            continue;
         }
-        if ft.is_dir() {
-            let dir_mode = entry
-                .metadata()
+        let allowed = std::env::var_os("DENE_ALLOW_EXTERNAL_SYMLINKS").is_some();
+        if !allowed && symlink_escapes(src_dir, &link, src_root) {
+            part.escaping.push(rel);
+        }
+        return Ok(());
+    }
+    if ft.is_dir() {
+        if indexed {
+            let dir_mode = fs::symlink_metadata(&src)
                 .map(|md| crate::diff_engine::stat_fields(&md).0)
                 .unwrap_or(0);
-            plan.index_dirs.insert(rel.clone(), dir_mode);
-            plan_walk(&src, src_root, &rel, matcher, plan, groups)?;
-            continue;
+            part.index_dirs.insert(rel.clone(), dir_mode);
         }
-        if ft.is_fifo() {
-            let mode = entry
-                .metadata()
+        plan_walk_into(&src, src_root, &rel, matcher, indexed, part)?;
+        return Ok(());
+    }
+    if ft.is_fifo() {
+        if indexed {
+            let mode = fs::symlink_metadata(&src)
                 .map(|md| crate::diff_engine::stat_fields(&md).0)
                 .unwrap_or(0);
-            plan.index_files
+            part.index_files
                 .insert(rel, crate::diff_engine::EntryKind::Fifo { mode });
-            continue;
         }
-        if !ft.is_file() {
-            plan.skip.insert(rel.clone());
-            mark_descend(plan, &rel);
-            continue;
-        }
-        let _ = entry.metadata().map(|md| {
+        return Ok(());
+    }
+    if !ft.is_file() {
+        part.skip.insert(rel.clone());
+        mark_descend(&mut part.descend, &rel);
+        return Ok(());
+    }
+    if indexed && let Ok(md) = fs::symlink_metadata(&src) {
+        {
             let (mode, ctime, ino, dev) = crate::diff_engine::stat_fields(&md);
-            plan.index_files.insert(
+            part.index_files.insert(
                 rel.clone(),
                 crate::diff_engine::EntryKind::File {
                     len: md.len(),
@@ -287,9 +364,37 @@ fn plan_walk(
                 },
             );
             if md.nlink() > 1 {
-                groups.entry((md.dev(), md.ino())).or_default().push(rel);
+                part.groups
+                    .entry((md.dev(), md.ino()))
+                    .or_default()
+                    .push(rel);
             }
-        });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn plan_walk_into(
+    src_dir: &Path,
+    src_root: &Path,
+    rel_base: &Path,
+    matcher: &crate::cache_bypass::ExcludeMatcher,
+    index: bool,
+    part: &mut PlanPart,
+) -> io::Result<()> {
+    for entry in fs::read_dir(src_dir)?.filter_map(|e| e.ok()) {
+        let ft = entry.file_type()?;
+        plan_one(
+            src_dir,
+            src_root,
+            rel_base.join(entry.file_name()),
+            entry.path(),
+            ft,
+            matcher,
+            index,
+            part,
+        )?;
     }
     Ok(())
 }
@@ -787,21 +892,9 @@ pub(super) fn clone_files_parallel(
             .map(|perms| fs::set_permissions(&task.1, perms.clone()));
         Ok(())
     }
-    if files.len() <= 1 {
-        return files.iter().try_for_each(clone_one);
-    }
     let workers = files.len().div_ceil(256).clamp(1, 8);
-    let chunk = files.len().div_ceil(workers).max(1);
-    let results: Vec<io::Result<()>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = files
-            .chunks(chunk)
-            .map(|part| scope.spawn(move || part.iter().try_for_each(clone_one)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("copy worker panicked"))
-            .collect()
-    });
+    let results =
+        crate::parallel::map_chunks(files, workers, |part| part.iter().try_for_each(clone_one));
     for result in results {
         result?;
     }

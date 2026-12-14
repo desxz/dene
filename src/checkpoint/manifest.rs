@@ -4,10 +4,11 @@
 //! store by SHA-256. Run checkpoints (kind `delta`) instead keep
 //! pre-images of exactly the paths a run changed.
 
+use super::pack::{PACK_MAX_FILE, PACK_MIN_SMALL_FILES, PackBuilder};
 use super::store::{blob_path, materialize_blob, materialize_blob_with_hash};
 use super::*;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct ManifestEntry {
     pub(super) path: String,
     /// "f" regular file (hash identifies the blob), "l" symlink
@@ -25,6 +26,9 @@ pub(super) struct ManifestEntry {
     pub(super) ctime_nanos: u32,
     pub(super) ino: u64,
     pub(super) dev: u64,
+    /// Packed small-blob locator (0 = loose `blobs/ab/<hash>`).
+    pub(super) pack: u64,
+    pub(super) offset: u64,
 }
 
 /// Compact on-disk form: a JSON array in field order (no keys).
@@ -89,6 +93,8 @@ impl<'de> Deserialize<'de> for ManifestEntry {
             ctime_nanos: v.11,
             ino: v.12,
             dev: v.13,
+            pack: 0,
+            offset: 0,
         })
     }
 }
@@ -109,6 +115,8 @@ pub(super) struct Manifest {
 pub(super) struct ResolvedEntry {
     pub(super) entry: crate::diff_engine::EntryKind,
     pub(super) hash: String,
+    pub(super) pack: u64,
+    pub(super) offset: u64,
 }
 
 pub(super) type ResolvedFiles = BTreeMap<PathBuf, ResolvedEntry>;
@@ -180,13 +188,17 @@ pub(super) fn entry_to_manifest(
         ctime_nanos: ctime.2,
         ino,
         dev,
+        pack: 0,
+        offset: 0,
     }
 }
 
-pub(super) fn manifest_to_resolved(me: &ManifestEntry) -> (PathBuf, ResolvedEntry) {
+/// Consume a manifest entry into its resolved form, moving the path,
+/// hash and symlink target allocations instead of cloning them.
+fn manifest_entry_into_resolved(me: ManifestEntry) -> (PathBuf, ResolvedEntry) {
     use crate::diff_engine::EntryKind;
     let entry = match me.kind.as_str() {
-        "l" => EntryKind::Symlink(PathBuf::from(&me.target)),
+        "l" => EntryKind::Symlink(PathBuf::from(me.target)),
         "p" => EntryKind::Fifo { mode: me.mode },
         _ => EntryKind::File {
             len: me.len,
@@ -202,10 +214,12 @@ pub(super) fn manifest_to_resolved(me: &ManifestEntry) -> (PathBuf, ResolvedEntr
         },
     };
     (
-        PathBuf::from(&me.path),
+        PathBuf::from(me.path),
         ResolvedEntry {
             entry,
-            hash: me.hash.clone(),
+            hash: me.hash,
+            pack: me.pack,
+            offset: me.offset,
         },
     )
 }
@@ -214,13 +228,263 @@ pub(super) fn manifest_path(root: &Path, id: &str) -> PathBuf {
     root.join(format!("{id}.manifest.json"))
 }
 
-/// Binary manifest format marker. Manifests written by this
-/// version are postcard-encoded behind this header (~40% smaller
-/// than the JSON tuple form, faster to parse); files without the
-/// header are legacy JSON and still readable (the store is
-/// ephemeral TMPDIR state, but old checkpoints in a live store
-/// keep working across the upgrade).
-const MANIFEST_MAGIC: &[u8] = b"DENE-MF2\n";
+/// Binary manifest format markers. v3 is the compact wire format
+/// (raw 32-byte digests, tagged kinds, front-coded sorted paths,
+/// combined timestamps); v2 (postcard of the legacy tuple struct)
+/// and JSON remain readable so live TMPDIR stores survive upgrades.
+const MANIFEST_MAGIC_V3: &[u8] = b"DENE-MF3\n";
+const MANIFEST_MAGIC_V2: &[u8] = b"DENE-MF2\n";
+
+#[derive(Serialize, Deserialize, Clone)]
+enum HashWire {
+    Empty,
+    Raw([u8; 32]),
+    Text(String),
+}
+
+fn hash_to_wire(hash: &str) -> HashWire {
+    if hash.is_empty() {
+        return HashWire::Empty;
+    }
+    if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut raw = [0u8; 32];
+        for (i, byte) in raw.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        return HashWire::Raw(raw);
+    }
+    HashWire::Text(hash.to_string())
+}
+
+fn hash_from_wire(wire: HashWire) -> String {
+    match wire {
+        HashWire::Empty => String::new(),
+        HashWire::Raw(raw) => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut out = String::with_capacity(64);
+            for byte in raw {
+                out.push(HEX[usize::from(byte >> 4)] as char);
+                out.push(HEX[usize::from(byte & 0xf)] as char);
+            }
+            out
+        }
+        HashWire::Text(text) => text,
+    }
+}
+
+fn time_to_u64(set: bool, secs: u64, nanos: u32) -> u64 {
+    if !set {
+        return 0;
+    }
+    // Reserve 0 for None; timestamps fit u64 nanoseconds until 2554.
+    secs.saturating_mul(1_000_000_000)
+        .saturating_add(u64::from(nanos))
+        .saturating_add(1)
+}
+
+fn time_from_u64(v: u64) -> (bool, u64, u32) {
+    if v == 0 {
+        return (false, 0, 0);
+    }
+    let nanos = v - 1;
+    (true, nanos / 1_000_000_000, (nanos % 1_000_000_000) as u32)
+}
+
+fn kind_to_tag(kind: &str) -> u8 {
+    match kind {
+        "l" => 1,
+        "p" => 2,
+        _ => 0,
+    }
+}
+
+fn kind_from_tag(tag: u8) -> String {
+    match tag {
+        1 => "l".to_string(),
+        2 => "p".to_string(),
+        _ => "f".to_string(),
+    }
+}
+
+/// Stat fields are delta-encoded against the previous entry: paths
+/// are sorted, so timestamps/inodes/devices are usually near-equal
+/// and zigzag deltas cost 1-2 bytes instead of 5-9 each.
+#[derive(Serialize, Deserialize, Clone)]
+struct EntryWire {
+    prefix_len: u32,
+    suffix: String,
+    kind_tag: u8,
+    hash: HashWire,
+    len: u64,
+    mtime_delta: i64,
+    mode: u32,
+    target: String,
+    ctime_delta: i64,
+    ino_delta: i64,
+    dev_delta: i64,
+    /// 0 = loose blob; otherwise 1-based index into `ManifestWire::packs`.
+    pack_index: u32,
+    offset: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ManifestWire {
+    upserts: Vec<EntryWire>,
+    deletes: Vec<String>,
+    dir_upserts: Vec<(String, u32)>,
+    dir_deletes: Vec<String>,
+    /// Unique pack ids referenced by upserts; entries store small
+    /// indices instead of repeating an 8-byte pack id per file.
+    packs: Vec<u64>,
+}
+
+fn delta(cur: u64, prev: u64) -> i64 {
+    (cur as i64).wrapping_sub(prev as i64)
+}
+
+fn undelta(prev: u64, delta: i64) -> u64 {
+    prev.wrapping_add(delta as u64)
+}
+
+fn encode_v3(manifest: &Manifest) -> Vec<u8> {
+    let mut packs: Vec<u64> = Vec::new();
+    let mut pack_index: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let mut previous = "";
+    let mut prev_mtime = 0u64;
+    let mut prev_ctime = 0u64;
+    let mut prev_ino = 0u64;
+    let mut prev_dev = 0u64;
+    let upserts = manifest
+        .upserts
+        .iter()
+        .map(|e| {
+            let pack_index = if e.pack == 0 {
+                0
+            } else {
+                *pack_index.entry(e.pack).or_insert_with(|| {
+                    packs.push(e.pack);
+                    packs.len() as u32
+                })
+            };
+            let common = previous
+                .bytes()
+                .zip(e.path.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            // Keep the split on a UTF-8 char boundary so the suffix is
+            // valid on its own when deserialized.
+            let mut prefix_len = common.min(previous.len()).min(e.path.len());
+            while !previous.is_char_boundary(prefix_len) {
+                prefix_len -= 1;
+            }
+            let suffix = e.path[prefix_len..].to_string();
+            previous = e.path.as_str();
+            let mtime = time_to_u64(e.mtime_set, e.mtime_secs, e.mtime_nanos);
+            let ctime = time_to_u64(e.ctime_set, e.ctime_secs, e.ctime_nanos);
+            let wire = EntryWire {
+                prefix_len: prefix_len as u32,
+                suffix,
+                kind_tag: kind_to_tag(&e.kind),
+                hash: hash_to_wire(&e.hash),
+                len: e.len,
+                mtime_delta: delta(mtime, prev_mtime),
+                mode: e.mode,
+                target: e.target.clone(),
+                ctime_delta: delta(ctime, prev_ctime),
+                ino_delta: delta(e.ino, prev_ino),
+                dev_delta: delta(e.dev, prev_dev),
+                pack_index,
+                offset: e.offset,
+            };
+            prev_mtime = mtime;
+            prev_ctime = ctime;
+            prev_ino = e.ino;
+            prev_dev = e.dev;
+            wire
+        })
+        .collect();
+    let wire = ManifestWire {
+        upserts,
+        deletes: manifest.deletes.clone(),
+        dir_upserts: manifest.dir_upserts.clone(),
+        dir_deletes: manifest.dir_deletes.clone(),
+        packs,
+    };
+    let mut bytes = MANIFEST_MAGIC_V3.to_vec();
+    // Serializing plain data cannot fail short of OOM; a MAGIC-only
+    // payload fails load as corrupt rather than panicking.
+    bytes.extend(postcard::to_stdvec(&wire).unwrap_or_default());
+    bytes
+}
+
+fn decode_v3(payload: &[u8]) -> Result<Manifest, String> {
+    let wire: ManifestWire = postcard::from_bytes(payload).map_err(|e| e.to_string())?;
+    let ManifestWire {
+        upserts: wire_upserts,
+        deletes,
+        dir_upserts,
+        dir_deletes,
+        packs,
+    } = wire;
+    let mut prev_mtime = 0u64;
+    let mut prev_ctime = 0u64;
+    let mut prev_ino = 0u64;
+    let mut prev_dev = 0u64;
+    let mut upserts: Vec<ManifestEntry> = Vec::with_capacity(wire_upserts.len());
+    for e in wire_upserts {
+        let prefix_len = e.prefix_len as usize;
+        let mut path = String::with_capacity(prefix_len + e.suffix.len());
+        {
+            let previous = upserts.last().map_or("", |u| u.path.as_str());
+            if prefix_len > previous.len() || !previous.is_char_boundary(prefix_len) {
+                return Err("invalid path prefix".to_string());
+            }
+            path.push_str(&previous[..prefix_len]);
+        }
+        path.push_str(&e.suffix);
+        let mtime = undelta(prev_mtime, e.mtime_delta);
+        let ctime = undelta(prev_ctime, e.ctime_delta);
+        let ino = undelta(prev_ino, e.ino_delta);
+        let dev = undelta(prev_dev, e.dev_delta);
+        prev_mtime = mtime;
+        prev_ctime = ctime;
+        prev_ino = ino;
+        prev_dev = dev;
+        let pack = if e.pack_index == 0 {
+            0
+        } else {
+            *packs
+                .get(e.pack_index as usize - 1)
+                .ok_or_else(|| "invalid pack index".to_string())?
+        };
+        let (mtime_set, mtime_secs, mtime_nanos) = time_from_u64(mtime);
+        let (ctime_set, ctime_secs, ctime_nanos) = time_from_u64(ctime);
+        upserts.push(ManifestEntry {
+            path,
+            kind: kind_from_tag(e.kind_tag),
+            hash: hash_from_wire(e.hash),
+            len: e.len,
+            mtime_set,
+            mtime_secs,
+            mtime_nanos,
+            mode: e.mode,
+            target: e.target,
+            ctime_set,
+            ctime_secs,
+            ctime_nanos,
+            ino,
+            dev,
+            pack,
+            offset: e.offset,
+        });
+    }
+    Ok(Manifest {
+        upserts,
+        deletes,
+        dir_upserts,
+        dir_deletes,
+    })
+}
 
 /// Load a manifest. Any read/parse failure is an error, never an
 /// empty manifest: resolving against a silently-empty state would
@@ -230,13 +494,14 @@ pub(super) fn load_manifest(root: &Path, id: &str) -> Result<Manifest, String> {
     let bytes = fs::read(&path)
         .map_err(|e| format!("cannot read checkpoint manifest {}: {e}", path.display()))?;
     let corrupt = |e: String| format!("corrupt checkpoint manifest {}: {e}", path.display());
-    match bytes.strip_prefix(MANIFEST_MAGIC) {
-        Some(payload) => postcard::from_bytes(payload).map_err(|e| corrupt(e.to_string())),
-        None => {
-            let content = String::from_utf8(bytes).map_err(|e| corrupt(e.to_string()))?;
-            serde_json::from_str(&content).map_err(|e| corrupt(e.to_string()))
-        }
+    if let Some(payload) = bytes.strip_prefix(MANIFEST_MAGIC_V3) {
+        return decode_v3(payload).map_err(corrupt);
     }
+    if let Some(payload) = bytes.strip_prefix(MANIFEST_MAGIC_V2) {
+        return postcard::from_bytes(payload).map_err(|e| corrupt(e.to_string()));
+    }
+    let content = String::from_utf8(bytes).map_err(|e| corrupt(e.to_string()))?;
+    serde_json::from_str(&content).map_err(|e| corrupt(e.to_string()))
 }
 
 /// Write `content` to `path` atomically: sibling tmp file + rename,
@@ -259,13 +524,7 @@ pub(super) fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
 }
 
 pub(super) fn write_manifest(root: &Path, id: &str, manifest: &Manifest) -> Result<(), String> {
-    let path = manifest_path(root, id);
-    // Serializing these plain-data structs cannot fail short of
-    // OOM; if it ever did, the MAGIC-only file loads as corrupt
-    // (fail-hard) rather than panicking the checkpoint create.
-    let mut bytes = MANIFEST_MAGIC.to_vec();
-    bytes.extend(postcard::to_stdvec(manifest).unwrap_or_default());
-    atomic_write(&path, &bytes)
+    atomic_write(&manifest_path(root, id), &encode_v3(manifest))
 }
 
 /// Sidecar (`<id>.json`) write: atomic and compact (the pretty form
@@ -300,20 +559,20 @@ pub(super) fn full_chain_in(metas: &[(String, Meta)], key: &str) -> Vec<(String,
 pub(super) fn apply_manifest(
     files: &mut ResolvedFiles,
     dirs: &mut ResolvedDirs,
-    manifest: &Manifest,
+    manifest: Manifest,
 ) {
-    for entry in &manifest.upserts {
-        let (path, resolved) = manifest_to_resolved(entry);
+    for entry in manifest.upserts {
+        let (path, resolved) = manifest_entry_into_resolved(entry);
         files.insert(path, resolved);
     }
-    for rel in &manifest.deletes {
-        files.remove(Path::new(rel));
+    for rel in manifest.deletes {
+        files.remove(Path::new(&rel));
     }
-    for (rel, mode) in &manifest.dir_upserts {
-        dirs.insert(PathBuf::from(rel), *mode);
+    for (rel, mode) in manifest.dir_upserts {
+        dirs.insert(PathBuf::from(rel), mode);
     }
-    for rel in &manifest.dir_deletes {
-        dirs.remove(Path::new(rel));
+    for rel in manifest.dir_deletes {
+        dirs.remove(Path::new(&rel));
     }
 }
 
@@ -326,7 +585,7 @@ pub(super) fn resolve_chain(
     let mut dirs = ResolvedDirs::new();
     for (id, _) in chain {
         let manifest = load_manifest(root, id)?;
-        apply_manifest(&mut files, &mut dirs, &manifest);
+        apply_manifest(&mut files, &mut dirs, manifest);
     }
     Ok((files, dirs))
 }
@@ -334,44 +593,45 @@ pub(super) fn resolve_chain(
 pub(super) fn delta_map(root: &Path, id: &str) -> Result<ResolvedFiles, String> {
     let manifest = load_manifest(root, id)?;
     let mut files = ResolvedFiles::new();
-    apply_manifest(&mut files, &mut ResolvedDirs::new(), &manifest);
+    apply_manifest(&mut files, &mut ResolvedDirs::new(), manifest);
     Ok(files)
 }
 
-/// The delta that turns resolved state `a` into `b` (rebase step
-/// when a mid-chain checkpoint is dropped).
-pub(super) fn diff_resolved(
-    a: &(ResolvedFiles, ResolvedDirs),
-    b: &(ResolvedFiles, ResolvedDirs),
-) -> Manifest {
-    let mut manifest = Manifest::default();
-    for (path, entry) in &b.0 {
-        if a.0.get(path) != Some(entry) {
-            manifest
-                .upserts
-                .push(entry_to_manifest(path, &entry.entry, &entry.hash));
+/// Compose two consecutive delta manifests (`first` then `second`)
+/// into one delta without resolving the tree state they patch: later
+/// upserts/deletes override earlier ones for the same path. Cost is
+/// O(changed entries), independent of the checkpoint's tree size.
+pub(super) fn compose_manifests(first: &Manifest, second: &Manifest) -> Manifest {
+    let mut files: BTreeMap<String, Option<ManifestEntry>> = BTreeMap::new();
+    let mut dirs: BTreeMap<String, Option<u32>> = BTreeMap::new();
+    for manifest in [first, second] {
+        for entry in &manifest.upserts {
+            files.insert(entry.path.clone(), Some(entry.clone()));
+        }
+        for path in &manifest.deletes {
+            files.insert(path.clone(), None);
+        }
+        for (path, mode) in &manifest.dir_upserts {
+            dirs.insert(path.clone(), Some(*mode));
+        }
+        for path in &manifest.dir_deletes {
+            dirs.insert(path.clone(), None);
         }
     }
-    for path in a.0.keys() {
-        if !b.0.contains_key(path) {
-            manifest.deletes.push(path.to_string_lossy().into_owned());
+    let mut out = Manifest::default();
+    for (path, entry) in files {
+        match entry {
+            Some(entry) => out.upserts.push(entry),
+            None => out.deletes.push(path),
         }
     }
-    for (path, mode) in &b.1 {
-        if a.1.get(path) != Some(mode) {
-            manifest
-                .dir_upserts
-                .push((path.to_string_lossy().into_owned(), *mode));
+    for (path, mode) in dirs {
+        match mode {
+            Some(mode) => out.dir_upserts.push((path, mode)),
+            None => out.dir_deletes.push(path),
         }
     }
-    for path in a.1.keys() {
-        if !b.1.contains_key(path) {
-            manifest
-                .dir_deletes
-                .push(path.to_string_lossy().into_owned());
-        }
-    }
-    manifest
+    out
 }
 
 /// Drop a full checkpoint, rebasing its successor's delta onto the
@@ -382,15 +642,9 @@ pub(super) fn drop_full(root: &Path, key: &str, id: &str) -> Result<(), String> 
         && pos + 1 < chain.len()
     {
         let succ_id = chain[pos + 1].0.clone();
-        let before = resolve_chain(root, &chain[..pos])?;
-        // Extend the prefix state with just the two affected
-        // manifests instead of resolving the prefix a second time.
-        let mut through = before.clone();
         let dropped = load_manifest(root, id)?;
-        apply_manifest(&mut through.0, &mut through.1, &dropped);
         let succ = load_manifest(root, &succ_id)?;
-        apply_manifest(&mut through.0, &mut through.1, &succ);
-        write_manifest(root, &succ_id, &diff_resolved(&before, &through))?;
+        write_manifest(root, &succ_id, &compose_manifests(&dropped, &succ))?;
     }
     remove_meta_files(root, id);
     Ok(())
@@ -421,63 +675,125 @@ pub(super) fn resolved_entry_map(
 
 /// Hash+clone pending entries (new/changed paths) with up to 8
 /// workers; callers sort the manifest afterwards for determinism.
+type PackRegistry = std::sync::Mutex<std::collections::HashMap<String, (u64, u64)>>;
+
+struct WorkerCapture<'a> {
+    root: &'a Path,
+    workspace: &'a Path,
+    pack_mode: bool,
+    registry: Option<&'a PackRegistry>,
+    builder: Option<PackBuilder>,
+    shards: HashSet<PathBuf>,
+}
+
+impl<'a> WorkerCapture<'a> {
+    fn new(
+        root: &'a Path,
+        workspace: &'a Path,
+        pack_mode: bool,
+        registry: Option<&'a PackRegistry>,
+    ) -> Self {
+        WorkerCapture {
+            root,
+            workspace,
+            pack_mode,
+            registry,
+            builder: pack_mode.then(|| PackBuilder::new(root)),
+            shards: HashSet::new(),
+        }
+    }
+
+    fn capture(
+        &mut self,
+        rel: &Path,
+        entry: &crate::diff_engine::EntryKind,
+        precomputed: &Option<String>,
+    ) -> Result<ManifestEntry, String> {
+        use crate::diff_engine::EntryKind;
+        if let EntryKind::File { len, .. } = entry {
+            let src = self.workspace.join(rel);
+            if self.pack_mode && *len <= PACK_MAX_FILE {
+                let bytes = fs::read(&src)
+                    .map_err(|_| format!("cannot capture {}: unreadable", rel.display()))?;
+                let hash = match precomputed {
+                    Some(hash) => hash.clone(),
+                    None => crate::sha256::hash_bytes_hex(&bytes),
+                };
+                let (pack, offset) = {
+                    let registry = self.registry.expect("pack mode has registry");
+                    let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+                    match guard.get(&hash).copied() {
+                        Some(loc) => loc,
+                        None => {
+                            let loc = self
+                                .builder
+                                .as_mut()
+                                .expect("pack mode has builder")
+                                .append(&bytes)?;
+                            guard.insert(hash.clone(), loc);
+                            loc
+                        }
+                    }
+                };
+                let mut me = entry_to_manifest(rel, entry, &hash);
+                me.pack = pack;
+                me.offset = offset;
+                return Ok(me);
+            }
+            let found = match precomputed {
+                Some(hash) => materialize_blob_with_hash(self.root, &src, hash, &mut self.shards),
+                None => materialize_blob(self.root, &src, &mut self.shards),
+            };
+            let hash =
+                found.ok_or_else(|| format!("cannot capture {}: unreadable", rel.display()))?;
+            return Ok(entry_to_manifest(rel, entry, &hash));
+        }
+        Ok(entry_to_manifest(rel, entry, ""))
+    }
+
+    fn finish(self) -> Result<(), String> {
+        match self.builder {
+            Some(builder) => builder.finish(),
+            None => Ok(()),
+        }
+    }
+}
+
 pub(super) fn capture_entries_parallel(
     root: &Path,
     workspace: &Path,
     pending: Vec<(PathBuf, crate::diff_engine::EntryKind, Option<String>)>,
 ) -> Result<Vec<ManifestEntry>, String> {
     use crate::diff_engine::EntryKind;
-    fn capture_one(
-        root: &Path,
-        workspace: &Path,
-        rel: &Path,
-        entry: &EntryKind,
-        precomputed: &Option<String>,
-        shards: &mut HashSet<PathBuf>,
-    ) -> Result<ManifestEntry, String> {
-        let hash = match entry {
-            EntryKind::File { .. } => {
-                let found = match precomputed {
-                    Some(hash) => {
-                        materialize_blob_with_hash(root, &workspace.join(rel), hash, shards)
-                    }
-                    None => materialize_blob(root, &workspace.join(rel), shards),
-                };
-                found.ok_or_else(|| format!("cannot capture {}: unreadable", rel.display()))?
-            }
-            _ => String::new(),
-        };
-        Ok(entry_to_manifest(rel, entry, &hash))
-    }
+    let small_count = pending
+        .iter()
+        .filter(
+            |(_, entry, _)| matches!(entry, EntryKind::File { len, .. } if *len <= PACK_MAX_FILE),
+        )
+        .count();
+    let pack_mode = small_count >= PACK_MIN_SMALL_FILES;
     if pending.len() <= 1 {
-        let mut shards = HashSet::new();
-        return pending
+        let mut worker = WorkerCapture::new(root, workspace, false, None);
+        let out: Result<Vec<_>, String> = pending
             .iter()
-            .map(|(rel, entry, precomputed)| {
-                capture_one(root, workspace, rel, entry, precomputed, &mut shards)
-            })
+            .map(|(rel, entry, precomputed)| worker.capture(rel, entry, precomputed))
             .collect();
+        let out = out?;
+        worker.finish()?;
+        return Ok(out);
     }
+    let registry = PackRegistry::new(std::collections::HashMap::new());
     let workers = pending.len().div_ceil(256).clamp(1, 8);
-    let chunk = pending.len().div_ceil(workers).max(1);
-    let results: Vec<Result<Vec<ManifestEntry>, String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = pending
-            .chunks(chunk)
-            .map(|part| {
-                scope.spawn(move || {
-                    let mut shards = HashSet::new();
-                    part.iter()
-                        .map(|(rel, entry, precomputed)| {
-                            capture_one(root, workspace, rel, entry, precomputed, &mut shards)
-                        })
-                        .collect()
-                })
-            })
+    let results = crate::parallel::map_chunks(&pending, workers, |part| {
+        let mut worker =
+            WorkerCapture::new(root, workspace, pack_mode, pack_mode.then_some(&registry));
+        let entries: Result<Vec<_>, String> = part
+            .iter()
+            .map(|(rel, entry, precomputed)| worker.capture(rel, entry, precomputed))
             .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("capture worker panicked"))
-            .collect()
+        let entries = entries?;
+        worker.finish()?;
+        Ok::<Vec<ManifestEntry>, String>(entries)
     });
     let mut out = Vec::with_capacity(pending.len());
     for result in results {
@@ -566,7 +882,11 @@ pub(super) fn create_at(
     // Entries needing a new blob (new/changed files) are hashed
     // and cloned in parallel: the first checkpoint of a large tree
     // would otherwise pay a serial open+read+clonefile per file.
-    let ws_keys: std::collections::BTreeSet<PathBuf> = ws_files.keys().cloned().collect();
+    for rel in prev_files.keys() {
+        if !ws_files.contains_key(rel) {
+            manifest.deletes.push(rel.to_string_lossy().into_owned());
+        }
+    }
     let mut pending: Vec<(PathBuf, crate::diff_engine::EntryKind, Option<String>)> = Vec::new();
     for (rel, entry) in ws_files {
         let ws_path = workspace.join(&rel);
@@ -580,9 +900,10 @@ pub(super) fn create_at(
             // hash already computed (no second read, no blob read).
             Some(prev) => match probe_touched(prev, &entry, &ws_path) {
                 Probe::KeepBlob => {
-                    manifest
-                        .upserts
-                        .push(entry_to_manifest(&rel, &entry, &prev.hash));
+                    let mut me = entry_to_manifest(&rel, &entry, &prev.hash);
+                    me.pack = prev.pack;
+                    me.offset = prev.offset;
+                    manifest.upserts.push(me);
                 }
                 Probe::NewBlob(hash) => pending.push((rel, entry, Some(hash))),
                 Probe::Unprobed => pending.push((rel, entry, None)),
@@ -593,11 +914,6 @@ pub(super) fn create_at(
     let captured = capture_entries_parallel(root, workspace, pending)?;
     manifest.upserts.extend(captured);
     manifest.upserts.sort_by(|a, b| a.path.cmp(&b.path));
-    for rel in prev_files.keys() {
-        if !ws_keys.contains(rel) {
-            manifest.deletes.push(rel.to_string_lossy().into_owned());
-        }
-    }
     // A turn checkpoint identical to the previous full checkpoint
     // stores nothing new: skip it (storage and prune slots are
     // for turns that actually changed the tree). The previous
@@ -772,6 +1088,33 @@ pub(super) fn status_delta(
     Ok(report)
 }
 
+/// Content source for one resolved entry (loose blob or packed
+/// record); workspace path when the entry has no stored content.
+pub(super) fn resolved_file_ref(
+    root: &Path,
+    workspace: &Path,
+    rel: &Path,
+    entry: &ResolvedEntry,
+) -> crate::diff_engine::FileRef {
+    use crate::diff_engine::{EntryKind, FileRef};
+    if entry.pack != 0 {
+        let len = match &entry.entry {
+            EntryKind::File { len, .. } => *len,
+            _ => 0,
+        };
+        return FileRef::Packed {
+            path: crate::checkpoint::pack::pack_path(root, entry.pack),
+            offset: entry.offset,
+            len,
+        };
+    }
+    if !entry.hash.is_empty() {
+        FileRef::Path(blob_path(root, &entry.hash))
+    } else {
+        FileRef::Path(workspace.join(rel))
+    }
+}
+
 /// Place one resolved entry (blob clone, symlink, or fifo) onto
 /// `workspace/rel`, atomically via tmp+rename.
 pub(super) fn place_resolved(
@@ -797,6 +1140,17 @@ fn place_resolved_ready(
     let entry = &files[rel];
     match &entry.entry {
         EntryKind::File { len, mode, .. } => {
+            if entry.pack != 0 {
+                let bytes =
+                    crate::checkpoint::pack::read_packed(root, entry.pack, entry.offset, *len)
+                        .map_err(|_| {
+                            format!(
+                                "cannot read: checkpoint blob for {} was replaced",
+                                rel.display()
+                            )
+                        })?;
+                return crate::diff_engine::place_bytes_at(workspace, rel, &bytes, *mode);
+            }
             let blob = blob_path(root, &entry.hash);
             // A blob whose length disagrees with the manifest was
             // truncated or replaced; restoring it would silently
@@ -893,10 +1247,10 @@ pub(super) fn restore_manifest(
     let report = crate::diff_engine::diff_collected(
         &(ws_files, ws_dirs),
         &(resolved_entry_map(files), dirs.clone()),
-        &|rel| workspace.join(rel),
+        &|rel| crate::diff_engine::FileRef::Path(workspace.join(rel)),
         &|rel| match files.get(rel) {
-            Some(entry) if !entry.hash.is_empty() => blob_path(root, &entry.hash),
-            _ => workspace.join(rel),
+            Some(entry) if !entry.hash.is_empty() => resolved_file_ref(root, workspace, rel, entry),
+            _ => crate::diff_engine::FileRef::Path(workspace.join(rel)),
         },
         trust,
         true,
@@ -955,4 +1309,106 @@ pub(super) fn apply_resolved(
         let _ = mode;
     }
     failures
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    fn entry(path: &str, hash: &str, pack: u64, offset: u64) -> ManifestEntry {
+        ManifestEntry {
+            path: path.to_string(),
+            kind: "l".to_string(),
+            hash: hash.to_string(),
+            len: 7,
+            mtime_set: true,
+            mtime_secs: 123,
+            mtime_nanos: 456,
+            mode: 0o644,
+            target: "tgt".to_string(),
+            ctime_set: false,
+            ctime_secs: 0,
+            ctime_nanos: 0,
+            ino: u64::MAX,
+            dev: 9,
+            pack,
+            offset,
+        }
+    }
+
+    #[test]
+    fn v3_wire_roundtrips_text_hash_unicode_shared_prefix_and_path_locator() {
+        let manifest = Manifest {
+            upserts: vec![
+                entry("é", "not-hex", 42, 7),
+                entry("è", "00ff", 0, 0),
+                entry("é/three", "", 1, u64::MAX),
+            ],
+            deletes: vec!["gone".to_string()],
+            dir_upserts: vec![("dir".to_string(), 0o755)],
+            dir_deletes: vec!["olddir".to_string()],
+        };
+        let bytes = encode_v3(&manifest);
+        let decoded = decode_v3(&bytes[MANIFEST_MAGIC_V3.len()..]).unwrap();
+        assert_eq!(decoded.upserts.len(), 3);
+        assert_eq!(decoded.upserts[0].hash, "not-hex");
+        assert_eq!(decoded.upserts[1].hash, "00ff");
+        assert_eq!(decoded.upserts[1].path, "è");
+        assert_eq!(decoded.upserts[2].path, "é/three");
+        assert_eq!(decoded.upserts[0].pack, 42);
+        assert_eq!(decoded.upserts[0].offset, 7);
+        assert_eq!(decoded.upserts[0].ino, u64::MAX);
+        assert_eq!(decoded.upserts[1].dev, 9);
+        assert_eq!(decoded.upserts[2].offset, u64::MAX);
+        assert!(!decoded.upserts[0].ctime_set);
+        assert_eq!(decoded.upserts[0].ctime_secs, 0);
+        assert_eq!(decoded.upserts[0].mtime_secs, 123);
+        assert_eq!(decoded.upserts[0].mtime_nanos, 456);
+        assert_eq!(decoded.deletes, vec!["gone".to_string()]);
+        assert_eq!(decoded.dir_upserts, vec![("dir".to_string(), 0o755)]);
+        assert_eq!(decoded.dir_deletes, vec!["olddir".to_string()]);
+    }
+
+    #[test]
+    fn v3_wire_rejects_invalid_prefix_and_garbage() {
+        let wire = ManifestWire {
+            upserts: vec![EntryWire {
+                prefix_len: 0,
+                suffix: "x".to_string(),
+                kind_tag: 0,
+                hash: HashWire::Empty,
+                len: 0,
+                mtime_delta: 0,
+                mode: 0,
+                target: String::new(),
+                ctime_delta: 0,
+                ino_delta: 0,
+                dev_delta: 0,
+                pack_index: 1,
+                offset: 0,
+            }],
+            deletes: Vec::new(),
+            dir_upserts: Vec::new(),
+            dir_deletes: Vec::new(),
+            packs: Vec::new(),
+        };
+        let payload = postcard::to_stdvec(&wire).unwrap();
+        assert_eq!(decode_v3(&payload).err().unwrap(), "invalid pack index");
+        let entry = wire.upserts[0].clone();
+        for prefix_len in [1u32, 3] {
+            let bad = ManifestWire {
+                upserts: vec![EntryWire {
+                    prefix_len,
+                    ..entry.clone()
+                }],
+                deletes: Vec::new(),
+                dir_upserts: Vec::new(),
+                dir_deletes: Vec::new(),
+                packs: vec![7],
+            };
+            let payload = postcard::to_stdvec(&bad).unwrap();
+            assert_eq!(decode_v3(&payload).err().unwrap(), "invalid path prefix");
+        }
+        assert!(decode_v3(&[0xff]).is_err());
+    }
 }

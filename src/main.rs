@@ -5,6 +5,7 @@ mod checkpoint;
 mod cli;
 mod diff_engine;
 mod mcp;
+mod parallel;
 mod runner;
 mod sha256;
 mod ui;
