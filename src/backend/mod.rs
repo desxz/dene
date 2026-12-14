@@ -284,19 +284,9 @@ fn remove_files(files: &mut [(PathBuf, std::ffi::OsString)]) {
         for part in files.chunks(chunk) {
             handles.push(scope.spawn(move || {
                 let mut fd: libc::c_int = -1;
-                let mut cur = Path::new("");
+                let mut cur = PathBuf::new();
                 for (parent, name) in part {
-                    if parent != cur {
-                        if fd >= 0 {
-                            unsafe { libc::close(fd) };
-                        }
-                        fd = std::ffi::CString::new(parent.as_os_str().as_bytes())
-                            .map(|c| unsafe {
-                                libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY)
-                            })
-                            .unwrap_or(-1);
-                        cur = parent;
-                    }
+                    dirfd_for(parent, &mut cur, &mut fd);
                     let _unlinked = fd >= 0
                         && std::ffi::CString::new(name.as_os_str().as_bytes()).is_ok_and(|c| {
                             unsafe { libc::unlinkat(fd, c.as_ptr(), 0) };
@@ -313,6 +303,24 @@ fn remove_files(files: &mut [(PathBuf, std::ffi::OsString)]) {
             let _ = handle.join();
         }
     });
+}
+
+/// Position `fd`/`cur` on `parent` for `unlinkat`: reopen only when
+/// the parent directory changes (files arrive grouped and sorted).
+#[cfg(unix)]
+fn dirfd_for(parent: &Path, cur: &mut PathBuf, fd: &mut libc::c_int) {
+    use std::os::unix::ffi::OsStrExt;
+    if parent == cur.as_path() {
+        return;
+    }
+    if *fd >= 0 {
+        unsafe { libc::close(*fd) };
+    }
+    *fd = std::ffi::CString::new(parent.as_os_str().as_bytes())
+        .map(|c| unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) })
+        .unwrap_or(-1);
+    cur.clear();
+    cur.push(parent);
 }
 
 #[cfg(not(unix))]
