@@ -501,12 +501,9 @@ mod tests {
         let _registration = register_child(child.id());
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut exited = false;
-        while Instant::now() < deadline {
-            if child.try_wait().unwrap().is_some() {
-                exited = true;
-                break;
-            }
+        while Instant::now() < deadline && !exited {
             std::thread::sleep(Duration::from_millis(10));
+            exited = child.try_wait().unwrap().is_some();
         }
         crate::INTERRUPTED.store(false, Ordering::SeqCst);
         let _ = child.wait();

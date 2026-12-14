@@ -13,6 +13,7 @@ pub use cleanup::ensure_private_sandbox_root;
 pub(crate) use cleanup::reset_worker;
 use cleanup::*;
 pub use create::normalize_lexically;
+#[cfg(unix)]
 pub(crate) use create::symlink_escapes;
 // Glob for the inline test module (super::* there picks these
 // up); unused by mod.rs itself.
