@@ -552,7 +552,7 @@ still read.
 Measured numbers, method and ceilings live in
 [`docs/performance.md`](docs/performance.md) and are reproducible with
 `scripts/bench.sh` (add `--check` to fail on a regression). On a 10k-file
-tree: `dene run` ~0.28 s, first checkpoint ~1.1 s, warm checkpoint
+tree: `dene run` ~0.25 s, first checkpoint ~1.0 s, warm checkpoint
 ~0.05 s, `hammer` ~0.1 s per run.
 
 ## Platform support
@@ -576,6 +576,9 @@ Linux prebuilt binaries require glibc ≥ 2.35 (Ubuntu 22.04 era).
 - **Special files.** Sockets and device nodes are not cloned or
   applied. Applying a change to one name of a hardlinked file
   replaces that name, breaking the link.
+- **Windows: symlinks and FIFOs are not cloned into sandboxes**,
+  and applying a symlink change reports an error rather than
+  writing it.
 - **Symlinks escaping the workspace are neutralized** in sandboxes
   (replaced by a dangling link, with a warning) so commands cannot
   write outside the tree through them; set

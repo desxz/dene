@@ -786,7 +786,10 @@ fn fifo_entry(path: &Path, mode: u32) -> std::io::Result<()> {
 }
 #[cfg(not(unix))]
 fn fifo_entry(_path: &Path, _mode: u32) -> std::io::Result<()> {
-    Ok(())
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "fifos require unix",
+    ))
 }
 
 #[cfg(unix)]
@@ -795,7 +798,12 @@ fn symlink_entry(target: &Path, link: &Path) -> std::io::Result<()> {
 }
 #[cfg(not(unix))]
 fn symlink_entry(_target: &Path, _link: &Path) -> std::io::Result<()> {
-    Ok(())
+    // Honest failure instead of silent success: applying a symlink
+    // change on Windows must not report it as written.
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "symlinks require unix",
+    ))
 }
 
 /// Delete files, then deepest dirs, collecting per-entry failures.
@@ -1630,5 +1638,11 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.contains("no parent"), "{err}");
+    }
+    #[cfg(not(unix))]
+    #[test]
+    fn symlink_and_fifo_entries_error_on_non_unix() {
+        assert!(symlink_entry(Path::new("t"), Path::new("l")).is_err());
+        assert!(fifo_entry(Path::new("l"), 0o666).is_err());
     }
 }
