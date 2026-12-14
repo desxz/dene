@@ -45,12 +45,9 @@ impl Proj {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = cmd.spawn().unwrap();
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
+        // dene may exit before reading stdin (usage errors, opt-out
+        // hooks): a broken pipe here is expected, not a failure.
+        let _ = child.stdin.as_mut().unwrap().write_all(stdin.as_bytes());
         drop(child.stdin.take());
         wait_timeout(child, 30)
     }
@@ -66,12 +63,9 @@ pub fn dene_env(p: &Proj, args: &[&str], envs: &[(&str, &str)], stdin: &str) -> 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    // dene may exit before reading stdin (usage errors, opt-out
+    // hooks): a broken pipe here is expected, not a failure.
+    let _ = child.stdin.as_mut().unwrap().write_all(stdin.as_bytes());
     drop(child.stdin.take());
     wait_timeout(child, 30)
 }
