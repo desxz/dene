@@ -271,24 +271,31 @@ fn print_json(
     outcome: ApplyOutcome,
     checkpoint: Option<String>,
 ) {
-    let mut value = serde_json::json!({
-        "command": "run",
-        "schema_version": 1,
-        "success": code == 0 && outcome.failures.is_empty(),
-        "exit_code": code,
-        "duration_ms": elapsed.as_millis(),
-        "applied": outcome.applied,
-        "apply_failures": outcome.failures,
-        "sandbox": if keep_sandbox {
+    let mut value = serde_json::Value::Object(crate::runner::envelope_map(
+        "run",
+        code == 0 && outcome.failures.is_empty(),
+        code,
+    ));
+    let obj = value.as_object_mut().unwrap();
+    obj.insert(
+        "duration_ms".to_string(),
+        serde_json::json!(elapsed.as_millis()),
+    );
+    obj.insert("applied".to_string(), outcome.applied.into());
+    obj.insert(
+        "apply_failures".to_string(),
+        serde_json::json!(outcome.failures),
+    );
+    obj.insert(
+        "sandbox".to_string(),
+        if keep_sandbox {
             serde_json::Value::String(handle.path().to_string_lossy().into_owned())
         } else {
             serde_json::Value::Null
         },
-    });
+    );
+    crate::runner::merge_report(&mut value, report);
     let obj = value.as_object_mut().unwrap();
-    for (k, v) in report.to_json().as_object().unwrap() {
-        obj.insert(k.clone(), v.clone());
-    }
     if let Some(error) = outcome.error {
         obj.insert("error".to_string(), serde_json::Value::String(error));
     }

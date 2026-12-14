@@ -61,21 +61,49 @@ const WRAP_VERBS: &[&str] = &[
     "bazel",
 ];
 
-/// Verbs that cannot write files by themselves (write-capable
-/// flags on `find`/`curl`/`sed`/`gofmt` are handled by dedicated
-/// checks in `should_wrap`). Unknown verbs pass through: wrapping
-/// every long-tail tool would snapshot+prompt on most exotic
-/// read-only commands agents run, which is disproportionate —
-/// the per-turn checkpoint is the safety net for that residual
-/// gap (the same trade-off Claude Code's read-only list makes;
-/// OpenCode can fail closed because its native `ask` prompts are
-/// cheap and shell parsing is exact, neither true here).
-const PASS_VERBS: &[&str] = &[
-    "ls", "cat", "echo", "pwd", "head", "tail", "wc", "file", "stat", "grep", "rg", "fd", "which",
-    "type", "env", "printenv", "date", "whoami", "hostname", "uname", "ps", "df", "du", "tree",
-    "jq", "yq", "diff", "read", "[", "cd", "export", "true", "false", "test", "code", "dene",
-    "kill", "jobs",
-];
+/// Index of the verb token in `tokens`, skipping `VAR=value`
+/// assignment prefixes and wrapper utilities that pass through to
+/// the real verb: `env`/`time`/`nohup`/`command` are transparent,
+/// `timeout` also consumes its duration argument, and `stdbuf`
+/// consumes its option tokens. Shared by segment verbs, in-place
+/// detection, and substitution verbs so classification cannot
+/// diverge per caller.
+fn verb_index(tokens: &[&str]) -> Option<usize> {
+    let mut skip_next = false;
+    let mut in_stdbuf = false;
+    for (i, token) in tokens.iter().enumerate() {
+        if skip_next {
+            skip_next = false;
+            continue; // timeout's duration argument
+        }
+        if token.contains('=') && !token.starts_with('-') {
+            continue; // VAR=value assignment prefix
+        }
+        match *token {
+            "env" | "time" | "nohup" | "command" => continue,
+            "timeout" => {
+                skip_next = true;
+                continue;
+            }
+            "stdbuf" => {
+                in_stdbuf = true;
+                continue;
+            }
+            _ if in_stdbuf && token.starts_with('-') => continue,
+            _ => return Some(i),
+        }
+    }
+    None
+}
+
+/// Path-base + quote trim shared by the verb extractors.
+fn verb_base(token: &str) -> &str {
+    token
+        .rsplit('/')
+        .next()
+        .unwrap_or(token)
+        .trim_matches(|c: char| c == '\'' || c == '"')
+}
 
 /// Split a shell command into naive segments and return each
 /// segment's verb (leading `VAR=value` assignments skipped, paths
@@ -88,35 +116,9 @@ fn segment_verbs(command: &str) -> Vec<String> {
         .flat_map(|s| s.split(';'))
         .flat_map(|s| s.split('|'))
     {
-        let mut skip_next = false;
-        let mut in_stdbuf = false;
-        for token in part.split_whitespace() {
-            if skip_next {
-                skip_next = false;
-                continue; // timeout's duration argument
-            }
-            if token.contains('=') && !token.starts_with('-') {
-                continue; // VAR=value assignment prefix
-            }
-            match token {
-                "env" | "time" | "nohup" | "command" => continue,
-                "timeout" => {
-                    skip_next = true;
-                    continue;
-                }
-                "stdbuf" => {
-                    in_stdbuf = true;
-                    continue;
-                }
-                _ if in_stdbuf && token.starts_with('-') => continue,
-                _ => {}
-            }
-            let base = token.rsplit('/').next().unwrap_or(token);
-            verbs.push(
-                base.trim_matches(|c: char| c == '\'' || c == '"')
-                    .to_string(),
-            );
-            break;
+        let tokens: Vec<&str> = part.split_whitespace().collect();
+        if let Some(idx) = verb_index(&tokens) {
+            verbs.push(verb_base(tokens[idx]).to_string());
         }
     }
     verbs
@@ -137,24 +139,18 @@ fn substitution_verbs(command: &str) -> Vec<String> {
             .min();
         let Some(pos) = pos else { break };
         let start = idx + pos + if from[pos..].starts_with("$(") { 2 } else { 1 };
-        for token in command[start..].split_whitespace() {
-            let token = token.trim_start_matches(['(', '$']);
-            if token.contains('=') && !token.starts_with('-') {
-                continue;
-            }
-            if matches!(token, "env" | "time" | "nohup" | "command") {
-                continue;
-            }
-            let base = token.rsplit('/').next().unwrap_or(token);
-            let verb: String = base
-                .trim_matches(|c: char| c == '\'' || c == '"')
+        let tokens: Vec<&str> = command[start..]
+            .split_whitespace()
+            .map(|t| t.trim_start_matches(['(', '$']))
+            .collect();
+        if let Some(vidx) = verb_index(&tokens) {
+            let verb: String = verb_base(tokens[vidx])
                 .chars()
                 .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '['))
                 .collect();
             if !verb.is_empty() {
                 verbs.push(verb)
             }
-            break;
         }
         idx = start;
     }
@@ -200,12 +196,7 @@ fn curl_writes(verbs: &[String], tokens: &[&str]) -> bool {
 fn segment_has_inplace(command: &str) -> bool {
     command.split(['&', ';', '|']).any(|seg| {
         let tokens: Vec<&str> = seg.split_whitespace().collect();
-        let verb = tokens.iter().find(|t| !t.contains('=')).map(|t| {
-            t.rsplit('/')
-                .next()
-                .unwrap_or(t)
-                .trim_matches(|c: char| c == '\'' || c == '"')
-        });
+        let verb = verb_index(&tokens).map(|idx| verb_base(tokens[idx]));
         match verb {
             Some("sed") => tokens
                 .iter()
@@ -301,15 +292,7 @@ fn should_wrap(command: &str) -> bool {
         return true;
     }
     let tokens: Vec<&str> = command.split_whitespace().collect();
-    if find_writes(&verbs, &tokens) || curl_writes(&verbs, &tokens) {
-        return true;
-    }
-    if verbs.iter().all(|v| {
-        PASS_VERBS.contains(&v.as_str()) || matches!(v.as_str(), "gofmt" | "find" | "curl" | "sed")
-    }) {
-        return false;
-    }
-    false
+    find_writes(&verbs, &tokens) || curl_writes(&verbs, &tokens)
 }
 
 fn shell_single_quote(s: &str) -> String {
@@ -849,6 +832,27 @@ mod tests {
             .is_none()
         );
         assert!(hook_transform(&json!({}), "dene", "ask").is_none());
+    }
+
+    #[test]
+    fn wrappers_do_not_hide_inplace_or_substitution_verbs() {
+        // env assignments / time / stdbuf before an in-place edit:
+        // the real verb is sed in every case.
+        assert!(decision("env FOO=1 sed -i s/a/b/ f"));
+        assert!(decision("time sed -i s/a/b/ f"));
+        assert!(decision("stdbuf -oL sed -i s/a/b/ f"));
+        assert!(decision("timeout 5 sed -i s/a/b/ f"));
+        assert!(decision("nohup perl -pi -e s/a/b/ f"));
+        // Wrappers inside substitutions expose the real verb too.
+        assert!(decision("echo $(timeout 5 rm x)"));
+        assert!(decision("echo $(stdbuf -oL rm x)"));
+        assert!(decision("echo $(env rm x)"));
+        // Read-only forms still pass.
+        assert!(!decision("env FOO=1 ls"));
+        assert!(!decision("timeout 5 ls"));
+        assert!(!decision("stdbuf -oL cat f"));
+        assert!(!decision("echo $(timeout 5 ls)"));
+        assert!(!decision("sed -n 1p f"));
     }
 
     #[test]

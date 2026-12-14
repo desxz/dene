@@ -430,20 +430,43 @@ pub fn apply_and_report(
         .collect()
 }
 
+/// The shared JSON envelope core (`schema_version: 1`) every
+/// command's `--json` output starts from; callers insert their
+/// command-specific fields. One site owns the version literal.
+pub(crate) fn envelope_map(
+    command: &str,
+    success: bool,
+    exit_code: i32,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    map.insert("command".to_string(), command.into());
+    map.insert("schema_version".to_string(), 1.into());
+    map.insert("success".to_string(), success.into());
+    map.insert("exit_code".to_string(), exit_code.into());
+    map
+}
+
+/// Merge a diff report's fields into an envelope object.
+pub(crate) fn merge_report(
+    envelope: &mut serde_json::Value,
+    report: &crate::diff_engine::DiffReport,
+) {
+    let obj = envelope.as_object_mut().unwrap();
+    for (k, v) in report.to_json().as_object().unwrap() {
+        obj.insert(k.clone(), v.clone());
+    }
+}
+
 /// Early-exit error that still honours the --json contract: agents get
 /// the same envelope, humans get the usual red line on stderr.
 pub fn report_error(command: &str, json: bool, code: i32, message: impl std::fmt::Display) -> i32 {
     if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "command": command,
-                "schema_version": 1,
-                "success": false,
-                "exit_code": code,
-                "error": message.to_string(),
-            })
-        );
+        let mut value = serde_json::Value::Object(envelope_map(command, false, code));
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("error".to_string(), message.to_string().into());
+        println!("{value}");
     } else {
         eprintln!("{} dene: {message}", crate::ui::red("✖"));
     }
