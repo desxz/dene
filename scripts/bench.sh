@@ -30,7 +30,7 @@ CEILINGS = {
     "run_wide_s": 0.60,
     "run_touch_all_s": 3.60,
     "checkpoint_large_edit_s": 0.40,
-    "turn_steady_s": 0.23,
+    "turn_steady_s": 0.17,
 }
 
 

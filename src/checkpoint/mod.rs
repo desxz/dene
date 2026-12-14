@@ -173,10 +173,21 @@ fn read_metas(root: &Path) -> Vec<(String, Meta)> {
 /// newest by `(created, id nanos)` wins deterministically
 /// instead of depending on directory enumeration order).
 fn find_meta(root: &Path, workspace_key: &str, label: &str) -> Option<(String, Meta)> {
-    read_metas(root)
-        .into_iter()
+    find_meta_in(&read_metas(root), workspace_key, label)
+}
+
+/// `find_meta` over an already-read metas snapshot (one store scan
+/// serving several lookups in a single operation).
+pub(super) fn find_meta_in(
+    metas: &[(String, Meta)],
+    workspace_key: &str,
+    label: &str,
+) -> Option<(String, Meta)> {
+    metas
+        .iter()
         .filter(|(_, m)| m.workspace == workspace_key && m.label == label)
         .max_by_key(|(id, m)| sort_key(id, m))
+        .cloned()
 }
 
 /// Newest checkpoint for a workspace key: max by
@@ -196,12 +207,24 @@ pub(crate) fn status_at(
     workspace: &Path,
     label: &str,
 ) -> Result<crate::diff_engine::DiffReport, String> {
+    Ok(status_with_resolver(root, workspace, label)?.0)
+}
+
+/// `status_at` plus the path resolver for display, sharing the one
+/// chain resolution (the CLI used to resolve twice).
+fn status_with_resolver(
+    root: &Path,
+    workspace: &Path,
+    label: &str,
+) -> Result<(crate::diff_engine::DiffReport, PathResolver), String> {
     let key = workspace_key(workspace);
     let (id, meta) = find_meta(root, &key, label)
         .ok_or_else(|| format!("no checkpoint named {label} for this workspace"))?;
     if meta.kind == "delta" {
         let pre = delta_map(root, &id)?;
-        return status_delta(&meta, &pre, root, workspace);
+        let report = status_delta(&meta, &pre, root, workspace)?;
+        let resolver = files_resolver(root.to_path_buf(), workspace.to_path_buf(), pre);
+        return Ok((report, resolver));
     }
     let (resolved_files, resolved_dirs) = resolved_for(root, &key, &id)?;
     let excludes = crate::cache_bypass::diff_excludes(workspace, true);
@@ -219,10 +242,14 @@ pub(crate) fn status_at(
         true,
     );
     report.incomplete = ws_incomplete;
-    Ok(report)
+    let resolver = files_resolver(root.to_path_buf(), workspace.to_path_buf(), resolved_files);
+    Ok((report, resolver))
 }
 
-/// Create a checkpoint (used by the CLI and the SessionStart hook).
+/// Resolve a checkpoint's files to readable paths for display
+/// (blob paths for files, workspace paths otherwise).
+type PathResolver = Box<dyn Fn(&Path) -> PathBuf + Sync>;
+
 pub(crate) fn create_for(workspace: &Path, label: &str) -> Result<Meta, String> {
     let root = ensure_store()?;
     create_at(&root, workspace, label, "")
@@ -288,28 +315,17 @@ pub(crate) fn drop_at(root: &Path, workspace: &Path, label: &str) -> Result<(), 
     Ok(())
 }
 
-/// Resolve a checkpoint's files to readable paths for display
-/// (blob paths for files, workspace paths otherwise).
-type PathResolver = Box<dyn Fn(&Path) -> PathBuf + Sync>;
-
-fn checkpoint_resolver(root: &Path, workspace: &Path, label: &str) -> Result<PathResolver, String> {
-    let key = workspace_key(workspace);
-    let (id, meta) = find_meta(root, &key, label)
-        .ok_or_else(|| format!("no checkpoint named {label} for this workspace"))?;
-    let root = root.to_path_buf();
-    let workspace = workspace.to_path_buf();
-    if meta.kind == "delta" {
-        let pre = delta_map(&root, &id)?;
-        return Ok(Box::new(move |rel: &Path| match pre.get(rel) {
-            Some(entry) if !entry.hash.is_empty() => blob_path(&root, &entry.hash),
-            _ => workspace.join(rel),
-        }));
-    }
-    let (files, _) = resolved_for(&root, &key, &id)?;
-    Ok(Box::new(move |rel: &Path| match files.get(rel) {
+/// Resolver over an already-resolved file map (blob paths for
+/// files, workspace paths otherwise).
+fn files_resolver(
+    root: PathBuf,
+    workspace: PathBuf,
+    files: manifest::ResolvedFiles,
+) -> PathResolver {
+    Box::new(move |rel: &Path| match files.get(rel) {
         Some(entry) if !entry.hash.is_empty() => blob_path(&root, &entry.hash),
         _ => workspace.join(rel),
-    }))
+    })
 }
 
 pub(crate) fn restore_at(
@@ -318,8 +334,7 @@ pub(crate) fn restore_at(
     label: &str,
     assume_yes: bool,
 ) -> Result<(), String> {
-    let report = restore_core(root, workspace, label, assume_yes)?;
-    let resolver = checkpoint_resolver(root, workspace, label)?;
+    let (report, resolver) = restore_core_with_resolver(root, workspace, label, assume_yes)?;
     crate::ui::print_change_list_with(&report, &|rel| workspace.join(rel), &*resolver);
     Ok(())
 }
@@ -334,6 +349,17 @@ pub(crate) fn restore_core(
     label: &str,
     assume_yes: bool,
 ) -> Result<crate::diff_engine::DiffReport, String> {
+    Ok(restore_core_with_resolver(root, workspace, label, assume_yes)?.0)
+}
+
+/// `restore_core` plus the display resolver, sharing the one chain
+/// resolution (the CLI used to resolve twice).
+fn restore_core_with_resolver(
+    root: &Path,
+    workspace: &Path,
+    label: &str,
+    assume_yes: bool,
+) -> Result<(crate::diff_engine::DiffReport, PathResolver), String> {
     let key = workspace_key(workspace);
     let (id, meta) = find_meta(root, &key, label)
         .ok_or_else(|| format!("no checkpoint named {label} for this workspace"))?;
@@ -348,10 +374,14 @@ pub(crate) fn restore_core(
     }
     if meta.kind == "delta" {
         let pre = delta_map(root, &id)?;
-        return restore_delta(&meta, &pre, root, workspace);
+        let report = restore_delta(&meta, &pre, root, workspace)?;
+        let resolver = files_resolver(root.to_path_buf(), workspace.to_path_buf(), pre);
+        return Ok((report, resolver));
     }
     let (files, dirs) = resolved_for(root, &key, &id)?;
-    restore_manifest(&files, &dirs, root, workspace)
+    let report = restore_manifest(&files, &dirs, root, workspace)?;
+    let resolver = files_resolver(root.to_path_buf(), workspace.to_path_buf(), files);
+    Ok((report, resolver))
 }
 
 /// A label as given, or the latest checkpoint's label for
@@ -413,8 +443,7 @@ pub fn run(args: CheckpointArgs) -> i32 {
         CheckpointCommands::Status { label } => {
             let result = ensure_store().and_then(|root| {
                 let label = resolve_label(&root, &workspace, label.as_deref())?;
-                let resolver = checkpoint_resolver(&root, &workspace, &label)?;
-                let report = status_at(&root, &workspace, &label)?;
+                let (report, resolver) = status_with_resolver(&root, &workspace, &label)?;
                 Ok((label, resolver, report))
             });
             match result {

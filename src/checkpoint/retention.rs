@@ -130,7 +130,19 @@ pub(crate) fn try_retain_delta(
     let label = format!("run-{}", now_nanos());
     create_run_delta(workspace, report, &label)
         .ok()
-        .map(|m| m.label)
+        .and_then(|m| {
+            ensure_store()
+                .ok()
+                .and_then(|root| surviving_label(&root, &m))
+        })
+}
+
+/// The meta's label if that checkpoint still exists in the store,
+/// else None: budget eviction inside create may already have
+/// dropped the just-kept delta, and callers must not announce a
+/// checkpoint that is already gone.
+pub(super) fn surviving_label(root: &Path, meta: &Meta) -> Option<String> {
+    find_meta(root, &meta.workspace, &meta.label).map(|_| meta.label.clone())
 }
 
 /// Prune automatic checkpoints, then reclaim their blobs (throttled).

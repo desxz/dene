@@ -1679,3 +1679,80 @@ fn restore_many_changed_files() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn surviving_label_detects_immediate_eviction() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-retain0-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("f.txt"), "original\n").unwrap();
+    let report = crate::diff_engine::DiffReport {
+        modified: vec![PathBuf::from("f.txt")],
+        ..Default::default()
+    };
+    let meta = create_run_delta_at(&root, &ws, &report, "run-x", "dene-9-9-0").unwrap();
+    assert_eq!(surviving_label(&root, &meta).as_deref(), Some("run-x"));
+    // Zero budget evicts every automatic checkpoint, including the
+    // one just created.
+    evict_to_budget(&root, 0);
+    assert_eq!(surviving_label(&root, &meta), None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn blob_bytes_sums_many_blobs() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-blobbytes-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let mut total = 0u64;
+    for i in 0..300u64 {
+        let hash = format!("{i:064x}");
+        let path = blob_path(&root, &hash);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, vec![b'x'; (i % 7) as usize]).unwrap();
+        total += i % 7;
+    }
+    assert_eq!(blob_bytes(&root), total);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ensure_private_dir_tightens_existing_dir() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("dene-ckpt-privdir-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    ensure_private_dir(&root).unwrap();
+    #[cfg(unix)]
+    assert_eq!(
+        fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mtime_trusted_caches_and_leaves_no_litter() {
+    let root = std::env::temp_dir().join(format!("dene-trust-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let first = crate::diff_engine::mtime_trusted(&root);
+    let second = crate::diff_engine::mtime_trusted(&root);
+    assert_eq!(first, second);
+    let litter: Vec<String> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".dene-probe-"))
+        .collect();
+    assert!(litter.is_empty(), "probe litter: {litter:?}");
+    // A file as root cannot host probes: untrusted, and no panic.
+    let file = root.join("afile");
+    fs::write(&file, "x").unwrap();
+    assert!(!crate::diff_engine::mtime_trusted(&file));
+    let _ = fs::remove_dir_all(&root);
+}

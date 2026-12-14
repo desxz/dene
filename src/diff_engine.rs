@@ -380,30 +380,58 @@ pub(crate) fn files_equal(a_path: &Path, b_path: &Path) -> bool {
 /// equality must not be trusted there. Probe failure also means
 /// "do not trust" — hashing is always the safe fallback.
 pub(crate) fn mtime_trusted(root: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    // The answer is a property of the filesystem at `root`, stable
+    // for the process lifetime: probe once per root per process
+    // (hammer resets and status/restore would otherwise pay 8
+    // writes + 8 stats + 8 unlinks on every call).
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = root.to_path_buf();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&hit) = guard.get(&key) {
+            return hit;
+        }
+    }
+    let result = probe_mtime(root).unwrap_or(false);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(key, result);
+    result
+}
+
+fn probe_mtime(root: &Path) -> Option<bool> {
     // Measure with real, back-to-back writes (no metadata calls in
     // between): some filesystems stamp writes from a coarse cached
     // clock (identical tv_nsec for writes microseconds apart) while
     // slower probe loops straddle tick boundaries and look precise.
-    // Eight fast writes must land on eight distinct mtimes.
-    fn probe(root: &Path) -> Option<bool> {
-        let mut paths: Vec<PathBuf> = Vec::new();
-        for i in 0..8 {
-            let path = root.join(format!(".dene-probe-{}-{i}", std::process::id()));
-            fs::write(&path, b"x").ok()?;
-            paths.push(path);
-        }
-        let mut seen: Vec<SystemTime> = Vec::new();
-        for path in &paths {
-            seen.push(fs::metadata(path).ok()?.modified().ok()?);
-        }
-        for path in &paths {
-            let _ = fs::remove_file(path);
-        }
-        seen.sort();
-        seen.dedup();
-        Some(seen.len() == 8)
+    // Eight fast writes must land on eight distinct mtimes. Probe
+    // files are always removed, even on failure: they live in the
+    // user's workspace root and must never be left behind.
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut complete = true;
+    for i in 0..8 {
+        let path = root.join(format!(".dene-probe-{}-{i}", std::process::id()));
+        complete &= fs::write(&path, b"x").is_ok();
+        paths.push(path);
     }
-    probe(root).unwrap_or(false)
+    let mut seen: Vec<SystemTime> = Vec::new();
+    for path in &paths {
+        match fs::metadata(path).ok().and_then(|md| md.modified().ok()) {
+            Some(t) => seen.push(t),
+            None => complete = false,
+        }
+    }
+    for path in &paths {
+        let _ = fs::remove_file(path);
+    }
+    if !complete {
+        return None;
+    }
+    seen.sort();
+    seen.dedup();
+    Some(seen.len() == 8)
 }
 
 /// Shallow entry equality: decides without reading file bytes when

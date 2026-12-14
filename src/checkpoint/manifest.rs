@@ -264,9 +264,15 @@ pub(super) fn remove_meta_files(root: &Path, id: &str) {
 /// Full checkpoints of a workspace, oldest first: the chain each
 /// delta manifest applies against.
 pub(super) fn full_chain(root: &Path, key: &str) -> Vec<(String, Meta)> {
-    let mut chain: Vec<(String, Meta)> = read_metas(root)
-        .into_iter()
+    full_chain_in(&read_metas(root), key)
+}
+
+/// `full_chain` over an already-read metas snapshot.
+pub(super) fn full_chain_in(metas: &[(String, Meta)], key: &str) -> Vec<(String, Meta)> {
+    let mut chain: Vec<(String, Meta)> = metas
+        .iter()
         .filter(|(_, m)| m.kind == "full" && m.workspace == key)
+        .cloned()
         .collect();
     chain.sort_by_key(|(id, m)| sort_key(id, m));
     chain
@@ -358,7 +364,13 @@ pub(super) fn drop_full(root: &Path, key: &str, id: &str) -> Result<(), String> 
     {
         let succ_id = chain[pos + 1].0.clone();
         let before = resolve_chain(root, &chain[..pos])?;
-        let through = resolve_chain(root, &chain[..pos + 2])?;
+        // Extend the prefix state with just the two affected
+        // manifests instead of resolving the prefix a second time.
+        let mut through = before.clone();
+        let dropped = load_manifest(root, id)?;
+        apply_manifest(&mut through.0, &mut through.1, &dropped);
+        let succ = load_manifest(root, &succ_id)?;
+        apply_manifest(&mut through.0, &mut through.1, &succ);
         write_manifest(root, &succ_id, &diff_resolved(&before, &through))?;
     }
     remove_meta_files(root, id);
@@ -505,14 +517,15 @@ pub(super) fn create_at(
     origin: &str,
 ) -> Result<Meta, String> {
     let key = workspace_key(workspace);
-    if find_meta(root, &key, label).is_some() {
+    let metas = read_metas(root);
+    if super::find_meta_in(&metas, &key, label).is_some() {
         return Err(format!(
             "checkpoint {label} already exists for this workspace"
         ));
     }
     let id = new_id();
     let excludes = crate::cache_bypass::diff_excludes(workspace, true);
-    let chain = full_chain(root, &key);
+    let chain = full_chain_in(&metas, &key);
     let (prev_files, prev_dirs) = resolve_chain(root, &chain)?;
     let (ws_files, ws_dirs, _) = crate::diff_engine::collect_strict(workspace, &excludes)
         .map_err(|e| format!("cannot create checkpoint: {e}"))?;

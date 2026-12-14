@@ -20,7 +20,9 @@ pub(super) fn ensure_private_dir(path: &Path) -> Result<(), String> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+                if md.permissions().mode() & 0o777 != 0o700 {
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+                }
             }
             Ok(())
         }
@@ -107,11 +109,34 @@ pub(super) fn blob_files(root: &Path) -> Vec<PathBuf> {
 }
 
 pub(super) fn blob_bytes(root: &Path) -> u64 {
-    blob_files(root)
-        .iter()
-        .filter_map(|path| fs::metadata(path).ok())
-        .map(|md| md.len())
-        .sum()
+    let files = blob_files(root);
+    if files.len() <= 256 {
+        return files
+            .iter()
+            .filter_map(|path| fs::metadata(path).ok())
+            .map(|md| md.len())
+            .sum();
+    }
+    let workers = files.len().div_ceil(256).clamp(1, 8);
+    let chunk = files.len().div_ceil(workers).max(1);
+    let parts: Vec<u64> = std::thread::scope(|scope| {
+        let handles: Vec<_> = files
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .filter_map(|path| fs::metadata(path).ok())
+                        .map(|md| md.len())
+                        .sum::<u64>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("blob sizing worker panicked"))
+            .collect()
+    });
+    parts.iter().sum()
 }
 
 /// Delete blobs no manifest references (superseded contents whose
