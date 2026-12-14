@@ -214,17 +214,46 @@ pub(super) fn manifest_path(root: &Path, id: &str) -> PathBuf {
     root.join(format!("{id}.manifest.json"))
 }
 
-pub(super) fn load_manifest(root: &Path, id: &str) -> Manifest {
-    fs::read_to_string(manifest_path(root, id))
-        .ok()
-        .and_then(|c| serde_json::from_str(&c).ok())
-        .unwrap_or_default()
+/// Load a manifest. Any read/parse failure is an error, never an
+/// empty manifest: resolving against a silently-empty state would
+/// make restore delete workspace files the checkpoint describes.
+pub(super) fn load_manifest(root: &Path, id: &str) -> Result<Manifest, String> {
+    let path = manifest_path(root, id);
+    let content = fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read checkpoint manifest {}: {e}", path.display()))?;
+    serde_json::from_str(&content)
+        .map_err(|e| format!("corrupt checkpoint manifest {}: {e}", path.display()))
+}
+
+/// Write `content` to `path` atomically: sibling tmp file + rename,
+/// so a crash mid-write can never tear a manifest or sidecar that a
+/// later resolve depends on.
+pub(super) fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(format!(".{name}.tmp-{}", std::process::id()));
+    fs::write(&tmp, content).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("cannot write {}: {e}", path.display())
+    })
 }
 
 pub(super) fn write_manifest(root: &Path, id: &str, manifest: &Manifest) -> Result<(), String> {
     let path = manifest_path(root, id);
-    fs::write(&path, serde_json::to_string(manifest).unwrap())
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    atomic_write(&path, serde_json::to_string(manifest).unwrap().as_bytes())
+}
+
+/// Sidecar (`<id>.json`) write: atomic and compact (the pretty form
+/// only inflated every store scan).
+pub(super) fn write_sidecar(root: &Path, id: &str, meta: &Meta) -> Result<(), String> {
+    let path = root.join(format!("{id}.json"));
+    atomic_write(&path, serde_json::to_string(meta).unwrap().as_bytes())
 }
 
 pub(super) fn remove_meta_files(root: &Path, id: &str) {
@@ -267,21 +296,21 @@ pub(super) fn apply_manifest(
 pub(super) fn resolve_chain(
     root: &Path,
     chain: &[(String, Meta)],
-) -> (ResolvedFiles, ResolvedDirs) {
+) -> Result<(ResolvedFiles, ResolvedDirs), String> {
     let mut files = ResolvedFiles::new();
     let mut dirs = ResolvedDirs::new();
     for (id, _) in chain {
-        let manifest = load_manifest(root, id);
+        let manifest = load_manifest(root, id)?;
         apply_manifest(&mut files, &mut dirs, &manifest);
     }
-    (files, dirs)
+    Ok((files, dirs))
 }
 
-pub(super) fn delta_map(root: &Path, id: &str) -> ResolvedFiles {
-    let manifest = load_manifest(root, id);
+pub(super) fn delta_map(root: &Path, id: &str) -> Result<ResolvedFiles, String> {
+    let manifest = load_manifest(root, id)?;
     let mut files = ResolvedFiles::new();
     apply_manifest(&mut files, &mut ResolvedDirs::new(), &manifest);
-    files
+    Ok(files)
 }
 
 /// The delta that turns resolved state `a` into `b` (rebase step
@@ -328,8 +357,8 @@ pub(super) fn drop_full(root: &Path, key: &str, id: &str) -> Result<(), String> 
         && pos + 1 < chain.len()
     {
         let succ_id = chain[pos + 1].0.clone();
-        let before = resolve_chain(root, &chain[..pos]);
-        let through = resolve_chain(root, &chain[..pos + 2]);
+        let before = resolve_chain(root, &chain[..pos])?;
+        let through = resolve_chain(root, &chain[..pos + 2])?;
         write_manifest(root, &succ_id, &diff_resolved(&before, &through))?;
     }
     remove_meta_files(root, id);
@@ -337,14 +366,17 @@ pub(super) fn drop_full(root: &Path, key: &str, id: &str) -> Result<(), String> 
 }
 
 /// Resolved state of the full checkpoint `id` in its chain.
-pub(super) fn resolved_for(root: &Path, key: &str, id: &str) -> (ResolvedFiles, ResolvedDirs) {
+pub(super) fn resolved_for(
+    root: &Path,
+    key: &str,
+    id: &str,
+) -> Result<(ResolvedFiles, ResolvedDirs), String> {
     let chain = full_chain(root, key);
-    let upto = chain
+    let pos = chain
         .iter()
         .position(|(cid, _)| cid == id)
-        .map(|pos| pos + 1)
-        .unwrap_or(chain.len());
-    resolve_chain(root, &chain[..upto])
+        .ok_or_else(|| format!("unknown checkpoint {id}"))?;
+    resolve_chain(root, &chain[..=pos])
 }
 
 pub(super) fn resolved_entry_map(
@@ -433,7 +465,7 @@ pub(super) fn create_at(
     let id = new_id();
     let excludes = crate::cache_bypass::diff_excludes(workspace, true);
     let chain = full_chain(root, &key);
-    let (prev_files, prev_dirs) = resolve_chain(root, &chain);
+    let (prev_files, prev_dirs) = resolve_chain(root, &chain)?;
     let (ws_files, ws_dirs, _) = crate::diff_engine::collect_strict(workspace, &excludes)
         .map_err(|e| format!("cannot create checkpoint: {e}"))?;
     let mut manifest = Manifest::default();
@@ -514,9 +546,7 @@ pub(super) fn create_at(
         added_dirs: Vec::new(),
         deleted_dirs: Vec::new(),
     };
-    let sidecar = root.join(format!("{id}.json"));
-    let content = serde_json::to_string_pretty(&meta).unwrap();
-    fs::write(&sidecar, content).map_err(|e| format!("cannot write {}: {e}", sidecar.display()))?;
+    write_sidecar(root, &id, &meta)?;
     Ok(meta)
 }
 

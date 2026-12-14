@@ -110,7 +110,14 @@ pub(super) fn blob_bytes(root: &Path) -> u64 {
 pub(super) fn gc_blobs(root: &Path) {
     let mut reachable: HashSet<String> = HashSet::new();
     for (id, _) in read_metas(root) {
-        for entry in load_manifest(root, &id).upserts {
+        // Fail-safe: an unreadable manifest might reference any
+        // blob, so collecting with partial reachability could
+        // delete blobs a checkpoint still needs. Delete nothing.
+        let manifest = match load_manifest(root, &id) {
+            Ok(manifest) => manifest,
+            Err(_) => return,
+        };
+        for entry in manifest.upserts {
             if !entry.hash.is_empty() {
                 reachable.insert(entry.hash);
             }

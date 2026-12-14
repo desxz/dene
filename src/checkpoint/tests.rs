@@ -56,6 +56,8 @@ fn craft(root: &Path, ws: &Path, id: &str, label: &str, created: u64, origin: &s
         serde_json::to_string(&meta).unwrap(),
     )
     .unwrap();
+    // Real checkpoints always pair a sidecar with a manifest.
+    write_manifest(root, id, &Manifest::default()).unwrap();
 }
 
 #[test]
@@ -301,7 +303,7 @@ fn delta_capture_restore_and_status() {
     assert_eq!(meta.origin, "run");
     assert_eq!(meta.added, vec!["new.txt".to_string()]);
     assert_eq!(meta.deleted_dirs, vec!["gone-dir".to_string()]);
-    let pre = delta_map(&root, "dene-9-42-0");
+    let pre = delta_map(&root, "dene-9-42-0").unwrap();
     assert_eq!(
         fs::read_to_string(blob_path(&root, &pre[Path::new("mod.txt")].hash)).unwrap(),
         "v1"
@@ -425,7 +427,7 @@ fn delta_symlink_lifecycle() {
         ..Default::default()
     };
     create_run_delta_at(&root, &ws, &report, "run-7", "dene-9-7-0").unwrap();
-    let pre = delta_map(&root, "dene-9-7-0");
+    let pre = delta_map(&root, "dene-9-7-0").unwrap();
     let retained = &pre[Path::new("link.txt")].entry;
     assert!(
         matches!(retained, crate::diff_engine::EntryKind::Symlink(t) if t == Path::new("mod.txt"))
@@ -489,7 +491,7 @@ fn restore_delta_error_paths() {
     // Parent dir replaced by a regular file: copy-back blocked.
     fs::remove_dir_all(ws.join("sub")).unwrap();
     fs::write(ws.join("sub"), "blocker").unwrap();
-    let err = restore_core(&root, &ws, "run-9", true).unwrap_err();
+    let err = restore_core(&root, &ws, "run-9", true).err().unwrap();
     assert!(err.contains("cannot restore"), "{err}");
     // Destination replaced by an empty directory: the atomic
     // place replaces it wholesale.
@@ -505,7 +507,7 @@ fn restore_delta_error_paths() {
     };
     create_run_delta_at(&root, &ws, &report2, "run-10", "dene-9-10-0").unwrap();
     fs::write(ws.join("blocked"), "not a dir").unwrap();
-    let err = restore_core(&root, &ws, "run-10", true).unwrap_err();
+    let err = restore_core(&root, &ws, "run-10", true).err().unwrap();
     assert!(err.contains("cannot restore blocked"), "{err}");
     let _ = fs::remove_dir_all(&root);
 }
@@ -649,6 +651,7 @@ fn evict_stops_when_rebase_write_fails() {
     .unwrap();
     // Successor's manifest path blocked: rebasing it fails, and
     // eviction must stop rather than spin.
+    fs::remove_file(manifest_path(&root, "dene-1-200-0")).unwrap();
     fs::create_dir_all(manifest_path(&root, "dene-1-200-0")).unwrap();
     evict_to_budget(&root, 1);
     assert!(root.join("dene-1-100-0.json").exists(), "nothing dropped");
@@ -809,7 +812,9 @@ fn manifest_write_blocked_and_entry_arms() {
     let root = std::env::temp_dir().join(format!("dene-ckpt-mwrite-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(manifest_path(&root, "dene-1-1-0")).unwrap();
-    let err = write_manifest(&root, "dene-1-1-0", &Manifest::default()).unwrap_err();
+    let err = write_manifest(&root, "dene-1-1-0", &Manifest::default())
+        .err()
+        .unwrap();
     assert!(err.contains("cannot write"), "{err}");
     // Pre-epoch mtime encodes as unset; fifo encodes kind "p".
     let pre = entry_to_manifest(
@@ -841,7 +846,7 @@ fn ensure_private_dir_permission_error() {
         let locked = root.join("locked");
         fs::create_dir_all(&locked).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let err = ensure_private_dir(&locked.join("sub")).unwrap_err();
+        let err = ensure_private_dir(&locked.join("sub")).err().unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(err.contains("cannot create checkpoint store"), "{err}");
         let _ = fs::remove_dir_all(&root);
@@ -921,7 +926,7 @@ fn restore_apply_cannot_delete_in_readonly_dir() {
         fs::create_dir_all(ws.join("ro")).unwrap();
         fs::write(ws.join("ro/f.txt"), "x").unwrap();
         fs::set_permissions(ws.join("ro"), fs::Permissions::from_mode(0o555)).unwrap();
-        let err = restore_core(&root, &ws, "base", true).unwrap_err();
+        let err = restore_core(&root, &ws, "base", true).err().unwrap();
         fs::set_permissions(ws.join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(err.contains("cannot delete"), "{err}");
         let _ = fs::remove_dir_all(&root);
@@ -959,7 +964,7 @@ fn restore_apply_cannot_create_dir_readonly() {
         fs::set_permissions(ws.join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir(ws.join("ro/newdir")).unwrap();
         fs::set_permissions(ws.join("ro"), fs::Permissions::from_mode(0o555)).unwrap();
-        let err = restore_core(&root, &ws, "base", true).unwrap_err();
+        let err = restore_core(&root, &ws, "base", true).err().unwrap();
         fs::set_permissions(ws.join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(err.contains("cannot create directory"), "{err}");
         let _ = fs::remove_dir_all(&root);
@@ -1005,7 +1010,7 @@ fn restore_apply_cannot_create_symlink_readonly() {
         create_at(&root, &ws, "base", "").unwrap();
         fs::remove_file(ws.join("sub/link")).unwrap();
         fs::set_permissions(ws.join("sub"), fs::Permissions::from_mode(0o555)).unwrap();
-        let err = restore_core(&root, &ws, "base", true).unwrap_err();
+        let err = restore_core(&root, &ws, "base", true).err().unwrap();
         fs::set_permissions(ws.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(err.contains("cannot create symlink"), "{err}");
         let _ = fs::remove_dir_all(&root);
@@ -1374,4 +1379,117 @@ fn restore_and_status_flag_unreadable_workspace() {
         );
         let _ = fs::remove_dir_all(&root);
     });
+}
+
+#[test]
+fn load_manifest_missing_and_corrupt_are_errors() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-loaderr-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let missing = load_manifest(&root, "dene-9-9-9").err().unwrap();
+    assert!(missing.contains("cannot read"), "{missing}");
+    fs::write(manifest_path(&root, "dene-9-9-9"), "garbage").unwrap();
+    let corrupt = load_manifest(&root, "dene-9-9-9").err().unwrap();
+    assert!(corrupt.contains("corrupt"), "{corrupt}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn gc_with_corrupt_manifest_deletes_nothing() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-gcguard-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("f.txt"), "data\n").unwrap();
+    create_at(&root, &ws, "base", "").unwrap();
+    let before = blob_files(&root);
+    assert_eq!(before.len(), 1);
+    // Corrupt the only manifest: GC must not treat its blobs as
+    // unreachable and delete them.
+    for path in fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+    {
+        if path.to_string_lossy().ends_with(".manifest.json") {
+            fs::write(&path, "garbage").unwrap();
+        }
+    }
+    gc_blobs(&root);
+    assert_eq!(
+        blob_files(&root).len(),
+        1,
+        "blobs survive corrupt-manifest GC"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn restore_with_corrupt_manifest_errors_and_preserves_workspace() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-corrupt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("f.txt"), "original\n").unwrap();
+    create_at(&root, &ws, "base", "").unwrap();
+    for path in fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+    {
+        if path.to_string_lossy().ends_with(".manifest.json") {
+            fs::write(&path, "garbage").unwrap();
+        }
+    }
+    fs::write(ws.join("f.txt"), "changed\n").unwrap();
+    let err = restore_at(&root, &ws, "base", true).err().unwrap();
+    assert!(err.contains("corrupt"), "{err}");
+    assert_eq!(fs::read_to_string(ws.join("f.txt")).unwrap(), "changed\n");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn resolved_for_unknown_id_is_error() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-unk-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("f.txt"), "x\n").unwrap();
+    create_at(&root, &ws, "base", "").unwrap();
+    let err = resolved_for(&root, &workspace_key(&ws), "dene-9-9-9")
+        .err()
+        .unwrap();
+    assert!(err.contains("unknown checkpoint"), "{err}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn manifest_writes_leave_no_tmp_files() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-tmp-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("f.txt"), "x\n").unwrap();
+    create_at(&root, &ws, "base", "").unwrap();
+    let leftovers: Vec<String> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "tmp leftovers: {leftovers:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn write_manifest_under_a_file_errors() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-blocked-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.parent().unwrap()).unwrap();
+    fs::write(&root, "not a dir").unwrap();
+    let err = write_manifest(&root, "dene-1-1-0", &Manifest::default())
+        .err()
+        .unwrap();
+    assert!(err.contains("cannot write"), "{err}");
+    let _ = fs::remove_file(&root);
 }

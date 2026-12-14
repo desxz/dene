@@ -819,3 +819,27 @@ fn checkpoint_status_warns_on_unreadable_workspace() {
     );
     assert_eq!(p.read("sub/keep.txt").as_deref(), Some("x\n"));
 }
+
+#[test]
+fn checkpoint_restore_corrupt_manifest_fails_safely() {
+    let p = Proj::new("corrupt-manifest");
+    p.write("f.txt", "original\n");
+    let out = p.dene(&["checkpoint", "create", "base"], "");
+    assert!(out.status.success(), "{}", combined(&out));
+    let store = p.tmpdir.join("dene_workspaces/checkpoints");
+    for entry in fs::read_dir(&store).unwrap().filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if path.to_string_lossy().ends_with(".manifest.json") {
+            fs::write(&path, "garbage").unwrap();
+        }
+    }
+    p.write("f.txt", "changed\n");
+    let out = p.dene(&["checkpoint", "restore", "base", "--yes"], "");
+    assert!(!out.status.success(), "{}", combined(&out));
+    assert!(combined(&out).contains("corrupt"), "{}", combined(&out));
+    assert_eq!(
+        p.read("f.txt").as_deref(),
+        Some("changed\n"),
+        "corrupt manifest must not rewrite the workspace"
+    );
+}

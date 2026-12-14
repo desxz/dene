@@ -2,7 +2,7 @@
 //! budget eviction, and the delta checkpoint retained before a run
 //! applies its changes.
 
-use super::manifest::{Manifest, capture_preimage, path_strings, write_manifest};
+use super::manifest::{Manifest, capture_preimage, path_strings, write_manifest, write_sidecar};
 use super::store::{ensure_store, evict_to_budget, gc_throttled};
 use super::*;
 
@@ -184,9 +184,7 @@ pub(super) fn create_run_delta_at(
         added_dirs: path_strings(&report.added_dirs),
         deleted_dirs: path_strings(&report.deleted_dirs),
     };
-    let sidecar = root.join(format!("{id}.json"));
-    fs::write(&sidecar, serde_json::to_string_pretty(&meta).unwrap())
-        .map_err(|e| format!("cannot write {}: {e}", sidecar.display()))?;
+    write_sidecar(root, id, &meta)?;
     let policy = retention_policy();
     prune_and_gc(root, &key, "run-", policy.keep_run, "run");
     evict_to_budget(root, policy.budget_bytes);

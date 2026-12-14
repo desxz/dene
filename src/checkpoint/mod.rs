@@ -200,10 +200,10 @@ pub(crate) fn status_at(
     let (id, meta) = find_meta(root, &key, label)
         .ok_or_else(|| format!("no checkpoint named {label} for this workspace"))?;
     if meta.kind == "delta" {
-        let pre = delta_map(root, &id);
+        let pre = delta_map(root, &id)?;
         return status_delta(&meta, &pre, root, workspace);
     }
-    let (resolved_files, resolved_dirs) = resolved_for(root, &key, &id);
+    let (resolved_files, resolved_dirs) = resolved_for(root, &key, &id)?;
     let excludes = crate::cache_bypass::diff_excludes(workspace, true);
     let (ws_files, ws_dirs, ws_incomplete) = crate::diff_engine::collect(workspace, &excludes);
     let trust = crate::diff_engine::mtime_trusted(workspace);
@@ -299,13 +299,13 @@ fn checkpoint_resolver(root: &Path, workspace: &Path, label: &str) -> Result<Pat
     let root = root.to_path_buf();
     let workspace = workspace.to_path_buf();
     if meta.kind == "delta" {
-        let pre = delta_map(&root, &id);
+        let pre = delta_map(&root, &id)?;
         return Ok(Box::new(move |rel: &Path| match pre.get(rel) {
             Some(entry) if !entry.hash.is_empty() => blob_path(&root, &entry.hash),
             _ => workspace.join(rel),
         }));
     }
-    let (files, _) = resolved_for(&root, &key, &id);
+    let (files, _) = resolved_for(&root, &key, &id)?;
     Ok(Box::new(move |rel: &Path| match files.get(rel) {
         Some(entry) if !entry.hash.is_empty() => blob_path(&root, &entry.hash),
         _ => workspace.join(rel),
@@ -347,10 +347,10 @@ pub(crate) fn restore_core(
         }
     }
     if meta.kind == "delta" {
-        let pre = delta_map(root, &id);
+        let pre = delta_map(root, &id)?;
         return restore_delta(&meta, &pre, root, workspace);
     }
-    let (files, dirs) = resolved_for(root, &key, &id);
+    let (files, dirs) = resolved_for(root, &key, &id)?;
     restore_manifest(&files, &dirs, root, workspace)
 }
 
