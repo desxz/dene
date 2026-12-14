@@ -1721,7 +1721,7 @@ fn blob_bytes_sums_many_blobs() {
 fn ensure_private_dir_tightens_existing_dir() {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
-    let root = std::env::temp_dir().join(format!("dene-ckpt-privdir-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("dene-ckpt-privfix-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     #[cfg(unix)]

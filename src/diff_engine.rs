@@ -135,6 +135,8 @@ pub(crate) fn file_entry_of(md: &fs::Metadata) -> EntryKind {
 }
 
 /// Permission bits of a file entry, `None` for other kinds.
+/// macOS-only: the sole caller is the snapshot plan's perms lookup.
+#[cfg(target_os = "macos")]
 pub(crate) fn file_mode(entry: &EntryKind) -> Option<u32> {
     match entry {
         EntryKind::File { mode, .. } => Some(*mode),
@@ -1552,6 +1554,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&modified);
     }
+    #[cfg(target_os = "macos")]
     #[test]
     fn file_mode_extracts_only_files() {
         assert_eq!(
