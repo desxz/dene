@@ -198,6 +198,7 @@ pub(crate) fn remove_tree_fast(path: &Path) {
             // chmod 000 dirs defeat the unlink walk; reap with the
             // chmod-and-retry shell so a synchronous teardown cannot
             // leak the sandbox.
+            #[cfg(unix)]
             if fs::symlink_metadata(path).is_ok() {
                 reap_sync(path);
             }
@@ -368,11 +369,10 @@ pub(super) fn remove_tree_if_real_dir(path: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[cfg(unix)]
     #[test]
     fn reap_sync_removes_unreadable_tree() {
+        use super::*;
         use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("dene-reap-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
