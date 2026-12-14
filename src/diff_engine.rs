@@ -1827,8 +1827,8 @@ mod tests {
     fn commit_tmp_reports_non_dir_rename_failure() {
         let root = std::env::temp_dir().join(format!("dene-committmp-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("tmpdir")).unwrap();
-        let tmp = root.join("tmpdir");
+        fs::create_dir_all(&root).unwrap();
+        let tmp = root.join("missing-tmp");
         let dst = root.join("file");
         fs::write(&dst, "keep").unwrap();
         let err = commit_tmp(&tmp, &dst).unwrap_err();
