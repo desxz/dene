@@ -508,6 +508,13 @@ OpenCode 2.x（`setup` + `execute.before`）与 1.x
    会先卸载。`hammer` 每个线程复用一个 worker 沙盒，并在运行之间就地
    重置（diff + 重连硬链接 + 清扫 socket），而不是重新克隆。
 
+## 性能
+
+测量方法、数字与回归门槛见 [`docs/performance.md`](docs/performance.md)
+（英文），可用 `scripts/bench.sh` 复现；`--check` 会在超过门槛时失败。
+10k 文件规模下：`dene run` 约 0.28 秒，首个检查点约 1.1 秒，增量检查点
+约 0.05 秒，`hammer` 每次约 0.1 秒。
+
 ## 平台支持
 
 | 平台 | 机制 | 说明 |

@@ -547,6 +547,14 @@ still read.
    worker sandbox per thread and resets it in place from the base
    (diff + relink + socket sweep) instead of cloning again.
 
+## Performance
+
+Measured numbers, method and ceilings live in
+[`docs/performance.md`](docs/performance.md) and are reproducible with
+`scripts/bench.sh` (add `--check` to fail on a regression). On a 10k-file
+tree: `dene run` ~0.28 s, first checkpoint ~1.1 s, warm checkpoint
+~0.05 s, `hammer` ~0.1 s per run.
+
 ## Platform support
 
 | Platform | Mechanism | Notes |
