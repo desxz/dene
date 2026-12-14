@@ -419,7 +419,7 @@ fn ci_timeout_json_reports_timed_out_step() {
         "jobs:\n  b:\n    steps:\n      - name: Slow\n        run: sleep 5\n",
     );
     let out = p.dene(&["ci", "--json", "--timeout", "1", "ci.yml"], "");
-    assert_eq!(out.status.code(), Some(137), "{}", combined(&out));
+    assert_eq!(out.status.code(), Some(143), "{}", combined(&out));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(
         v["stderr"]

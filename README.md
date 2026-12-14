@@ -310,7 +310,7 @@ workspace is guaranteed untouched.
 | `--discard` | Never apply (dry-run) |
 | `--no-cache-bypass` | Fully isolate cache dirs too (`target/` is cloned, not symlinked) |
 | `--keep-sandbox` | Keep the sandbox after exit and print its path (debugging) |
-| `--timeout <s>` | Kill the command after N seconds (exit code 137) |
+| `--timeout <s>` | Stop the command after N seconds (SIGTERM to its process group, then SIGKILL) |
 | `--json` | One JSON report on stdout; never prompts unless `--apply` is also given |
 | `--no-network` | Block all network access for the command, loopback included (macOS `sandbox-exec` / Linux network namespace) |
 
@@ -418,7 +418,7 @@ successful-but-regretted command can be undone too.
 | Wrapped command succeeds (changes applied or discarded) | 0 |
 | Wrapped command/step fails | the command's own exit code |
 | Executable not found | 127 |
-| Killed by `--timeout` | 137 |
+| Stopped by `--timeout` | 143 (137 if SIGTERM is ignored) |
 | Changes could not be written back | 1 |
 | `hammer`: flaky or deterministic failure | 1 |
 | Interrupted (Ctrl+C/SIGINT) | 130 |

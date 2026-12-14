@@ -30,11 +30,21 @@ impl Drop for ChildRegistration {
     }
 }
 
+/// Signal the child's whole process group (negative pid). The
+/// child leads its own group (see `build_command`'s `pre_exec`), so
+/// this reaches grandchildren a direct-pid signal would miss.
+/// Falls back to the direct pid when the group does not exist
+/// (yet): a just-spawned child may not have run `setpgid` yet.
+#[cfg(unix)]
+fn signal_group(pid: i32, sig: i32) {
+    if unsafe { libc::kill(-pid, sig) } != 0 {
+        unsafe { libc::kill(pid, sig) };
+    }
+}
+
 #[cfg(unix)]
 fn kill_pid(pid: i32) {
-    unsafe {
-        libc::kill(pid, libc::SIGINT);
-    }
+    signal_group(pid, libc::SIGINT);
 }
 
 /// Windows has no signal-to-process primitive in `libc`; interrupt
@@ -182,7 +192,39 @@ fn build_command(
     let (program, args) = wrap_no_network(program, args, no_network);
     let mut cmd = Command::new(&program);
     cmd.args(&args).current_dir(cwd).envs(env.iter().cloned());
+    // Own process group: timeout/interrupt must reach the whole
+    // tree (shell scripts spawn compilers, servers, watchers), not
+    // just the direct child. One line on purpose: the closure body
+    // runs post-fork/pre-exec where coverage counters cannot follow
+    // (they die at execve), so the statement must share its line
+    // with the registration the parent executes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        #[rustfmt::skip]
+        unsafe { cmd.pre_exec(|| { libc::setpgid(0, 0); Ok(()) }) };
+    }
     cmd
+}
+
+/// Timeout escalation for unix children: SIGTERM to the process
+/// group, a short grace for cleanup, then SIGKILL. Returns the
+/// exit status when the child dies within the grace period.
+#[cfg(unix)]
+fn terminate_child_group(child: &mut std::process::Child) -> std::io::Result<Option<ExitStatus>> {
+    signal_group(child.id() as i32, libc::SIGTERM);
+    let grace = Instant::now() + Duration::from_millis(250);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= grace {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    signal_group(child.id() as i32, libc::SIGKILL);
+    Ok(None)
 }
 
 /// Wait for the child; with a timeout, poll so we can kill it.
@@ -201,6 +243,11 @@ fn wait_child(
             return Ok((status, false));
         }
         if Instant::now() >= deadline {
+            #[cfg(unix)]
+            if let Some(status) = terminate_child_group(child)? {
+                return Ok((status, true));
+            }
+            #[cfg(not(unix))]
             let _ = child.kill();
             return Ok((child.wait()?, true));
         }

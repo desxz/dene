@@ -138,6 +138,11 @@ pub fn run(args: HammerArgs) -> i32 {
                     }
                     if code != 0 {
                         any_failed.store(true, Ordering::SeqCst);
+                        if fail_fast {
+                            // Cancel peers still in-flight instead of
+                            // letting them run to completion.
+                            crate::runner::interrupt_children();
+                        }
                     }
                     lock_results(results).push(RunResult {
                         run: run_no,

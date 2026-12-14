@@ -257,7 +257,7 @@ OpenCode 插件是极薄的 TypeScript 垫片（同时注册 1.x
 | `--discard` | 永不应用（空运行） |
 | `--no-cache-bypass` | 连缓存目录也完全隔离（`target/` 被克隆而非符号链接） |
 | `--keep-sandbox` | 退出后保留沙盒并打印其路径（调试用） |
-| `--timeout <s>` | 在 N 秒后终止命令（退出码 137） |
+| `--timeout <s>` | 在 N 秒后终止命令（向进程组发送 SIGTERM，再 SIGKILL） |
 | `--json` | stdout 输出一份 JSON 报告；除非同时给出 `--apply`，否则从不提示 |
 | `--no-network` | 阻断该命令的全部网络访问（含 loopback；macOS `sandbox-exec` / Linux 网络命名空间） |
 
@@ -350,7 +350,7 @@ blob 仓库中只存一份，每个检查点是一个引用 blob 的小清单（
 | 被包装命令成功（变更已应用或已丢弃） | 0 |
 | 被包装命令/步骤失败 | 命令自身的退出码 |
 | 可执行文件不存在 | 127 |
-| 被 `--timeout` 终止 | 137 |
+| 被 `--timeout` 终止 | 143（忽略 SIGTERM 时为 137）|
 | 变更无法写回 | 1 |
 | `hammer`：检出 flaky 或确定性失败 | 1 |
 | 被中断（Ctrl+C/SIGINT） | 130 |
