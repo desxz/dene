@@ -800,7 +800,7 @@ fn remove_tree_guarded(path: &Path) {
 /// Drop all but the newest `keep` checkpoints whose label
 /// starts with `prefix` (oldest first). Other labels — session
 /// checkpoints, manual ones — are never touched.
-fn prune_labeled_at(root: &Path, key: &str, prefix: &str, keep: usize, origin: &str) {
+fn prune_labeled_at(root: &Path, key: &str, prefix: &str, keep: usize, origin: &str) -> usize {
     let mut turns: Vec<(String, Meta)> = read_metas(root)
         .into_iter()
         .filter(|(_, m)| {
@@ -818,12 +818,14 @@ fn prune_labeled_at(root: &Path, key: &str, prefix: &str, keep: usize, origin: &
         .collect();
     turns.sort_by_key(|(id, m)| sort_key(id, m));
     let excess = turns.len().saturating_sub(keep);
+    let mut pruned = 0;
     for (id, meta) in turns.into_iter().take(excess) {
         if meta.kind == "full" {
             let _ = drop_full(root, key, &id);
         } else {
             remove_meta_files(root, &id);
         }
+        pruned += 1;
     }
     // Sweep orphan trees (snapshot taken, process died before
     // the sidecar landed): only id-shaped dirs older than an
@@ -844,6 +846,7 @@ fn prune_labeled_at(root: &Path, key: &str, prefix: &str, keep: usize, origin: &
             }
         }
     }
+    pruned
 }
 
 /// Retention policy for automatic checkpoints: how many
@@ -946,6 +949,38 @@ fn gc_blobs(root: &Path) {
         if !reachable.contains(&name) {
             let _ = fs::remove_file(&path);
         }
+    }
+}
+
+/// Run `gc_blobs` at most once per interval, tracked by a marker
+/// in the store root. Automatic pruning can fire on every turn; a
+/// full manifest scan each time would tax the hook path, while
+/// explicit drops and budget eviction always collect immediately.
+fn gc_throttled(root: &Path, min_interval: std::time::Duration) {
+    gc_throttled_at(root, min_interval, now_secs());
+}
+
+fn gc_throttled_at(root: &Path, min_interval: std::time::Duration, now: u64) {
+    let marker = root.join(".gc-ts");
+    let fresh = fs::read_to_string(&marker)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .is_some_and(|ts| now.saturating_sub(ts) < min_interval.as_secs());
+    if fresh {
+        return;
+    }
+    gc_blobs(root);
+    // Best-effort marker update: a failed write only means the next
+    // prune pays for another GC.
+    let tmp = root.join(format!(".gc-ts.tmp-{}", std::process::id()));
+    let _ = fs::write(&tmp, now.to_string());
+    let _ = fs::rename(&tmp, &marker);
+}
+
+/// Prune automatic checkpoints, then reclaim their blobs (throttled).
+fn prune_and_gc(root: &Path, key: &str, prefix: &str, keep: usize, origin: &str) {
+    if prune_labeled_at(root, key, prefix, keep, origin) > 0 {
+        gc_throttled(root, std::time::Duration::from_secs(600));
     }
 }
 
@@ -1103,7 +1138,7 @@ fn create_run_delta_at(
     fs::write(&sidecar, serde_json::to_string_pretty(&meta).unwrap())
         .map_err(|e| format!("cannot write {}: {e}", sidecar.display()))?;
     let policy = retention_policy();
-    prune_labeled_at(root, &key, "run-", policy.keep_run, "run");
+    prune_and_gc(root, &key, "run-", policy.keep_run, "run");
     evict_to_budget(root, policy.budget_bytes);
     Ok(meta)
 }
@@ -1383,7 +1418,7 @@ pub(crate) fn create_turn_checkpoint(workspace: &Path, label: &str, prefix: &str
     let created = create_at(&root, workspace, label, "turn").is_ok();
     if created {
         let policy = retention_policy();
-        prune_labeled_at(
+        prune_and_gc(
             &root,
             &workspace_key(workspace),
             prefix,
@@ -2824,6 +2859,63 @@ mod tests {
             fs::set_permissions(ws.join("b.txt"), fs::Permissions::from_mode(0o644)).unwrap();
             assert!(err.contains("unreadable"), "{err}");
         });
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_and_gc_throttles_after_collecting() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-throttle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.txt"), "one").unwrap();
+        create_at(&root, &ws, "turn-s-1", "turn").unwrap();
+        fs::write(ws.join("a.txt"), "two").unwrap();
+        create_at(&root, &ws, "turn-s-2", "turn").unwrap();
+        let key = workspace_key(&ws);
+
+        // Keep only the newest: the older manifest dies, its blob
+        // is collected, and the throttle marker is written.
+        prune_and_gc(&root, &key, "turn-s-", 1, "turn");
+        assert_eq!(list_for(&root, &ws).len(), 1);
+        let marker = root.join(".gc-ts");
+        assert!(marker.exists(), "gc ran and marked the store");
+        assert!(
+            fs::read_to_string(&marker)
+                .unwrap()
+                .trim()
+                .parse::<u64>()
+                .is_ok()
+        );
+
+        // A fresh marker suppresses GC: leave an orphan behind and
+        // prove it survives a second prune within the interval.
+        let orphan = blob_path(&root, &"aa".repeat(32)[..]);
+        fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        fs::write(&orphan, "orphan").unwrap();
+        prune_and_gc(&root, &key, "turn-s-", 1, "turn");
+        assert!(orphan.exists(), "throttled GC skipped");
+
+        // An unparsable marker is treated as stale and GC runs.
+        fs::write(&marker, "not-a-number").unwrap();
+        gc_throttled(&root, std::time::Duration::from_secs(600));
+        assert!(!orphan.exists(), "stale marker triggers collection");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_throttled_at_respects_interval_and_ignores_marker_errors() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-throttle2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(".gc-ts"), "1000").unwrap();
+        gc_throttled_at(&root, std::time::Duration::from_secs(600), 1500);
+        assert_eq!(fs::read_to_string(root.join(".gc-ts")).unwrap(), "1000");
+        gc_throttled_at(&root, std::time::Duration::from_secs(600), 1700);
+        assert_eq!(fs::read_to_string(root.join(".gc-ts")).unwrap(), "1700");
+        // No prune to do: no GC, no marker rewrite.
+        prune_and_gc(&root, "no-such-workspace", "turn-", 0, "turn");
+        assert_eq!(fs::read_to_string(root.join(".gc-ts")).unwrap(), "1700");
         let _ = fs::remove_dir_all(&root);
     }
 }
