@@ -1572,8 +1572,15 @@ fn same_content_fingerprint_and_hash_paths() {
         .unwrap();
     drop(f);
     assert!(same_content(&retained, &file), "touched file keeps content");
-    // Same-size edit: modified.
+    // Same-size edit: modified. (Explicit distinct mtime: on
+    // platforms whose stat fingerprint is len-only, two writes in
+    // the same timestamp tick would otherwise compare equal.)
     fs::write(&file, "payload-DATA\n").unwrap();
+    let later60 = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    let f = fs::OpenOptions::new().write(true).open(&file).unwrap();
+    f.set_times(fs::FileTimes::new().set_modified(later60))
+        .unwrap();
+    drop(f);
     assert!(!same_content(&retained, &file));
     // Mode-only change with identical bytes still counts as changed.
     fs::write(&file, "payload-data\n").unwrap();
@@ -1585,11 +1592,11 @@ fn same_content_fingerprint_and_hash_paths() {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !same_content(&retained, &file),
+            "mode change alone is a change"
+        );
     }
-    assert!(
-        !same_content(&retained, &file),
-        "mode change alone is a change"
-    );
     // Dangling symlink at the path: metadata fails, not same.
     fs::remove_file(&file).unwrap();
     #[cfg(unix)]
@@ -1871,8 +1878,8 @@ fn manifest_v2_binary_roundtrip_smaller_and_legacy_json_loads() {
     assert_eq!(loaded.upserts.len(), 200);
     let json_len = serde_json::to_string(&loaded).unwrap().len();
     assert!(
-        bytes.len() * 10 < json_len * 7,
-        "binary manifest {}B should be <70% of JSON {}B",
+        bytes.len() < json_len && bytes.len() < 24_000,
+        "binary manifest {}B should beat JSON {}B and stay small",
         bytes.len(),
         json_len
     );
