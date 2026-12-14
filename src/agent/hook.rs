@@ -217,16 +217,48 @@ fn segment_has_inplace(command: &str) -> bool {
     })
 }
 
-/// Is this whitespace token a redirection to a file (`>`, `>>`,
-/// `2>file`, attached `hi>file`)? Descriptor duplications
-/// (`2>&1`, `>&2`) are not. Quoted `>` false-positives wrap (the
-/// safe direction); the tokenizer is intentionally naive.
-fn is_file_redirect(token: &str) -> bool {
-    let Some(gt) = token.find('>') else {
-        return false;
-    };
-    let rest = &token[gt + 1..];
-    token == ">" || (!rest.is_empty() && !rest.starts_with('&'))
+/// Does the command redirect to a file? Scans outside single/double
+/// quotes so `echo "a > b"` and `awk '{print ">"}'` stay read-only,
+/// while attached forms (`hi>f`), `&>`, `<>` and `>>` still count.
+/// `>&2` / `2>&1` descriptor duplications and `>(` process
+/// substitution are skipped; an unterminated quote is treated as
+/// non-redirect (the turn checkpoint remains the net).
+fn has_file_redirect(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match quote {
+            Some(q) => {
+                if c == b'\\' && q == b'"' {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if c == b'\'' || c == b'"' {
+                    quote = Some(c);
+                } else if c == b'\\' {
+                    i += 2;
+                    continue;
+                } else if c == b'>' {
+                    match bytes.get(i + 1) {
+                        Some(b'&') | Some(b'(') => {
+                            i += 2;
+                            continue;
+                        }
+                        _ => return true,
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Proportional mutation heuristic. Wrapping costs a snapshot
@@ -259,7 +291,7 @@ fn should_wrap(command: &str) -> bool {
     if command.contains("<(") || command.contains(">(") {
         return false;
     }
-    if command.split_whitespace().any(is_file_redirect) {
+    if has_file_redirect(command) {
         return true;
     }
     if segment_has_inplace(command) {
@@ -817,5 +849,28 @@ mod tests {
             .is_none()
         );
         assert!(hook_transform(&json!({}), "dene", "ask").is_none());
+    }
+
+    #[test]
+    fn redirect_detection_is_quote_aware() {
+        assert!(!has_file_redirect("echo \"a > b\""));
+        assert!(!has_file_redirect("echo '>'"));
+        assert!(!has_file_redirect("echo hi >&2"));
+        assert!(!has_file_redirect("echo hi 2>&1"));
+        assert!(!has_file_redirect("cat <<EOF\nx\nEOF"));
+        assert!(!has_file_redirect("echo \"unterminated > f"));
+        assert!(!has_file_redirect("echo \"a \\\"> b\""));
+        assert!(has_file_redirect("echo a > f"));
+        assert!(has_file_redirect("echo a>f"));
+        assert!(has_file_redirect("echo a >> f"));
+        assert!(has_file_redirect("echo a &> f"));
+        assert!(has_file_redirect("cat f <> g"));
+        assert!(has_file_redirect("2>build.log"));
+        assert!(has_file_redirect("echo a\\ > f"));
+        assert!(!has_file_redirect("echo \\> f"));
+        assert!(has_file_redirect("tee >(cat) > out"));
+        assert!(!decision("echo \"a > b\""));
+        assert!(!decision("awk '{print \">\"}' f"));
+        assert!(decision("echo \"quoted\" > f"));
     }
 }
