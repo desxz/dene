@@ -71,6 +71,29 @@ pub(crate) fn cap_ok<T>(r: std::io::Result<T>, what: &str, path: &Path) -> Resul
     }
 }
 
+/// (mode, ctime, ino, dev) fingerprint fields from metadata.
+/// Single source of truth so collect, the snapshot scan index,
+/// and checkpoint capture always agree on fingerprint values.
+pub(crate) fn stat_fields(md: &fs::Metadata) -> (u32, Option<SystemTime>, u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        (
+            md.permissions().mode(),
+            Some(
+                UNIX_EPOCH_CONST
+                    + std::time::Duration::new(md.ctime() as u64, md.ctime_nsec() as u32),
+            ),
+            md.ino(),
+            md.dev(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        (0, None, 0, 0)
+    }
+}
+
 pub(crate) fn collect(root: &Path, excludes: &[PathBuf]) -> Collected {
     collect_impl(root, excludes, false).unwrap_or_default()
 }
@@ -84,9 +107,95 @@ pub(crate) fn collect_strict(root: &Path, excludes: &[PathBuf]) -> Result<Collec
 
 fn collect_impl(root: &Path, excludes: &[PathBuf], strict: bool) -> Result<Collected, String> {
     let matcher = crate::cache_bypass::ExcludeMatcher::new(excludes);
+    let rd = if strict {
+        Some(cap_ok(fs::read_dir(root), "read", root)?)
+    } else {
+        fs::read_dir(root).ok()
+    };
+    let Some(rd) = rd else {
+        return Ok((BTreeMap::new(), BTreeMap::new()));
+    };
+    let entries: Vec<fs::DirEntry> = rd.filter_map(|e| e.ok()).collect();
+    if entries.len() <= 1 {
+        let mut out = (BTreeMap::new(), BTreeMap::new());
+        collect_into(root, Path::new(""), &matcher, &mut out, strict)?;
+        return Ok(out);
+    }
+    // Parallel top-level walk: non-directory entries are handled
+    // inline; each top-level directory subtree is collected by a
+    // worker (at most 8 threads) into its own maps, then merged.
+    // Relative paths are disjoint across subtrees, so merging is
+    // a plain extend and results are identical to the serial walk.
     let mut out = (BTreeMap::new(), BTreeMap::new());
-    collect_into(root, Path::new(""), &matcher, &mut out, strict)?;
+    let mut dir_tasks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for entry in &entries {
+        let rel = PathBuf::from(entry.file_name());
+        if matcher.is_excluded(&rel) {
+            continue;
+        }
+        let ft = if strict {
+            Some(cap_ok(entry.file_type(), "stat", &entry.path())?)
+        } else {
+            entry.file_type().ok()
+        };
+        let Some(ft) = ft else { continue };
+        if ft.is_dir() {
+            out.1.insert(rel.clone(), dir_mode_of(entry, strict)?);
+            dir_tasks.push((rel, entry.path()));
+        } else {
+            collect_one(entry, rel, &matcher, &mut out, strict)?;
+        }
+    }
+    if dir_tasks.len() <= 1 {
+        for (rel, dir) in &dir_tasks {
+            collect_into(dir, rel, &matcher, &mut out, strict)?;
+        }
+        return Ok(out);
+    }
+    let group_size = dir_tasks.len().div_ceil(8).max(1);
+    let results: Vec<Result<Collected, String>> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for group in dir_tasks.chunks(group_size) {
+            let matcher = &matcher;
+            handles.push(scope.spawn(move || {
+                let mut local = (BTreeMap::new(), BTreeMap::new());
+                for (rel, dir) in group {
+                    collect_into(dir, rel, matcher, &mut local, strict)?;
+                }
+                Ok(local)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("collect worker panicked"))
+            .collect()
+    });
+    for result in results {
+        let local = result?;
+        out.0.extend(local.0);
+        out.1.extend(local.1);
+    }
     Ok(out)
+}
+
+fn dir_mode_of(entry: &fs::DirEntry, strict: bool) -> Result<u32, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if strict {
+            cap_ok(entry.metadata(), "stat", &entry.path()).map(|md| md.permissions().mode())
+        } else {
+            Ok(entry
+                .metadata()
+                .map(|md| md.permissions().mode())
+                .unwrap_or(0))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (entry, strict);
+        Ok(0)
+    }
 }
 
 fn collect_into(
@@ -103,111 +212,85 @@ fn collect_into(
     };
     let Some(rd) = rd else { return Ok(()) };
     for entry in rd.filter_map(|e| e.ok()) {
-        let name = entry.file_name();
-        let rel = rel_base.join(&name);
+        let rel = rel_base.join(entry.file_name());
         if matcher.is_excluded(&rel) {
             continue;
         }
-        let ft = if strict {
-            Some(cap_ok(entry.file_type(), "stat", &entry.path())?)
-        } else {
-            entry.file_type().ok()
-        };
-        let Some(ft) = ft else { continue };
-        if ft.is_symlink() {
-            let target = if strict {
-                Some(cap_ok(
-                    fs::read_link(entry.path()),
-                    "read link",
-                    &entry.path(),
-                )?)
-            } else {
-                fs::read_link(entry.path()).ok()
-            };
-            out.0.extend(target.map(|t| (rel, EntryKind::Symlink(t))));
-            continue;
-        }
-        if ft.is_dir() {
-            #[cfg(unix)]
-            let dir_mode = if strict {
-                use std::os::unix::fs::PermissionsExt;
-                cap_ok(entry.metadata(), "stat", &entry.path())?
-                    .permissions()
-                    .mode()
-            } else {
-                entry
-                    .metadata()
-                    .map(|md| {
-                        use std::os::unix::fs::PermissionsExt;
-                        md.permissions().mode()
-                    })
-                    .unwrap_or(0)
-            };
-            #[cfg(not(unix))]
-            let dir_mode = 0;
-            out.1.insert(rel.clone(), dir_mode);
-            collect_into(&entry.path(), &rel, matcher, out, strict)?;
-            continue;
-        }
-        #[cfg(unix)]
-        use std::os::unix::fs::FileTypeExt as _;
-        #[cfg(unix)]
-        if ft.is_fifo() {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = if strict {
-                cap_ok(entry.metadata(), "stat", &entry.path())?
-                    .permissions()
-                    .mode()
-            } else {
-                entry
-                    .metadata()
-                    .map(|md| md.permissions().mode())
-                    .unwrap_or(0)
-            };
-            out.0.insert(rel, EntryKind::Fifo { mode });
-            continue;
-        }
-        if !ft.is_file() {
-            continue;
-        }
-        let md = if strict {
-            Some(cap_ok(entry.metadata(), "stat", &entry.path())?)
-        } else {
-            entry.metadata().ok()
-        };
-        let Some(md) = md else { continue };
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt as _;
-        #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            md.permissions().mode()
-        };
-        #[cfg(not(unix))]
-        let mode = 0;
-        #[cfg(unix)]
-        let (ctime, ino, dev) = (
-            Some(
-                UNIX_EPOCH_CONST
-                    + std::time::Duration::new(md.ctime() as u64, md.ctime_nsec() as u32),
-            ),
-            md.ino(),
-            md.dev(),
-        );
-        #[cfg(not(unix))]
-        let (ctime, ino, dev) = (None, 0, 0);
-        out.0.insert(
-            rel,
-            EntryKind::File {
-                len: md.len(),
-                mtime: md.modified().ok(),
-                mode,
-                ctime,
-                ino,
-                dev,
-            },
-        );
+        collect_one(&entry, rel, matcher, out, strict)?;
     }
+    Ok(())
+}
+
+fn collect_one(
+    entry: &fs::DirEntry,
+    rel: PathBuf,
+    matcher: &crate::cache_bypass::ExcludeMatcher,
+    out: &mut Collected,
+    strict: bool,
+) -> Result<(), String> {
+    let ft = if strict {
+        Some(cap_ok(entry.file_type(), "stat", &entry.path())?)
+    } else {
+        entry.file_type().ok()
+    };
+    let Some(ft) = ft else { return Ok(()) };
+    if ft.is_symlink() {
+        let target = if strict {
+            Some(cap_ok(
+                fs::read_link(entry.path()),
+                "read link",
+                &entry.path(),
+            )?)
+        } else {
+            fs::read_link(entry.path()).ok()
+        };
+        out.0.extend(target.map(|t| (rel, EntryKind::Symlink(t))));
+        return Ok(());
+    }
+    if ft.is_dir() {
+        out.1.insert(rel.clone(), dir_mode_of(entry, strict)?);
+        collect_into(&entry.path(), &rel, matcher, out, strict)?;
+        return Ok(());
+    }
+    #[cfg(unix)]
+    use std::os::unix::fs::FileTypeExt as _;
+    #[cfg(unix)]
+    if ft.is_fifo() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if strict {
+            cap_ok(entry.metadata(), "stat", &entry.path())?
+                .permissions()
+                .mode()
+        } else {
+            entry
+                .metadata()
+                .map(|md| md.permissions().mode())
+                .unwrap_or(0)
+        };
+        out.0.insert(rel, EntryKind::Fifo { mode });
+        return Ok(());
+    }
+    if !ft.is_file() {
+        return Ok(());
+    }
+    let md = if strict {
+        Some(cap_ok(entry.metadata(), "stat", &entry.path())?)
+    } else {
+        entry.metadata().ok()
+    };
+    let Some(md) = md else { return Ok(()) };
+    let (mode, ctime, ino, dev) = stat_fields(&md);
+    out.0.insert(
+        rel,
+        EntryKind::File {
+            len: md.len(),
+            mtime: md.modified().ok(),
+            mode,
+            ctime,
+            ino,
+            dev,
+        },
+    );
     Ok(())
 }
 
@@ -339,31 +422,21 @@ pub fn compute_diff(base: &Path, modified: &Path, excludes: &[PathBuf]) -> DiffR
 /// (git-index style): the base side is not re-walked. Paths absent
 /// by diff excludes are filtered out of the index first.
 pub fn compute_diff_indexed(
-    base_index: &Collected,
+    mut base: Collected,
     base_root: &Path,
     modified: &Path,
     excludes: &[PathBuf],
 ) -> DiffReport {
     let matcher = crate::cache_bypass::ExcludeMatcher::new(excludes);
-    let mut base_files: BTreeMap<PathBuf, EntryKind> = base_index
-        .0
-        .iter()
-        .filter(|(rel, _)| !matcher.is_excluded(rel))
-        .map(|(rel, entry)| (rel.clone(), entry.clone()))
-        .collect();
-    let base_dirs: BTreeMap<PathBuf, u32> = base_index
-        .1
-        .iter()
-        .filter(|(rel, _)| !matcher.is_excluded(rel))
-        .map(|(rel, mode)| (rel.clone(), *mode))
-        .collect();
+    base.0.retain(|rel, _| !matcher.is_excluded(rel));
+    base.1.retain(|rel, _| !matcher.is_excluded(rel));
     let (mod_files, mod_dirs) = collect(modified, excludes);
     let trust_mtime = mtime_trusted(modified);
     let mut mod_files = mod_files;
-    normalize_for_diff(&mut base_files, base_root);
+    normalize_for_diff(&mut base.0, base_root);
     normalize_for_diff(&mut mod_files, modified);
     diff_collected(
-        &(base_files, base_dirs),
+        &base,
         &(mod_files, mod_dirs),
         &|rel| base_root.join(rel),
         &|rel| modified.join(rel),
@@ -1112,5 +1185,12 @@ mod tests {
         assert!(ud.contains("+changed"), "{ud}");
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&modified);
+    }
+
+    #[test]
+    fn collect_missing_root_is_empty() {
+        let missing = std::env::temp_dir().join(format!("dene-missing-{}", std::process::id()));
+        let (files, dirs) = collect(&missing, &[]);
+        assert!(files.is_empty() && dirs.is_empty());
     }
 }

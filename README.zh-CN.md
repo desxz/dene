@@ -484,7 +484,7 @@ OpenCode 2.x（`setup` + `execute.before`）与 1.x
  workspace ────▶│   sandbox   │── run ──▶ diff ──▶ apply / discard
   (real tree)   │  (CoW clone)│
                 └─────────────┘
- hammer:  base snapshot ──▶ N parallel clones, one per run
+ hammer:  base snapshot ──▶ N workers, each reset per run
  ci:      checkpoint before each step; rollback = sync from checkpoint
  agent:   hook rewrites mutating commands into the run above
 ```
@@ -496,14 +496,17 @@ OpenCode 2.x（`setup` + `execute.before`）与 1.x
    一层符号链接的合成下层来遮蔽，因此数 GB 的 `target/` 从不被遍历。
    沙盒根目录模式为 0700，且始终位于你的项目之外。
 2. **运行。** 命令在克隆体中执行，stdio 继承（交互式工具可用）。
-   `hammer` 从一个干净基础快照为每个 worker 克隆；`ci` 在步骤之间
-   保留检查点快照。
+   `hammer` 从一个干净基础快照为每个 worker 播种，并在运行之间就地
+   重置；`ci` 在步骤之间保留检查点快照。
 3. **Diff 与应用。** 新增/修改/删除的文件*与*目录都会计算
    （长度 + 模式 + 流式内容哈希）。应用时先把每个文件写到目标旁的临时名
    再原子重命名；任何无法写入的文件都会逐个报错并以非零退出——
    部分应用绝不宣称成功。
-4. **清理。** 沙盒在 drop 时自删——包括 panic 与 Ctrl+C 时。
-   OverlayFS 挂载会先卸载。
+4. **清理。** 完成的沙盒会被重命名到 `$TMPDIR/dene_trash`，由后台
+   `rm -rf` 回收，因此清理（10k 文件约 200ms 的纯 APFS unlink 成本）
+   不再阻塞命令；SIGKILL 留下的残留会在一小时后清扫。OverlayFS 挂载
+   会先卸载。`hammer` 每个线程复用一个 worker 沙盒，并在运行之间就地
+   重置（diff + 重连硬链接 + 清扫 socket），而不是重新克隆。
 
 ## 平台支持
 

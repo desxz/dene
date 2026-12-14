@@ -184,50 +184,6 @@ fn read_metas(root: &Path) -> Vec<(String, Meta)> {
     out
 }
 
-#[cfg(unix)]
-fn mode_of(md: &fs::Metadata) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    md.permissions().mode()
-}
-
-#[cfg(not(unix))]
-fn mode_of(_md: &fs::Metadata) -> u32 {
-    0
-}
-
-#[cfg(unix)]
-fn ctime_of(md: &fs::Metadata) -> Option<SystemTime> {
-    use std::os::unix::fs::MetadataExt;
-    Some(UNIX_EPOCH + std::time::Duration::new(md.ctime() as u64, md.ctime_nsec() as u32))
-}
-
-#[cfg(not(unix))]
-fn ctime_of(_md: &fs::Metadata) -> Option<SystemTime> {
-    None
-}
-
-#[cfg(unix)]
-fn ino_of(md: &fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    md.ino()
-}
-
-#[cfg(not(unix))]
-fn ino_of(_md: &fs::Metadata) -> u64 {
-    0
-}
-
-#[cfg(unix)]
-fn dev_of(md: &fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    md.dev()
-}
-
-#[cfg(not(unix))]
-fn dev_of(_md: &fs::Metadata) -> u64 {
-    0
-}
-
 #[derive(Clone)]
 struct ManifestEntry {
     path: String,
@@ -438,25 +394,29 @@ fn blob_path(root: &Path, hash: &str) -> PathBuf {
 
 /// Content-address a file into the blob store (CoW clone, never a
 /// byte copy). Returns the SHA-256 identity, None when the file
-/// cannot be read or cloned.
+/// cannot be read or cloned. Blob names are content hashes, so a
+/// direct clone to the final path is atomic: a concurrent writer
+/// surfaces EEXIST, which simply means the blob already exists.
 fn materialize_blob(root: &Path, src: &Path) -> Option<String> {
     let hash = crate::sha256::hash_file_hex(src)?;
     let dst = blob_path(root, &hash);
-    if fs::symlink_metadata(&dst).is_ok_and(|md| md.is_file()) {
-        return Some(hash);
-    }
     let parent = dst.parent()?;
     fs::create_dir_all(parent).ok()?;
-    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let tmp = parent.join(format!(".tmp-{}-{n}-{hash}", std::process::id()));
-    crate::backend::clone_one_file(src, &tmp).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444));
+    match crate::backend::clone_one_file(src, &dst) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o444));
+            }
+            Some(hash)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => fs::symlink_metadata(&dst)
+            .ok()
+            .filter(|md| md.is_file())
+            .map(|_| hash),
+        Err(_) => None,
     }
-    fs::rename(&tmp, &dst).ok()?;
-    Some(hash)
 }
 
 fn manifest_path(root: &Path, id: &str) -> PathBuf {
@@ -645,8 +605,63 @@ pub(crate) fn status_at(
     ))
 }
 
-fn create_at(root: &Path, workspace: &Path, label: &str, origin: &str) -> Result<Meta, String> {
+/// Hash+clone pending entries (new/changed paths) with up to 8
+/// workers; callers sort the manifest afterwards for determinism.
+fn capture_entries_parallel(
+    root: &Path,
+    workspace: &Path,
+    pending: Vec<(PathBuf, crate::diff_engine::EntryKind)>,
+) -> Result<Vec<ManifestEntry>, String> {
     use crate::diff_engine::EntryKind;
+    if pending.len() <= 1 {
+        return pending
+            .iter()
+            .map(|(rel, entry)| {
+                let hash = match entry {
+                    EntryKind::File { .. } => materialize_blob(root, &workspace.join(rel))
+                        .ok_or_else(|| format!("cannot capture {}: unreadable", rel.display()))?,
+                    _ => String::new(),
+                };
+                Ok(entry_to_manifest(rel, entry, &hash))
+            })
+            .collect();
+    }
+    let workers = pending.len().div_ceil(2048).clamp(1, 8);
+    let chunk = pending.len().div_ceil(workers).max(1);
+    let results: Vec<Result<Vec<ManifestEntry>, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = pending
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|(rel, entry)| {
+                            let hash = match entry {
+                                EntryKind::File { .. } => {
+                                    materialize_blob(root, &workspace.join(rel)).ok_or_else(
+                                        || format!("cannot capture {}: unreadable", rel.display()),
+                                    )?
+                                }
+                                _ => String::new(),
+                            };
+                            Ok(entry_to_manifest(rel, entry, &hash))
+                        })
+                        .collect()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("capture worker panicked"))
+            .collect()
+    });
+    let mut out = Vec::with_capacity(pending.len());
+    for result in results {
+        out.extend(result?);
+    }
+    Ok(out)
+}
+
+fn create_at(root: &Path, workspace: &Path, label: &str, origin: &str) -> Result<Meta, String> {
     let key = workspace_key(workspace);
     if find_meta(root, &key, label).is_some() {
         return Err(format!(
@@ -674,18 +689,23 @@ fn create_at(root: &Path, workspace: &Path, label: &str, origin: &str) -> Result
                 .push(rel.to_string_lossy().into_owned());
         }
     }
-    for (rel, entry) in &ws_files {
-        let ws_path = workspace.join(rel);
-        match prev_files.get(rel) {
+    // Entries needing a new blob (new/changed files) are hashed
+    // and cloned in parallel: the first checkpoint of a large tree
+    // would otherwise pay a serial open+read+clonefile per file.
+    let ws_keys: std::collections::BTreeSet<PathBuf> = ws_files.keys().cloned().collect();
+    let mut pending: Vec<(PathBuf, crate::diff_engine::EntryKind)> = Vec::new();
+    for (rel, entry) in ws_files {
+        let ws_path = workspace.join(&rel);
+        match prev_files.get(&rel) {
             // Identical fingerprint (incl. mtime for files): the
             // previous blob reference already describes this path.
-            Some(prev) if prev.entry == *entry => {}
+            Some(prev) if prev.entry == entry => {}
             // Same content, touched mtime: refresh the fingerprint,
             // keep the blob.
             Some(prev)
                 if crate::diff_engine::same_entry(
                     &prev.entry,
-                    entry,
+                    &entry,
                     &blob_path(root, &prev.hash),
                     &ws_path,
                     false,
@@ -694,20 +714,16 @@ fn create_at(root: &Path, workspace: &Path, label: &str, origin: &str) -> Result
             {
                 manifest
                     .upserts
-                    .push(entry_to_manifest(rel, entry, &prev.hash));
+                    .push(entry_to_manifest(&rel, &entry, &prev.hash));
             }
-            _ => {
-                let hash = match entry {
-                    EntryKind::File { .. } => materialize_blob(root, &ws_path)
-                        .ok_or_else(|| format!("cannot capture {}: unreadable", rel.display()))?,
-                    _ => String::new(),
-                };
-                manifest.upserts.push(entry_to_manifest(rel, entry, &hash));
-            }
+            _ => pending.push((rel, entry)),
         }
     }
+    let captured = capture_entries_parallel(root, workspace, pending)?;
+    manifest.upserts.extend(captured);
+    manifest.upserts.sort_by(|a, b| a.path.cmp(&b.path));
     for rel in prev_files.keys() {
-        if !ws_files.contains_key(rel) {
+        if !ws_keys.contains(rel) {
             manifest.deletes.push(rel.to_string_lossy().into_owned());
         }
     }
@@ -1008,21 +1024,24 @@ fn capture_preimage(root: &Path, workspace: &Path, rel: &Path) -> Result<Manifes
     } else if is_fifo_kind(&md) {
         Ok(entry_to_manifest(
             rel,
-            &EntryKind::Fifo { mode: mode_of(&md) },
+            &EntryKind::Fifo {
+                mode: crate::diff_engine::stat_fields(&md).0,
+            },
             "",
         ))
     } else {
+        let sf = crate::diff_engine::stat_fields(&md);
         let hash = materialize_blob(root, &src)
             .ok_or_else(|| format!("cannot capture {}: unreadable", rel.display()))?;
         Ok(entry_to_manifest(
             rel,
-            &EntryKind::File {
+            &crate::diff_engine::EntryKind::File {
                 len: md.len(),
                 mtime: md.modified().ok(),
-                mode: mode_of(&md),
-                ctime: ctime_of(&md),
-                ino: ino_of(&md),
-                dev: dev_of(&md),
+                mode: sf.0,
+                ctime: sf.1,
+                ino: sf.2,
+                dev: sf.3,
             },
             &hash,
         ))
@@ -1094,7 +1113,7 @@ fn same_content(blob: &Path, current: &Path, len: u64, mode: u32) -> bool {
         (Ok(ma), Ok(mb)) => {
             ma.len() == len
                 && mb.len() == len
-                && mode_of(&mb) == mode
+                && crate::diff_engine::stat_fields(&mb).0 == mode
                 && matches!(
                     (
                         crate::diff_engine::file_hash(blob),
@@ -1134,7 +1153,7 @@ fn status_delta(
             }
             EntryKind::Fifo { mode } => match fs::symlink_metadata(&current) {
                 Err(_) => report.deleted.push(rel.clone()),
-                Ok(md) if is_fifo_kind(&md) && mode_of(&md) == *mode => {}
+                Ok(md) if is_fifo_kind(&md) && crate::diff_engine::stat_fields(&md).0 == *mode => {}
                 Ok(_) => report.modified.push(rel.clone()),
             },
             EntryKind::File { len, mode, .. } => {
@@ -1381,11 +1400,15 @@ pub(crate) fn drop_at(root: &Path, workspace: &Path, label: &str) -> Result<(), 
     let (id, meta) = find_meta(root, &key, label)
         .ok_or_else(|| format!("no checkpoint named {label} for this workspace"))?;
     if meta.kind == "full" {
-        drop_full(root, &key, &id)
+        drop_full(root, &key, &id)?;
     } else {
         remove_meta_files(root, &id);
-        Ok(())
     }
+    // Explicit drops reclaim unreferenced blobs immediately;
+    // automatic pruning leaves them to the next budget eviction
+    // (GC walks every manifest, too costly for a per-turn hook).
+    gc_blobs(root);
+    Ok(())
 }
 
 /// Resolve a checkpoint's files to readable paths for display
@@ -2679,6 +2702,128 @@ mod tests {
         create_at(&root, &ws, "turn-s-3", "turn").unwrap();
         create_at(&root, &ws, "manual", "").unwrap();
         assert_eq!(list_for(&root, &ws).len(), 3);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_drop_collects_unreferenced_blobs() {
+        let root = std::env::temp_dir().join(format!("dene-ckpt-dropgc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.txt"), "one").unwrap();
+        create_at(&root, &ws, "c1", "").unwrap();
+        fs::write(ws.join("a.txt"), "two").unwrap();
+        create_at(&root, &ws, "c2", "").unwrap();
+        assert_eq!(blob_files(&root).len(), 2, "one blob per unique content");
+        drop_at(&root, &ws, "c2").unwrap();
+        let left = blob_files(&root);
+        assert_eq!(left.len(), 1, "dropped content's blob collected");
+        assert_eq!(
+            fs::read_to_string(&left[0]).unwrap(),
+            "one",
+            "c1's blob survives"
+        );
+        assert!(status_at(&root, &ws, "c1").is_ok(), "c1 still resolves");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn materialize_blob_collision_and_errors() {
+        let root = std::env::temp_dir().join(format!("dene-blob-edge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src.txt");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&src, "content").unwrap();
+        let hash = crate::sha256::hash_file_hex(&src).unwrap();
+        // A directory squatting on the content address is a collision
+        // with a non-file: never treated as a valid blob.
+        let dst = blob_path(&root, &hash);
+        fs::create_dir_all(&dst).unwrap();
+        assert_eq!(materialize_blob(&root, &src), None);
+        // A missing source cannot be hashed.
+        assert_eq!(materialize_blob(&root, &root.join("missing")), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_blob_clone_failure_is_none() {
+        (unsafe { libc::geteuid() } != 0).then(|| {
+            use std::os::unix::fs::PermissionsExt;
+            let root = std::env::temp_dir().join(format!("dene-blob-ro-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let src = root.join("src.txt");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(&src, "content").unwrap();
+            let hash = crate::sha256::hash_file_hex(&src).unwrap();
+            let shard = blob_path(&root, &hash).parent().unwrap().to_path_buf();
+            fs::create_dir_all(&shard).unwrap();
+            fs::set_permissions(&shard, fs::Permissions::from_mode(0o555)).unwrap();
+            assert_eq!(materialize_blob(&root, &src), None, "clone EACCES -> None");
+            fs::set_permissions(&shard, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_entries_parallel_handles_specials_and_errors() {
+        use crate::diff_engine::EntryKind;
+        let root = std::env::temp_dir().join(format!("dene-capedge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.txt"), "a").unwrap();
+        fs::write(ws.join("b.txt"), "b").unwrap();
+        // A single special entry takes the serial branch.
+        let single = capture_entries_parallel(
+            &root,
+            &ws,
+            vec![(
+                PathBuf::from("link"),
+                EntryKind::Symlink(PathBuf::from("a.txt")),
+            )],
+        )
+        .unwrap();
+        assert_eq!(single[0].kind, "l");
+        // Parallel branch surfaces an unreadable file as an error.
+        (unsafe { libc::geteuid() } != 0).then(|| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(ws.join("b.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+            let err = capture_entries_parallel(
+                &root,
+                &ws,
+                vec![
+                    (
+                        PathBuf::from("a.txt"),
+                        EntryKind::File {
+                            len: 1,
+                            mtime: None,
+                            mode: 0o644,
+                            ctime: None,
+                            ino: 0,
+                            dev: 0,
+                        },
+                    ),
+                    (
+                        PathBuf::from("b.txt"),
+                        EntryKind::File {
+                            len: 1,
+                            mtime: None,
+                            mode: 0o644,
+                            ctime: None,
+                            ino: 0,
+                            dev: 0,
+                        },
+                    ),
+                ],
+            )
+            .err()
+            .unwrap();
+            fs::set_permissions(ws.join("b.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(err.contains("unreadable"), "{err}");
+        });
         let _ = fs::remove_dir_all(&root);
     }
 }

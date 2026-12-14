@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use crate::backend::{create_snapshot, unique_sandbox_path};
+use crate::backend::{create_snapshot, reset_worker, unique_sandbox_path};
 use crate::cache_bypass::snapshot_excludes;
 use crate::cli::HammerArgs;
 use crate::runner::{command_env, current_workspace, exit_code, report_error, run_capture};
@@ -78,6 +78,11 @@ pub fn run(args: HammerArgs) -> i32 {
             let command = &args.command;
             let source = &source;
             scope.spawn(move || {
+                // One reused worker sandbox per thread: iterations
+                // after the first reset it from the base instead of
+                // cloning again (reset falls back to a fresh clone
+                // whenever anything looks off).
+                let mut worker: Option<crate::backend::SnapshotHandle> = None;
                 loop {
                     if crate::INTERRUPTED.load(Ordering::SeqCst)
                         || (fail_fast && any_failed.load(Ordering::SeqCst))
@@ -88,9 +93,12 @@ pub fn run(args: HammerArgs) -> i32 {
                     if run_no > total_runs {
                         break;
                     }
-                    let worker =
+                    let reset_ok = worker
+                        .as_mut()
+                        .is_some_and(|w| reset_worker(base, w, excludes));
+                    if !reset_ok {
                         match create_snapshot(base.path(), &unique_sandbox_path(), excludes) {
-                            Ok(h) => h,
+                            Ok(h) => worker = Some(h),
                             Err(e) => {
                                 any_failed.store(true, Ordering::SeqCst);
                                 lock_results(results).push(RunResult {
@@ -102,7 +110,9 @@ pub fn run(args: HammerArgs) -> i32 {
                                 });
                                 continue;
                             }
-                        };
+                        }
+                    }
+                    let worker = worker.as_mut().unwrap();
                     let env = command_env(source, worker.path(), bypass);
                     let started = Instant::now();
                     let timeout = args.timeout.map(std::time::Duration::from_secs);

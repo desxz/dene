@@ -10,8 +10,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(target_os = "macos")]
-use std::time::UNIX_EPOCH as UNIX_EPOCH_FALLBACK;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -48,6 +46,9 @@ pub struct SnapshotHandle {
     /// Source stat index from the snapshot scan (fast path only);
     /// `dene run` reuses it as the diff base.
     base_index: Option<crate::diff_engine::Collected>,
+    /// Hardlink groups recorded during the scan (fast path only);
+    /// `hammer` replays them when resetting a reused worker.
+    hardlink_groups: Vec<Vec<PathBuf>>,
     /// (upper, work, lower) of an OverlayFS mount (Linux); None for
     /// copy snapshots.
     overlay_aux: Option<(PathBuf, PathBuf, PathBuf)>,
@@ -59,6 +60,12 @@ impl SnapshotHandle {
     }
     pub fn base_index(&self) -> Option<&crate::diff_engine::Collected> {
         self.base_index.as_ref()
+    }
+    pub fn take_base_index(&mut self) -> Option<crate::diff_engine::Collected> {
+        self.base_index.take()
+    }
+    pub fn hardlink_groups(&self) -> &[Vec<PathBuf>] {
+        &self.hardlink_groups
     }
     pub fn keep_sandbox(&mut self) {
         self.keep = true;
@@ -92,9 +99,15 @@ impl SnapshotHandle {
             let _ = fs::remove_dir_all(work);
             let _ = fs::remove_dir_all(lower);
         }
-        // Never recursive-delete through a replaced root:
-        // remove_tree_fast unlinks a replaced symlink instead of
-        // recursing through it.
+        // Teardown is ~200ms/10k files of pure APFS unlink cost.
+        // Detach it: rename the sandbox into a private trash dir
+        // (atomic, same volume) and let a background `rm` reap it,
+        // so the command returns immediately. A replaced root is
+        // handled synchronously (never recursed through).
+        #[cfg(unix)]
+        if detach_cleanup(&self.path) {
+            return;
+        }
         remove_tree_fast(&self.path);
     }
 }
@@ -148,12 +161,87 @@ pub fn ensure_private_sandbox_root(root: &Path) -> io::Result<()> {
     #[cfg(unix)]
     if root
         .file_name()
-        .is_some_and(|n| n == "dene_workspaces" || n == "snap_workspaces")
+        .is_some_and(|n| n == "dene_workspaces" || n == "snap_workspaces" || n == "dene_trash")
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// Move a finished sandbox into `$TMPDIR/dene_trash` and reap it in
+/// a detached `rm -rf`. Returns false (caller deletes synchronously)
+/// when the path is not a real directory or the move/spawn fails.
+/// Stale trash older than an hour is swept opportunistically; a
+/// SIGKILLed dene leaves at most one entry, never inside the
+/// workspace or the checkpoint store.
+#[cfg(unix)]
+fn detach_cleanup(path: &Path) -> bool {
+    detach_cleanup_with(
+        path,
+        &std::env::temp_dir().join("dene_trash"),
+        Path::new("/bin/rm"),
+    )
+}
+
+#[cfg(unix)]
+fn detach_cleanup_with(path: &Path, trash: &Path, rm_bin: &Path) -> bool {
+    use std::process::{Command, Stdio};
+    if !fs::symlink_metadata(path).is_ok_and(|md| md.is_dir() && !md.file_type().is_symlink()) {
+        return false;
+    }
+    if ensure_private_sandbox_root(trash).is_err() {
+        return false;
+    }
+    sweep_stale_trash(trash, rm_bin);
+    let name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("sandbox"));
+    let dest = trash.join(name);
+    if fs::rename(path, &dest).is_err() {
+        return false;
+    }
+    let spawned = Command::new(rm_bin)
+        .arg("-rf")
+        .arg("--")
+        .arg(&dest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if spawned.is_err() {
+        remove_tree_fast(&dest);
+    }
+    true
+}
+
+#[cfg(not(unix))]
+fn detach_cleanup(_path: &Path) -> bool {
+    false
+}
+
+/// Best-effort reaper for trash left by a killed background rm.
+#[cfg(unix)]
+fn sweep_stale_trash(trash: &Path, rm_bin: &Path) {
+    let Ok(rd) = fs::read_dir(trash) else { return };
+    for entry in rd.filter_map(|e| e.ok()) {
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|md| md.modified().ok())
+            .is_some_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 3600));
+        if stale {
+            let _ = std::process::Command::new(rm_bin)
+                .arg("-rf")
+                .arg("--")
+                .arg(entry.path())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+    }
 }
 
 /// Remove a tree fast: collect entries once, unlink files with up
@@ -269,6 +357,83 @@ fn collect_delete_entries(
     }
 }
 
+/// Remove socket/device entries anywhere under `root` (unix).
+/// Hammer worker resets sweep these because diffs skip them:
+/// a socket bound by one run would otherwise break the next
+/// run's bind at the same path.
+#[cfg(unix)]
+pub(crate) fn remove_special_files(root: &Path) {
+    use std::os::unix::fs::FileTypeExt;
+    fn walk(dir: &Path) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for entry in rd.filter_map(|e| e.ok()) {
+            let ft = entry.file_type();
+            if ft
+                .as_ref()
+                .is_ok_and(|ft| ft.is_socket() || ft.is_block_device() || ft.is_char_device())
+            {
+                let _ = fs::remove_file(entry.path());
+            } else if ft.as_ref().is_ok_and(|ft| ft.is_dir()) {
+                walk(&entry.path());
+            }
+        }
+    }
+    walk(root);
+}
+
+#[cfg(not(unix))]
+pub(crate) fn remove_special_files(_root: &Path) {}
+
+/// Restore hardlink sharing under `root` for the given groups:
+/// every name after the first is relinked onto the first.
+pub(crate) fn relink_hardlink_groups(root: &Path, groups: &[Vec<PathBuf>]) {
+    for group in groups {
+        let anchor = root.join(&group[0]);
+        for rel in &group[1..] {
+            let dst = root.join(rel);
+            let _ = fs::remove_file(&dst);
+            let _ = fs::hard_link(&anchor, &dst);
+        }
+    }
+}
+
+/// Reset a reused hammer worker in place: make the worker tree
+/// match `base` again (diff+apply), sweep socket/device leftovers
+/// (diffs skip them), and restore hardlink sharing. Returns false
+/// when the reset cannot be trusted; the caller then clones fresh.
+pub(crate) fn reset_worker(
+    base: &SnapshotHandle,
+    worker: &mut SnapshotHandle,
+    excludes: &[PathBuf],
+) -> bool {
+    if worker.verify_intact().is_err() {
+        return false;
+    }
+    let index = match base.base_index() {
+        Some(index) => index.clone(),
+        None => return false,
+    };
+    let report =
+        crate::diff_engine::compute_diff_indexed(index, base.path(), worker.path(), excludes);
+    // The report describes base -> worker; resetting applies its
+    // inverse from the base tree (worker-only paths deleted,
+    // base-only paths restored).
+    let reset = crate::diff_engine::DiffReport {
+        added: report.deleted,
+        modified: report.modified,
+        deleted: report.added,
+        added_dirs: report.deleted_dirs,
+        deleted_dirs: report.added_dirs,
+    };
+    let failures = crate::diff_engine::apply_diff(base.path(), worker.path(), &reset);
+    if !failures.is_empty() {
+        return false;
+    }
+    remove_special_files(worker.path());
+    relink_hardlink_groups(worker.path(), base.hardlink_groups());
+    true
+}
+
 /// Remove a tree we created, but never through a planted symlink:
 /// a symlink at `path` is left in place for the caller to reject.
 fn remove_tree_if_real_dir(path: &Path) {
@@ -345,6 +510,7 @@ fn create_snapshot_inner(
                 path: target.to_path_buf(),
                 keep: false,
                 base_index: Some((plan.index_files, plan.index_dirs)),
+                hardlink_groups: plan.hardlink_groups,
                 overlay_aux: None,
             });
         }
@@ -373,6 +539,7 @@ fn create_snapshot_inner(
         path: target.to_path_buf(),
         keep: false,
         base_index: None,
+        hardlink_groups: Vec::new(),
         overlay_aux: None,
     })
 }
@@ -530,20 +697,18 @@ fn plan_walk(
             continue;
         }
         if ft.is_dir() {
-            use std::os::unix::fs::PermissionsExt;
             let dir_mode = entry
                 .metadata()
-                .map(|md| md.permissions().mode())
+                .map(|md| crate::diff_engine::stat_fields(&md).0)
                 .unwrap_or(0);
             plan.index_dirs.insert(rel.clone(), dir_mode);
             plan_walk(&src, src_root, &rel, matcher, plan, groups)?;
             continue;
         }
         if ft.is_fifo() {
-            use std::os::unix::fs::PermissionsExt;
             let mode = entry
                 .metadata()
-                .map(|md| md.permissions().mode())
+                .map(|md| crate::diff_engine::stat_fields(&md).0)
                 .unwrap_or(0);
             plan.index_files
                 .insert(rel, crate::diff_engine::EntryKind::Fifo { mode });
@@ -555,21 +720,16 @@ fn plan_walk(
             continue;
         }
         let _ = entry.metadata().map(|md| {
+            let (mode, ctime, ino, dev) = crate::diff_engine::stat_fields(&md);
             plan.index_files.insert(
                 rel.clone(),
                 crate::diff_engine::EntryKind::File {
                     len: md.len(),
                     mtime: md.modified().ok(),
-                    mode: {
-                        use std::os::unix::fs::PermissionsExt;
-                        md.permissions().mode()
-                    },
-                    ctime: Some(
-                        UNIX_EPOCH_FALLBACK
-                            + std::time::Duration::new(md.ctime() as u64, md.ctime_nsec() as u32),
-                    ),
-                    ino: md.ino(),
-                    dev: md.dev(),
+                    mode,
+                    ctime,
+                    ino,
+                    dev,
                 },
             );
             if md.nlink() > 1 {
@@ -742,6 +902,7 @@ fn try_overlay_snapshot(
         path: target.to_path_buf(),
         keep: false,
         base_index: None,
+        hardlink_groups: Vec::new(),
         overlay_aux: Some((upper, work, lower)),
     })
 }
@@ -1118,6 +1279,7 @@ mod tests {
             path: path.clone(),
             keep: false,
             base_index: None,
+            hardlink_groups: Vec::new(),
             overlay_aux: Some((upper.clone(), work.clone(), lower.clone())),
         };
         handle.destroy();
@@ -1270,6 +1432,7 @@ mod tests {
             path: link.clone(),
             keep: false,
             base_index: None,
+            hardlink_groups: Vec::new(),
             overlay_aux: None,
         };
         handle.destroy();
@@ -1548,5 +1711,178 @@ mod tests {
     #[test]
     fn absolute_of_root_is_root() {
         assert_eq!(absolute_of(Path::new("/")), Path::new("/"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reset_worker_restores_tree_sockets_and_hardlinks() {
+        use std::os::unix::fs::MetadataExt;
+        let root = std::env::temp_dir().join(format!("dene-reset-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/a.txt"), "one").unwrap();
+        std::fs::hard_link(src.join("sub/a.txt"), src.join("sub/b.txt")).unwrap();
+        let base = create_snapshot(&src, &root.join("base"), &[]).unwrap();
+        let mut worker = create_snapshot(base.path(), &root.join("worker"), &[]).unwrap();
+
+        // Dirty the worker: modify one name of the hardlink pair,
+        // delete a file, add junk, and bind a socket.
+        fs::write(worker.path().join("sub/a.txt"), "dirty").unwrap();
+        fs::write(worker.path().join("junk.txt"), "junk").unwrap();
+        let _sock = std::os::unix::net::UnixListener::bind(worker.path().join("sock")).unwrap();
+
+        let ok = reset_worker(&base, &mut worker, &[]);
+        assert!(ok, "reset must succeed on an intact worker");
+        assert_eq!(
+            fs::read_to_string(worker.path().join("sub/a.txt")).unwrap(),
+            "one"
+        );
+        assert!(!worker.path().join("junk.txt").exists());
+        assert!(!worker.path().join("sock").exists(), "socket swept");
+        let ma = fs::metadata(worker.path().join("sub/a.txt")).unwrap();
+        let mb = fs::metadata(worker.path().join("sub/b.txt")).unwrap();
+        assert_eq!(
+            (ma.dev(), ma.ino()),
+            (mb.dev(), mb.ino()),
+            "hardlinks relinked"
+        );
+        let _ = fs::symlink_metadata(worker.path().join("sock"));
+        assert!(
+            fs::symlink_metadata(worker.path().join("sub/a.txt"))
+                .unwrap()
+                .is_file()
+        );
+
+        // A replaced worker root cannot be reset; caller re-clones.
+        let _ = fs::remove_dir_all(worker.path());
+        std::os::unix::fs::symlink(&root, worker.path()).unwrap();
+        assert!(!reset_worker(&base, &mut worker, &[]));
+        drop(worker);
+        drop(base);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detach_cleanup_moves_and_falls_back_safely() {
+        let root = std::env::temp_dir().join(format!("dene-detach-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let trash = root.join("trash");
+        fs::create_dir_all(&trash).unwrap();
+
+        // Missing rm binary: renamed, then synchronously removed.
+        let sandbox = root.join("sandbox-a");
+        fs::create_dir_all(sandbox.join("sub")).unwrap();
+        fs::write(sandbox.join("sub/f.txt"), "x").unwrap();
+        assert!(detach_cleanup_with(
+            &sandbox,
+            &trash,
+            Path::new("/nonexistent/dene-rm")
+        ));
+        assert!(!sandbox.exists());
+        assert!(
+            fs::read_dir(&trash).unwrap().next().is_none(),
+            "renamed then removed synchronously when rm cannot start"
+        );
+
+        // Rename collision (non-empty target) fails without side effects.
+        let sandbox = root.join("sandbox-b");
+        fs::create_dir_all(&sandbox).unwrap();
+        fs::create_dir_all(trash.join("sandbox-b")).unwrap();
+        fs::write(trash.join("sandbox-b/keep"), "x").unwrap();
+        assert!(!detach_cleanup_with(&sandbox, &trash, Path::new("/bin/rm")));
+        assert!(sandbox.exists(), "source untouched on rename failure");
+
+        // A replaced (symlink) root is never detached or followed.
+        fs::remove_dir(&sandbox).unwrap();
+        std::os::unix::fs::symlink(&trash, &sandbox).unwrap();
+        assert!(!detach_cleanup_with(&sandbox, &trash, Path::new("/bin/rm")));
+        assert!(sandbox.is_symlink());
+        let _ = fs::remove_file(&sandbox);
+
+        // Stale trash is reaped opportunistically.
+        let stale = trash.join("stale-tree");
+        fs::create_dir_all(stale.join("sub")).unwrap();
+        fs::write(stale.join("sub/f.txt"), "x").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        let dir = fs::File::open(&stale).unwrap();
+        dir.set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        let sandbox = root.join("sandbox-c");
+        fs::create_dir_all(&sandbox).unwrap();
+        assert!(detach_cleanup_with(&sandbox, &trash, Path::new("/bin/rm")));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while stale.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!stale.exists(), "stale trash reaped");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detach_cleanup_rejects_bad_trash_and_root() {
+        let root = std::env::temp_dir().join(format!("dene-detach2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let sandbox = root.join("sandbox");
+        fs::create_dir_all(&sandbox).unwrap();
+        // Trash root that is a regular file cannot be used.
+        let file_trash = root.join("trash-file");
+        fs::write(&file_trash, "x").unwrap();
+        assert!(!detach_cleanup_with(
+            &sandbox,
+            &file_trash,
+            Path::new("/bin/rm")
+        ));
+        assert!(sandbox.exists());
+        // A path with no file name never reaches rename (root).
+        let trash = root.join("trash");
+        fs::create_dir_all(&trash).unwrap();
+        assert!(!detach_cleanup_with(
+            Path::new("/"),
+            &trash,
+            Path::new("/bin/rm")
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reset_worker_without_base_index_falls_back() {
+        let root = std::env::temp_dir().join(format!("dene-reset2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("f.txt"), "x").unwrap();
+        // Legacy copy snapshots carry no stat index.
+        let base = create_snapshot_inner(&src, &root.join("base"), &[], true).unwrap();
+        let mut worker = create_snapshot_inner(&src, &root.join("worker"), &[], true).unwrap();
+        assert!(!reset_worker(&base, &mut worker, &[]));
+        drop(worker);
+        drop(base);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reset_worker_apply_failure_returns_false() {
+        use std::os::unix::fs::PermissionsExt;
+        (!running_as_root()).then(|| {
+            let root = std::env::temp_dir().join(format!("dene-reset3-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let src = root.join("src");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("f.txt"), "base").unwrap();
+            let base = create_snapshot(&src, &root.join("base"), &[]).unwrap();
+            let mut worker = create_snapshot(base.path(), &root.join("worker"), &[]).unwrap();
+            fs::write(worker.path().join("f.txt"), "dirty").unwrap();
+            fs::set_permissions(worker.path(), fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(!reset_worker(&base, &mut worker, &[]));
+            fs::set_permissions(worker.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            drop(worker);
+            drop(base);
+            let _ = fs::remove_dir_all(&root);
+        });
     }
 }

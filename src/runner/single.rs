@@ -12,8 +12,8 @@ use crate::ui;
 
 /// Diff the sandbox against the workspace, reusing the stat index
 /// recorded at snapshot time when available (the common fast path).
-fn diff_report(handle: &SnapshotHandle, source: &Path, excludes: &[PathBuf]) -> DiffReport {
-    match handle.base_index() {
+fn diff_report(handle: &mut SnapshotHandle, source: &Path, excludes: &[PathBuf]) -> DiffReport {
+    match handle.take_base_index() {
         Some(index) => {
             crate::diff_engine::compute_diff_indexed(index, source, handle.path(), excludes)
         }
@@ -67,7 +67,7 @@ pub fn run(args: RunArgs) -> i32 {
             };
             let message = format!("cannot execute '{}': {e}", args.command[0]);
             if args.json {
-                let report = diff_report(&handle, &source, &diff_excludes);
+                let report = diff_report(&mut handle, &source, &diff_excludes);
                 print_json(
                     &report,
                     code,
@@ -99,7 +99,7 @@ pub fn run(args: RunArgs) -> i32 {
             format!("sandbox integrity check failed: {e}"),
         );
     }
-    let report = diff_report(&handle, &source, &diff_excludes);
+    let report = diff_report(&mut handle, &source, &diff_excludes);
 
     if code != 0 {
         if args.json {

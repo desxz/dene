@@ -517,7 +517,7 @@ still read.
  workspace ────▶│   sandbox   │── run ──▶ diff ──▶ apply / discard
   (real tree)   │  (CoW clone)│
                 └─────────────┘
- hammer:  base snapshot ──▶ N parallel clones, one per run
+ hammer:  base snapshot ──▶ N workers, each reset per run
  ci:      checkpoint before each step; rollback = sync from checkpoint
  agent:   hook rewrites mutating commands into the run above
 ```
@@ -531,15 +531,21 @@ still read.
    so a multi-GB `target/` is never walked. Sandbox roots are mode
    0700 and always live outside your project.
 2. **Run.** The command executes in the clone with stdio inherited
-   (interactive tools work). `hammer` clones each worker from one
-   pristine base; `ci` keeps checkpoint snapshots between steps.
+   (interactive tools work). `hammer` seeds each worker from one
+   pristine base and resets it between runs; `ci` keeps checkpoint
+   snapshots between steps.
 3. **Diff & apply.** Added/modified/deleted files *and* directories
    are computed (length + mode + streamed content hash). Applying
    writes each file next to its target and
    renames atomically; failures are reported per path and exit
    non-zero — success is never claimed for a partial apply.
-4. **Cleanup.** Sandboxes remove themselves on drop — including on
-   panic and Ctrl+C. Overlay mounts are unmounted first.
+4. **Cleanup.** A finished sandbox is renamed into
+   `$TMPDIR/dene_trash` and reaped by a detached `rm -rf`, so
+   teardown (~200 ms per 10k files of pure APFS unlink cost) never
+   blocks the command; leftovers from a SIGKILL are swept after an
+   hour. Overlay mounts are unmounted first. `hammer` reuses one
+   worker sandbox per thread and resets it in place from the base
+   (diff + relink + socket sweep) instead of cloning again.
 
 ## Platform support
 
