@@ -494,11 +494,17 @@ fn undo_duplicate_label_picks_newest_tree() {
             .success()
     );
     // Simulate a concurrent create that produced a second "base"
-    // checkpoint with newer content (created + id nanos both newer):
-    // copy the sidecar+manifest to a newer id and point its blob at
-    // the newer content.
+    // checkpoint with newer content: capture the newer content for
+    // real, then re-label a copy of that checkpoint as a newer
+    // duplicate "base" (created + id nanos both newer).
+    p.write("f.txt", "v2-newer\n");
+    assert!(
+        p.dene(&["checkpoint", "create", "second"], "")
+            .status
+            .success()
+    );
     let store = p.tmpdir.join("dene_workspaces/checkpoints");
-    let orig_sidecar = fs::read_dir(&store)
+    let second_sidecar = fs::read_dir(&store)
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -509,29 +515,26 @@ fn undo_duplicate_label_picks_newest_tree() {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .contains("manifest")
+                && serde_json::from_str::<serde_json::Value>(
+                    &fs::read_to_string(x).unwrap_or_default(),
+                )
+                .is_ok_and(|v| v["label"] == "second")
         })
-        .expect("orig sidecar");
-    let orig_id = orig_sidecar
+        .expect("second sidecar");
+    let second_id = second_sidecar
         .file_stem()
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let manifest: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(store.join(format!("{orig_id}.manifest.json"))).unwrap(),
-    )
-    .unwrap();
-    let hash = manifest["upserts"][0][2].as_str().unwrap().to_string();
-    let blob = store.join("blobs").join(&hash[..2]).join(&hash);
-    fs::remove_file(&blob).unwrap();
-    fs::write(&blob, "v2-newer\n").unwrap();
     let new_id = "dene-9-9999999999999999999-0";
     fs::copy(
-        store.join(format!("{orig_id}.manifest.json")),
+        store.join(format!("{second_id}.manifest.json")),
         store.join(format!("{new_id}.manifest.json")),
     )
     .unwrap();
     let mut meta: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&orig_sidecar).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(&second_sidecar).unwrap()).unwrap();
+    meta["label"] = serde_json::json!("base");
     meta["created"] = serde_json::json!(9999999999u64);
     fs::write(
         store.join(format!("{new_id}.json")),

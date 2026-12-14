@@ -1756,3 +1756,99 @@ fn mtime_trusted_caches_and_leaves_no_litter() {
     assert!(!crate::diff_engine::mtime_trusted(&file));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn restore_rejects_truncated_blob() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-trunc-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("a.txt"), "aaaaaaaaaa\n").unwrap();
+    fs::write(ws.join("b.txt"), "bbbbbbbbbb\n").unwrap();
+    create_at(&root, &ws, "base", "").unwrap();
+    // Truncate a.txt's blob: its length no longer matches the
+    // manifest, so restore must refuse that entry (not silently
+    // restore short content) while still restoring b.txt.
+    let (id, _) = find_meta(&root, &workspace_key(&ws), "base").unwrap();
+    let manifest = load_manifest(&root, &id).unwrap();
+    let a_hash = manifest
+        .upserts
+        .iter()
+        .find(|e| e.path == "a.txt")
+        .unwrap()
+        .hash
+        .clone();
+    let blob = blob_path(&root, &a_hash);
+    fs::write(&blob, "short").unwrap();
+    fs::write(ws.join("a.txt"), "edited-a\n").unwrap();
+    fs::write(ws.join("b.txt"), "edited-b\n").unwrap();
+    let err = restore_at(&root, &ws, "base", true).err().unwrap();
+    assert!(err.contains("restore incomplete"), "{err}");
+    assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "edited-a\n");
+    assert_eq!(
+        fs::read_to_string(ws.join("b.txt")).unwrap(),
+        "bbbbbbbbbb\n"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn materialize_blob_failure_modes_clean_tmp() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-matfail-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let src = ws.join("f.txt");
+    fs::write(&src, "data").unwrap();
+    let mut shards = HashSet::new();
+    // Missing source: clone fails, None, no tmp left behind.
+    assert_eq!(
+        materialize_blob_with_hash(&root, &ws.join("missing"), "ab", &mut shards),
+        None
+    );
+    // Blob path squatted by a directory: rename fails, None, no tmp.
+    let hash = crate::sha256::hash_file_hex(&src).unwrap();
+    let dst = blob_path(&root, &hash);
+    fs::create_dir_all(&dst).unwrap();
+    assert_eq!(
+        materialize_blob_with_hash(&root, &src, &hash, &mut shards),
+        None
+    );
+    let tmp_leftovers: Vec<String> = fs::read_dir(dst.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".tmp-"))
+        .collect();
+    assert!(tmp_leftovers.is_empty(), "{tmp_leftovers:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn run_delta_capture_many_files_restores_preimages() {
+    let root = std::env::temp_dir().join(format!("dene-ckpt-delta300-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    for i in 0..300 {
+        fs::write(ws.join(format!("f{i:03}.txt")), format!("orig-{i:03}\n")).unwrap();
+    }
+    let report = crate::diff_engine::DiffReport {
+        modified: (0..300)
+            .map(|i| PathBuf::from(format!("f{i:03}.txt")))
+            .collect(),
+        ..Default::default()
+    };
+    create_run_delta_at(&root, &ws, &report, "run-many", "dene-9-300-0").unwrap();
+    for i in 0..300 {
+        fs::write(ws.join(format!("f{i:03}.txt")), format!("edit-{i:03}\n")).unwrap();
+    }
+    restore_core(&root, &ws, "run-many", true).unwrap();
+    for i in [0usize, 42, 299] {
+        assert_eq!(
+            fs::read_to_string(ws.join(format!("f{i:03}.txt"))).unwrap(),
+            format!("orig-{i:03}\n")
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}

@@ -44,9 +44,7 @@ pub(super) fn blob_path(root: &Path, hash: &str) -> PathBuf {
 
 /// Content-address a file into the blob store (CoW clone, never a
 /// byte copy). Returns the SHA-256 identity, None when the file
-/// cannot be read or cloned. Blob names are content hashes, so a
-/// direct clone to the final path is atomic: a concurrent writer
-/// surfaces EEXIST, which simply means the blob already exists.
+/// cannot be read or cloned.
 pub(super) fn materialize_blob(
     root: &Path,
     src: &Path,
@@ -56,8 +54,32 @@ pub(super) fn materialize_blob(
     materialize_blob_with_hash(root, src, &hash, shards)
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// After a failed rename: on Windows a rename onto an existing
+/// file fails, so an identical blob landed by a concurrent writer
+/// still counts as captured (a non-file squatter is refused). On
+/// unix the rename itself replaces atomically, so a failure here
+/// means the capture genuinely failed.
+#[cfg(windows)]
+fn fallback_existing_blob(dst: &Path, hash: &str) -> Option<String> {
+    fs::symlink_metadata(dst)
+        .ok()
+        .filter(|md| md.is_file())
+        .map(|_| hash.to_string())
+}
+
+#[cfg(not(windows))]
+fn fallback_existing_blob(_dst: &Path, _hash: &str) -> Option<String> {
+    None
+}
+
 /// Clone `src` to the blob path for an already-known content hash
 /// (capture probed the hash against the previous manifest entry).
+/// The clone lands on a unique `.tmp-` name in the shard first and
+/// is renamed into place: GC (which ignores `.tmp-` names) can
+/// never delete an in-flight blob, and concurrent writers of the
+/// same content rename identical bytes over each other harmlessly.
 pub(super) fn materialize_blob_with_hash(
     root: &Path,
     src: &Path,
@@ -65,16 +87,20 @@ pub(super) fn materialize_blob_with_hash(
     shards: &mut HashSet<PathBuf>,
 ) -> Option<String> {
     let dst = blob_path(root, hash);
-    ensure_shard(dst.parent()?, shards).ok()?;
-    match crate::backend::clone_one_file(src, &dst) {
+    let shard = dst.parent()?;
+    ensure_shard(shard, shards).ok()?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    let tmp = shard.join(format!(".tmp-{hash}-{}-{seq}", std::process::id()));
+    if crate::backend::clone_one_file(src, &tmp).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
+    match fs::rename(&tmp, &dst) {
         Ok(()) => Some(hash.to_string()),
-        // Content addresses make concurrent writers harmless: the
-        // blob already exists, and any non-file squatter is refused.
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => fs::symlink_metadata(&dst)
-            .ok()
-            .filter(|md| md.is_file())
-            .map(|_| hash.to_string()),
-        Err(_) => None,
+        Err(_) => {
+            let _ = fs::remove_file(&tmp);
+            fallback_existing_blob(&dst, hash)
+        }
     }
 }
 

@@ -2,7 +2,10 @@
 //! budget eviction, and the delta checkpoint retained before a run
 //! applies its changes.
 
-use super::manifest::{Manifest, capture_preimage, path_strings, write_manifest, write_sidecar};
+use super::manifest::{
+    Manifest, capture_entries_parallel, entry_to_manifest, path_strings, preimage_kind,
+    write_manifest, write_sidecar,
+};
 use super::store::{ensure_store, evict_to_budget, gc_throttled};
 use super::*;
 
@@ -180,11 +183,22 @@ pub(super) fn create_run_delta_at(
         ));
     }
     let mut manifest = Manifest::default();
+    // Files capture in parallel (hash+clone); symlinks/fifos are
+    // metadata-only and stay inline. Order inside the manifest is
+    // irrelevant (deltas apply into a map); errors keep the same
+    // "cannot capture {rel}: ..." strings as the serial path.
+    let mut pending: Vec<(PathBuf, crate::diff_engine::EntryKind, Option<String>)> = Vec::new();
     for rel in report.modified.iter().chain(&report.deleted) {
-        manifest
-            .upserts
-            .push(capture_preimage(root, workspace, rel)?);
+        match preimage_kind(workspace, rel)? {
+            kind @ crate::diff_engine::EntryKind::File { .. } => {
+                pending.push((rel.clone(), kind, None));
+            }
+            other => manifest.upserts.push(entry_to_manifest(rel, &other, "")),
+        }
     }
+    manifest
+        .upserts
+        .extend(capture_entries_parallel(root, workspace, pending)?);
     write_manifest(root, id, &manifest)?;
     let meta = Meta {
         label: label.to_string(),

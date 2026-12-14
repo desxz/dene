@@ -628,12 +628,13 @@ pub(super) fn path_strings(paths: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
-/// Capture one pre-run path into the blob store / manifest.
-pub(super) fn capture_preimage(
-    root: &Path,
+/// Stat one pre-run path into its manifest `EntryKind` (no capture,
+/// no hashing): the shared first half of serial and parallel
+/// pre-image capture.
+pub(super) fn preimage_kind(
     workspace: &Path,
     rel: &Path,
-) -> Result<ManifestEntry, String> {
+) -> Result<crate::diff_engine::EntryKind, String> {
     use crate::diff_engine::EntryKind;
     let src = workspace.join(rel);
     let md =
@@ -641,31 +642,13 @@ pub(super) fn capture_preimage(
     if md.file_type().is_symlink() {
         let target =
             fs::read_link(&src).map_err(|e| format!("cannot capture {}: {e}", rel.display()))?;
-        Ok(entry_to_manifest(rel, &EntryKind::Symlink(target), ""))
+        Ok(EntryKind::Symlink(target))
     } else if is_fifo_kind(&md) {
-        Ok(entry_to_manifest(
-            rel,
-            &EntryKind::Fifo {
-                mode: crate::diff_engine::stat_fields(&md).0,
-            },
-            "",
-        ))
+        Ok(EntryKind::Fifo {
+            mode: crate::diff_engine::stat_fields(&md).0,
+        })
     } else {
-        let sf = crate::diff_engine::stat_fields(&md);
-        let hash = materialize_blob(root, &src, &mut HashSet::new())
-            .ok_or_else(|| format!("cannot capture {}: unreadable", rel.display()))?;
-        Ok(entry_to_manifest(
-            rel,
-            &crate::diff_engine::EntryKind::File {
-                len: md.len(),
-                mtime: md.modified().ok(),
-                mode: sf.0,
-                ctime: sf.1,
-                ino: sf.2,
-                dev: sf.3,
-            },
-            &hash,
-        ))
+        Ok(crate::diff_engine::file_entry_of(&md))
     }
 }
 
@@ -794,10 +777,13 @@ fn place_resolved_ready(
     use crate::diff_engine::EntryKind;
     let entry = &files[rel];
     match &entry.entry {
-        EntryKind::File { mode, .. } => {
+        EntryKind::File { len, mode, .. } => {
             let blob = blob_path(root, &entry.hash);
+            // A blob whose length disagrees with the manifest was
+            // truncated or replaced; restoring it would silently
+            // write short content over the workspace file.
             let replaced = fs::symlink_metadata(&blob)
-                .map(|md| md.file_type().is_symlink() || !md.is_file())
+                .map(|md| md.file_type().is_symlink() || !md.is_file() || md.len() != *len)
                 .unwrap_or(true);
             if replaced {
                 return Err(format!(
