@@ -3,7 +3,7 @@
 namespace dene.natives
 
 pub shareable extern service RawSys {
-    fn clonefile(src: std.ffi.CStr, dst: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "clonefile";
+    fn clonefile(src: std.ffi.CStr, dst: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "dene_clonefile";
     fn mkfifo(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
     fn geteuid() -> u32 = "geteuid";
     fn kill(pid: i32, sig: i32) -> i32 = "kill";

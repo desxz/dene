@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "dene.main"
-    ffi: Ffi { symbols: ["clonefile", "mkfifo", "geteuid", "kill", "chmod", "link", "dene_signal_*"] }
+    ffi: Ffi { symbols: ["dene_clonefile", "mkfifo", "geteuid", "kill", "chmod", "link", "dene_signal_*"] }
     deps: [
         Dep { name: "natives", source: .Path { path: "natives" }, allow_ffi: true }
         Dep { name: "yaml", source: .Blood }

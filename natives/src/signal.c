@@ -1,5 +1,10 @@
+#include <errno.h>
 #include <signal.h>
+#include <stdint.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#endif
 
 static volatile sig_atomic_t dene_stop_flag = 0;
 static volatile sig_atomic_t dene_exit_mode = 0;
@@ -33,4 +38,16 @@ int dene_signal_pending(void) {
 
 void dene_signal_clear(void) {
     dene_stop_flag = 0;
+}
+
+int dene_clonefile(const char *src, const char *dst, uint32_t flags) {
+#ifdef __APPLE__
+    return clonefile(src, dst, flags);
+#else
+    (void)src;
+    (void)dst;
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
+#endif
 }
