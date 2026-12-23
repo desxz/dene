@@ -104,6 +104,7 @@ shasum -a 256 -c dene-v0.1.0-aarch64-apple-darwin.tar.gz.sha256
 或使用 Blood 0.0.19 从源码构建（[安装 Blood](https://github.com/anomalyco/blood)）：
 
 ```sh
+blood pkg fetch
 blood build --release -o .build/dene   # 二进制位于 .build/dene
 ```
 
@@ -585,6 +586,7 @@ scoop install dene
 要求：Blood 0.0.19（[安装 Blood](https://github.com/anomalyco/blood)）。
 
 ```sh
+blood pkg fetch
 blood check --all-errors
 blood lint
 BLOOD_NO_VERDICT_CACHE=1 blood test

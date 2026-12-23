@@ -6,6 +6,7 @@ Copy-on-Write snapshots. When working in this repo:
 - Blood toolchain: v0.0.19. Read the Blood docs before changing language-level
   code (`blood-style.md`, `guide/language.md`, `guide/effects.md`,
   `guide/ownership.md`, `guide/concurrency.md`, `guide/testing.md`).
+- First checkout: `blood pkg fetch` (fetches the pinned dependencies).
 - Build: `blood build --release -o .build/dene`.
 - Verify changes with the project gates, in order:
   `blood check --all-errors`, `blood lint`,

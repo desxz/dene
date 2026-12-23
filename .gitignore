@@ -11,3 +11,5 @@ docs/launch.md
 # Blood build cache and local output
 /.blood/
 /.build/
+# Legacy Rust build output
+/target/

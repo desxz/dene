@@ -116,6 +116,7 @@ shasum -a 256 -c dene-v0.1.0-aarch64-apple-darwin.tar.gz.sha256
 Or build from source with Blood 0.0.19 ([install Blood](https://github.com/anomalyco/blood)):
 
 ```sh
+blood pkg fetch
 blood build --release -o .build/dene   # binary at .build/dene
 ```
 
@@ -620,6 +621,7 @@ agents consuming them directly.
 Requirements: Blood 0.0.19 ([install Blood](https://github.com/anomalyco/blood)).
 
 ```sh
+blood pkg fetch
 blood check --all-errors
 blood lint
 BLOOD_NO_VERDICT_CACHE=1 blood test

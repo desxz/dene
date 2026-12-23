@@ -5,11 +5,13 @@ Issues and pull requests are welcome.
 ## Development setup
 
 - Blood **0.0.19** — install from <https://github.com/anomalyco/blood>.
+- Fetch dependencies once per checkout: `blood pkg fetch`
 - Build: `blood build --release -o .build/dene`
 
 ## Gates (must pass before opening a PR)
 
 ```sh
+blood pkg fetch
 blood check --all-errors
 blood lint
 BLOOD_NO_VERDICT_CACHE=1 blood test
