@@ -3,7 +3,6 @@
 [![CI](https://github.com/desxz/dene/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/desxz/dene/actions/workflows/ci.yml)
 [![Release](https://github.com/desxz/dene/actions/workflows/release.yml/badge.svg)](https://github.com/desxz/dene/releases)
 [![Latest release](https://img.shields.io/github/v/release/desxz/dene)](https://github.com/desxz/dene/releases)
-[![Coverage](https://img.shields.io/badge/coverage-100%25-brightgreen)](https://github.com/desxz/dene/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md)
@@ -48,11 +47,9 @@ $ dene undo base --yes
 ✔ dene: workspace restored from checkpoint base
 ```
 
-- **Millisecond snapshots** on CoW filesystems (APFS `clonefile`,
-  Linux reflink/`FICLONE`, rootless OverlayFS), plain-copy fallback
-  everywhere else.
-- **One binary** (Linux can use an optional `fuse-overlayfs` helper),
-  no daemon, no Docker — your host tools run directly.
+- **Fast snapshots** with APFS `clonefile` on macOS, with a plain-copy
+  fallback elsewhere.
+- **One binary**, no daemon, no Docker — your host tools run directly.
 - **Agent-friendly**: one stable JSON contract across all commands
   (see [JSON output](#json-output)), plus one-command agent setup
   (see [Agent integration](#agent-integration)).
@@ -104,7 +101,7 @@ Two recurring pains in local development and AI-assisted coding:
 
 ## Install
 
-Prebuilt binaries for macOS, Linux and Windows are on
+Prebuilt binaries for macOS (Apple Silicon) and Linux are on
 [GitHub Releases](https://github.com/desxz/dene/releases):
 
 ```sh
@@ -114,20 +111,15 @@ sudo cp dene-v0.1.0-aarch64-apple-darwin/dene /usr/local/bin/
 
 # verify the download (Linux: sha256sum -c ...)
 shasum -a 256 -c dene-v0.1.0-aarch64-apple-darwin.tar.gz.sha256
-# Windows: extract dene-v0.1.0-x86_64-pc-windows-msvc.tar.gz and put
-# the folder containing dene.exe on your PATH
 ```
 
-Or build from source:
+Or build from source with Blood 0.0.19 ([install Blood](https://github.com/anomalyco/blood)):
 
 ```sh
-cargo install --git https://github.com/desxz/dene --tag v0.1.0
-# or, from a checkout:
-cargo build --release   # binary at target/release/dene
+blood build --release -o .build/dene   # binary at .build/dene
 ```
 
-Linux binaries are built on Ubuntu 22.04 and need a glibc of that era
-or newer.
+Linux binaries are built on Ubuntu 24.04 LTS and need glibc 2.39 or newer.
 
 Package managers:
 
@@ -502,7 +494,7 @@ still read.
 
 | Variable | Effect |
 |---|---|
-| `DENE_NO_OVERLAY=1` | Linux: skip the OverlayFS attempt (copy instead). `SNAP_NO_OVERLAY` is also honored. |
+| `DENE_NO_OVERLAY=1` | Accepted for compatibility; Linux snapshots currently use the copy fallback. `SNAP_NO_OVERLAY` is also honored. |
 | `DENE_ALLOW_EXTERNAL_SYMLINKS=1` | Keep workspace symlinks that point outside the tree verbatim in sandboxes (see Limitations). |
 | `DENE_QUIET=1` | Suppress dene's own summary lines (used by the agent hooks so only the command's output reaches the agent). |
 | `DENE_NO_HOOK=1` | Hook opt-out: prefix a command with it to leave that command unwrapped, or export it to disable hooks for the whole agent session. |
@@ -525,10 +517,8 @@ still read.
 
 1. **Snapshot.** The workspace is cloned into `$TMPDIR/dene_workspaces`
    (mode 0700): one APFS `clonefile` of the whole tree on macOS
-   (per-entry copy fallback); Linux tries `FICLONE` reflinks,
-   then a rootless `fuse-overlayfs` mount, then a plain copy. Cache
-   dirs (above) are symlinked to the originals instead of cloned; on
-   OverlayFS they are shadowed by a synthetic lower layer of symlinks,
+   (per-entry copy fallback); Linux currently uses the copy fallback.
+   Cache dirs (above) are symlinked to the originals instead of cloned,
    so a multi-GB `target/` is never walked. Sandbox roots are mode
    0700 and always live outside your project.
 2. **Run.** The command executes in the clone with stdio inherited
@@ -551,22 +541,23 @@ still read.
 ## Performance
 
 Measured numbers, method and ceilings live in
-[`docs/performance.md`](docs/performance.md) and are reproducible with
+[`docs/performance.md`](docs/performance.md) and
+[`docs/benchmark.md`](docs/benchmark.md), and are reproducible with
 `scripts/bench.sh` (add `--check` to fail on a regression). On a 10k-file
-tree: `dene run` ~0.2 s, first checkpoint ~0.2 s, warm checkpoint
-~0.05 s, `hammer` ~0.1 s per run.
+tree with Blood 0.0.19: `dene run` ~0.27 s, first checkpoint ~0.54 s,
+warm checkpoint ~0.04 s, `hammer` ~0.11 s per run, and a 300 MB
+same-size edit checkpoint ~0.18 s.
 
 ## Platform support
 
 | Platform | Mechanism | Notes |
 |---|---|---|
-| macOS (APFS) | `clonefile(2)` whole-tree | Primary development platform |
-| Linux — Btrfs / XFS / bcachefs | `FICLONE` reflink per file | No privileges needed |
-| Linux — other filesystems | OverlayFS via `fuse-overlayfs` if installed, else copy fallback | `DENE_NO_OVERLAY=1` forces copy |
+| macOS (APFS) | Whole-tree `clonefile(2)` with copy fallback | Primary development platform |
+| Linux | Plain-copy fallback | `FICLONE` and `fuse-overlayfs` mount are not implemented yet in this Blood port |
 | Elsewhere | Plain copy | Correct, just slower (one warning line) |
-| Windows | Plain copy | Needs `sh` on `PATH` for shell snippets; agent hooks target POSIX shells |
+| Windows | Not supported in this Blood port | Unix hosts only |
 
-Linux prebuilt binaries require glibc ≥ 2.35 (Ubuntu 22.04 era).
+Linux prebuilt binaries require glibc ≥ 2.39 (Ubuntu 24.04 era).
 
 ## Limitations
 
@@ -577,15 +568,12 @@ Linux prebuilt binaries require glibc ≥ 2.35 (Ubuntu 22.04 era).
 - **Special files.** Sockets and device nodes are not cloned or
   applied. Applying a change to one name of a hardlinked file
   replaces that name, breaking the link.
-- **Windows: symlinks and FIFOs are not cloned into sandboxes**,
-  and applying a symlink change reports an error rather than
-  writing it.
 - **Symlinks escaping the workspace are neutralized** in sandboxes
   (replaced by a dangling link, with a warning) so commands cannot
   write outside the tree through them; set
-  `DENE_ALLOW_EXTERNAL_SYMLINKS=1` to keep them verbatim. On Linux,
-  workspaces containing such symlinks skip OverlayFS and use the
-  copying snapshot instead.
+  `DENE_ALLOW_EXTERNAL_SYMLINKS=1` to keep them verbatim.
+- **Linux snapshots currently use the copy fallback.** The `FICLONE`
+  reflink path and `fuse-overlayfs` mount are stubbed in this Blood port.
 - **`dene ci` steps inherit your full shell environment** — don't
   run untrusted workflows with secrets exported (use a scrubbed
   environment such as `env -i PATH=$PATH dene ci ...`).
@@ -599,9 +587,6 @@ Linux prebuilt binaries require glibc ≥ 2.35 (Ubuntu 22.04 era).
 - **Interactive stdin is shared.** A command that reads stdin (e.g.
   `cat`) consumes input meant for the `[y/N/d]` prompt; prefer
   `--apply`/`--discard` in scripts.
-- **Overlay sandboxes run a helper process** (`fuse-overlayfs`) for
-  their lifetime. `--keep-sandbox` leaves the mount active;
-  unmount with `fusermount3 -u <path>`.
 
 ## FAQ
 
@@ -615,9 +600,9 @@ test runners and scripts run natively, with your real caches.
 
 **Why is my snapshot slow with a fallback warning?**
 Your filesystem (or `$TMPDIR`, if it's a different volume) doesn't
-support CoW cloning — `clonefile`/`FICLONE` fail, e.g. with `EXDEV`
-across volumes. Point `TMPDIR` at the same volume as the workspace,
-or use a reflink-capable filesystem.
+support APFS CoW cloning — `clonefile` fails, e.g. with `EXDEV`
+across volumes. Point `TMPDIR` at the same APFS volume as the
+workspace. Linux snapshots currently always use the copy fallback.
 
 **Can coding agents use it?**
 Yes — that's a primary use case: `dene init --claude` (or
@@ -632,33 +617,34 @@ agents consuming them directly.
 
 ## Development
 
-Requirements: Rust 1.88+ (edition 2024).
+Requirements: Blood 0.0.19 ([install Blood](https://github.com/anomalyco/blood)).
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+blood check --all-errors
+blood lint
+BLOOD_NO_VERDICT_CACHE=1 blood test
+blood build --release -o .build/dene
 ```
 
-CI enforces **100% line coverage** on the macOS build (the coverage
-badge above links to that job): the suite must keep every line of the
-host-platform code covered, including error paths — new branches need
-tests. Linux-specific modules are compiled and exercised by the
-Ubuntu job but are outside the 100% gate. CI also runs an MSRV
-(1.88) test job and `cargo deny check` for licenses/advisories.
+CI runs the static check, lint, full test suite and release build on
+macOS and Ubuntu.
 
 Project layout:
 
 ```
+package.blood     root package manifest
+workspace.blood   workspace members (root + natives FFI package)
+natives/          C signal shim + FFI extern services
 src/
-  agent/        dene init + agent hooks (all five agents)
-  backend/      snapshot engines: APFS clonefile, Linux reflink/overlay, copy
-  runner/       run / hammer / ci engines (ci split into parse / condition / engine)
-  diff_engine   tree diffing + atomic apply
-  cache_bypass  shared-cache (symlink) policy + .deneignore handling
-  ui            prompts and summaries
-tests/          integration suites for run / hammer / ci / init
-plugins/        Claude Code marketplace plugin (hook delegate)
+  agent/          dene init + agent hooks (all five agents)
+  backend/        snapshot engines: APFS clonefile, Linux overlay/copy fallback
+  checkpoint/     manifests, packed store, retention and drop logic
+  runner/         run / hammer / ci engines (ci split into parse / condition / engine)
+  diff_engine     tree diffing + atomic apply
+  cache_bypass    shared-cache (symlink) policy + .deneignore handling
+  ui              prompts and summaries
+  *_tests.blood   unit and integration suites (next to the code they cover)
+plugins/          Claude Code marketplace plugin (hook delegate)
 ```
 
 Dogfood it — run dene's own CI workflow inside dene:
@@ -667,16 +653,16 @@ Dogfood it — run dene's own CI workflow inside dene:
 dene ci --discard .github/workflows/ci.yml
 ```
 
-Releases: push a `v*` tag; the release workflow builds macOS/Linux/Windows
-binaries for four targets, checksums them, and publishes a GitHub
-Release with notes.
+Releases: push a `v*` tag; the release workflow builds macOS (Apple
+Silicon) and Linux binaries for three targets, checksums them, and
+publishes a GitHub Release with notes.
 
 ## Contributing
 
 Issues and pull requests are welcome. Before opening a PR:
 
-- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
-  and `cargo test` pass;
+- `blood check --all-errors`, `blood lint` and
+  `BLOOD_NO_VERDICT_CACHE=1 blood test` pass;
 - new behaviour comes with tests (the suite is the spec for the JSON
   envelope and exit codes — breaking changes bump `schema_version`);
 - README examples still work verbatim.

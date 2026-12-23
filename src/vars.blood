@@ -1,0 +1,41 @@
+/// Shareable environment read facade for worker tasks. The host or test
+/// provides `dene.vars.Fixed` with the environment snapshot/content.
+namespace dene.vars
+
+pub shareable service Vars {
+    fn var(name: str) -> Option<str>;
+    fn all() -> Vec<(str, str)>;
+    fn temp_dir() -> str;
+}
+
+pub layer Fixed(move vars: Vec<(str, str)>): Vars {
+    fn var(name: str) -> Option<str> {
+        let out: Option<str> = .None
+        for pair in vars {
+            let (k, v) = pair
+            if k == name {
+                out = .Some(v.clone())
+                break
+            }
+        }
+        out
+    }
+
+    fn all() -> Vec<(str, str)> {
+        let out: Vec<(str, str)> = []
+        for pair in vars { out.push((pair.0.clone(), pair.1.clone())) }
+        out
+    }
+
+    fn temp_dir() -> str {
+        let out: str = "/tmp"
+        for pair in vars {
+            let (k, v) = pair
+            if k == "TMPDIR" && v.len() > 0u64 {
+                out = v.clone()
+                break
+            }
+        }
+        out
+    }
+}

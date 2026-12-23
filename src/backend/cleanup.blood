@@ -1,0 +1,375 @@
+namespace dene.backend
+
+pub fn ensure_private_sandbox_root(root: str) -> () needs { dene.Host } fails { dene.error.Error } {
+    let got: Result<std.sys.Stat, dene.error.Error> = try {
+        .Ok(dene.fs.stat(root.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(st) => {
+            match st.kind {
+                .Symlink => fail dene.error.Error.msg("sandbox root ${root} is a symlink"),
+                .Dir => (),
+                .File | .Other => fail dene.error.Error.msg("sandbox root ${root} is not a directory"),
+            }
+        },
+        .Err(e) => {
+            if dene.error.Error.is_not_found(e) {
+                try { dene.fs.make_dir_all(root.clone())? } catch { er => fail er }
+            } else {
+                fail e
+            }
+        },
+    }
+    let name: Option<str> = dene.paths.file_name(root.clone())
+    if name is .Some(n) {
+        if n == "dene_workspaces" || n == "snap_workspaces" || n == "dene_trash" {
+            try { dene.sys.chmod(root, 0o700u32)? } catch { e => fail e }
+        }
+    }
+    ()
+}
+
+pub fn reap_args(rm_bin: str, dest: str) -> Vec<str> {
+    let script: str = r#""$2" -rf -- "$1" || { chmod -R u+rwX -- "$1" 2>/dev/null; "$2" -rf -- "$1"; }"#
+    ["-c", script, "dene-reap", dest.clone(), rm_bin.clone()]
+}
+
+priv fn shell_command(argv: [str]) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command(argv[0].clone())
+    let i: u64 = 1u64
+    while i < argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+        i += 1u64
+    }
+    cmd
+}
+
+priv fn null_spawn_opts() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+}
+
+pub fn reap_sync(dest: str) needs { dene.Host } {
+    let argv: Vec<str> = ["/bin/sh"]
+    let ra = reap_args("/bin/rm", dest.clone())
+    for a in ra {
+        argv.push(a.clone())
+    }
+    let cmd: std.sys.Command = shell_command(argv)
+    let spawned: Result<(), std.sys.IoError> = try {
+        let child: std.sys.IoChild = std.sys.spawn_io(cmd, null_spawn_opts())?
+        let _out: std.sys.Output = child.close()?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match spawned {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+pub fn sweep_stale_trash(trash: str, rm_bin: str) needs { dene.Host } {
+    let listed: Result<Vec<std.sys.DirEntry>, dene.error.Error> = try {
+        .Ok(dene.fs.list(trash.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match listed {
+        .Err(_) => (),
+        .Ok(entries) => {
+            let now: i64 = std.sys.Clock.wall().ns
+            for entry in entries {
+                let path: str = dene.paths.join(trash, entry.name.clone())
+                let st: Result<std.sys.Stat, dene.error.Error> = try {
+                    .Ok(dene.fs.stat(path.clone())?)
+                } catch {
+                    e => .Err(e),
+                }
+                match st {
+                    .Ok(v) => {
+                        let age: i64 = now - v.modified.ns
+                        if age > 3600_000_000_000i64 {
+                            let argv: Vec<str> = ["/bin/sh"]
+                            for a in reap_args(rm_bin, path.clone()) {
+                                argv.push(a.clone())
+                            }
+                            spawn_shell_detached(argv)
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            }
+        },
+    }
+}
+
+priv fn spawn_shell_detached(argv: [str]) needs { dene.Host } {
+    let cmd: std.sys.Command = shell_command(argv)
+    let child: Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(cmd, null_spawn_opts())?)
+    } catch {
+        e => .Err(e),
+    }
+    match child {
+        .Ok(c) => detach_child(c),
+        .Err(_) => (),
+    }
+}
+
+priv fn detach_child(move c: std.sys.IoChild) needs { dene.Host } {
+    match c.detach() {
+        .Ok(_) => (),
+        .Err(err) => {
+            match err {
+                std.sys.IoDetachError { child, error: _ } => child.abort(),
+            }
+        },
+    }
+}
+
+pub fn detach_cleanup_with(path: str, trash: str, rm_bin: str) -> bool needs { dene.Host } {
+    let got: Result<std.sys.Stat, dene.error.Error> = try {
+        .Ok(dene.fs.stat(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(st) => {
+            if st.kind is .Symlink || !(st.kind is .Dir) {
+                return false
+            }
+        },
+        .Err(_) => return false,
+    }
+    let rooted: Result<(), dene.error.Error> = try {
+        ensure_private_sandbox_root(trash.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match rooted {
+        .Err(_) => return false,
+        .Ok(_) => (),
+    }
+    sweep_stale_trash(trash.clone(), rm_bin.clone())
+    let name: str = match dene.paths.file_name(path.clone()) {
+        .Some(n) => n,
+        .None => "sandbox",
+    }
+    let dest: str = dene.paths.join(trash.clone(), name)
+    let renamed: Result<(), dene.error.Error> = try {
+        dene.fs.rename(path.clone(), dest.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match renamed {
+        .Err(_) => return false,
+        .Ok(_) => (),
+    }
+    if !dene.fs.exists(rm_bin.clone()) {
+        remove_tree_fast(dest)
+        return true
+    }
+    let argv: Vec<str> = ["/bin/sh"]
+    for a in reap_args(rm_bin.clone(), dest.clone()) {
+        argv.push(a.clone())
+    }
+    spawn_shell_detached(argv)
+    true
+}
+
+pub fn detach_cleanup(path: str) -> bool needs { dene.Host } {
+    let trash: str = dene.paths.join(dene.fs.temp_dir(), "dene_trash")
+    detach_cleanup_with(path, trash, "/bin/rm")
+}
+
+pub fn remove_tree_fast(path: str) needs { dene.Host } {
+    let got: Result<std.sys.Stat, dene.error.Error> = try {
+        .Ok(dene.fs.stat(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(st) => {
+            if st.kind is .Dir {
+                remove_dir_fast(path.clone())
+                if dene.fs.exists(path.clone()) {
+                    reap_sync(path)
+                }
+            } else {
+                dene.fs.remove_quiet(path)
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+priv fn collect_delete_entries(dir: str, mut files: Vec<str>, mut dirs: Vec<str>) needs { dene.Host } {
+    dirs.push(dir.clone())
+    let listed: Result<Vec<std.sys.DirEntry>, dene.error.Error> = try {
+        .Ok(dene.fs.list(dir.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match listed {
+        .Err(_) => (),
+        .Ok(entries) => {
+            for entry in entries {
+                let full: str = dene.paths.join(dir, entry.name.clone())
+                if entry.kind is .Dir {
+                    collect_delete_entries(full, mut files, mut dirs)
+                } else {
+                    files.push(full)
+                }
+            }
+        },
+    }
+}
+
+pub fn remove_dir_fast(path: str) needs { dene.Host } {
+    let files: Vec<str> = []
+    let dirs: Vec<str> = []
+    collect_delete_entries(path, mut files, mut dirs)
+    for f in files {
+        dene.fs.remove_quiet(f)
+    }
+    dirs.sort_by { a, b => dene.paths.component_count(b).cmp(dene.paths.component_count(a)) }
+    for d in dirs {
+        dene.fs.remove_quiet(d)
+    }
+}
+
+pub fn remove_special_files(root: str) needs { dene.Host } {
+    let listed: Result<Vec<std.sys.DirEntry>, dene.error.Error> = try {
+        .Ok(dene.fs.list(root.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match listed {
+        .Err(_) => (),
+        .Ok(entries) => {
+            for entry in entries {
+                let full: str = dene.paths.join(root, entry.name.clone())
+                if entry.kind is .Dir {
+                    remove_special_files(full)
+                    continue
+                }
+                let st: Result<std.sys.Stat, dene.error.Error> = try {
+                    .Ok(dene.fs.stat(full.clone())?)
+                } catch {
+                    e => .Err(e),
+                }
+                match st {
+                    .Ok(v) => {
+                        let fmt: u32 = v.mode.to_u32() & 0o170000u32
+                        if fmt == 0o140000u32 || fmt == 0o060000u32 || fmt == 0o020000u32 {
+                            dene.fs.remove_quiet(full)
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            }
+        },
+    }
+}
+
+pub fn relink_hardlink_groups(root: str, groups: Vec<Vec<str>>) -> bool needs { dene.Host } {
+    for group in groups {
+        if group.len() == 0u64 {
+            continue
+        }
+        let anchor: str = dene.paths.join(root, group[0].clone())
+        let i: u64 = 1u64
+        while i < group.len() {
+            let dst: str = dene.paths.join(root, group[i].clone())
+            let removed: Result<(), dene.error.Error> = try {
+                dene.fs.remove(dst.clone())?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            match removed {
+                .Err(e) => {
+                    if !dene.error.Error.is_not_found(e) {
+                        return false
+                    }
+                },
+                .Ok(_) => (),
+            }
+            let linked: Result<(), dene.error.Error> = try {
+                dene.sys.link(anchor, dst.clone())?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            match linked {
+                .Err(_) => return false,
+                .Ok(_) => (),
+            }
+            i += 1u64
+        }
+    }
+    true
+}
+
+pub fn reset_worker(base: SnapshotHandle, worker: SnapshotHandle, excludes: [str]) -> bool needs { dene.Host } {
+    let intact: bool = try {
+        worker.verify_intact()?
+        true
+    } catch {
+        dene.error.Error.Io { .. } => false,
+        dene.error.Error.Msg { .. } => false,
+    }
+    if !intact {
+        return false
+    }
+    let index: Option<dene.diff_engine.Collected> = base.base_index()
+    match index {
+        .None => return false,
+        .Some(ind) => {
+            let report: dene.diff_engine.DiffReport = dene.diff_engine.compute_diff_indexed(
+                ind.clone(), base.path(), worker.path(), excludes,
+            )
+            let reset = dene.diff_engine.DiffReport {
+                incomplete: report.incomplete,
+                added: report.deleted,
+                modified: report.modified,
+                deleted: report.added,
+                added_dirs: report.deleted_dirs,
+                deleted_dirs: report.added_dirs,
+            }
+            let failures: Vec<(str, str)> = dene.diff_engine.apply_diff(base.path(), worker.path(), reset)
+            if failures.len() != 0u64 {
+                return false
+            }
+            remove_special_files(worker.path())
+            relink_hardlink_groups(worker.path(), base.hardlink_groups())
+        },
+    }
+}
+
+pub fn remove_tree_if_real_dir(path: str) needs { dene.Host } {
+    let got: Result<std.sys.Stat, dene.error.Error> = try {
+        .Ok(dene.fs.stat(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(st) => {
+            if st.kind is .Dir {
+                remove_tree_fast(path)
+            }
+        },
+        .Err(_) => (),
+    }
+}

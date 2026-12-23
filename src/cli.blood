@@ -1,0 +1,369 @@
+/// Command-line argument types and a hand-written parser that mirrors the
+/// original clap surface (subcommands, flags, `--` trailing commands).
+namespace dene.cli
+
+pub struct Usage {
+    pub message: str,
+}
+
+pub struct RunArgs {
+    pub apply: bool = false,
+    pub discard: bool = false,
+    pub no_cache_bypass: bool = false,
+    pub keep_sandbox: bool = false,
+    pub timeout: Option<u64> = .None,
+    pub json: bool = false,
+    pub no_network: bool = false,
+    pub no_retain: bool = false,
+    pub command: Vec<str>,
+}
+
+pub struct HammerArgs {
+    pub runs: u64 = 20u64,
+    pub jobs: Option<u64> = .None,
+    pub fail_fast: bool = false,
+    pub no_cache_bypass: bool = false,
+    pub timeout: Option<u64> = .None,
+    pub no_network: bool = false,
+    pub json: bool = false,
+    pub command: Vec<str>,
+}
+
+pub struct CiArgs {
+    pub workflow: str = "",
+    pub job: Option<str> = .None,
+    pub step: bool = false,
+    pub discard: bool = false,
+    pub no_cache_bypass: bool = false,
+    pub timeout: Option<u64> = .None,
+    pub no_network: bool = false,
+    pub json: bool = false,
+}
+
+@derive(Copy)
+pub struct InitArgs {
+    pub claude: bool = false,
+    pub codex: bool = false,
+    pub copilot: bool = false,
+    pub cursor: bool = false,
+    pub opencode: bool = false,
+    pub global: bool = false,
+    pub hook: bool = false,
+    pub uninstall: bool = false,
+    pub show: bool = false,
+}
+
+pub struct HookArgs {
+    pub agent: str = "",
+    pub command: Vec<str>,
+}
+
+@derive(Eq)
+pub enum CheckpointCommands {
+    Create { label: Option<str> },
+    List,
+    Restore { label: str, yes: bool },
+    Drop { label: str },
+    Status { label: Option<str> },
+}
+
+pub struct CheckpointArgs {
+    pub command: CheckpointCommands,
+}
+
+pub struct UndoArgs {
+    pub label: Option<str> = .None,
+    pub yes: bool = false,
+}
+
+pub enum Command {
+    Run(RunArgs),
+    Hammer(HammerArgs),
+    Ci(CiArgs),
+    Init(InitArgs),
+    Hook(HookArgs),
+    Checkpoint(CheckpointArgs),
+    Undo(UndoArgs),
+    Mcp,
+    Help,
+    Version,
+}
+
+priv fn usage(message: str) -> Usage {
+    Usage { message: message.clone() }
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn split_long(token: str, name: str) -> Option<str> {
+    let prefix: str = "${name}="
+    if token.starts_with(prefix) {
+        .Some(token[prefix.len()..].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn parse(args: [str]) -> Command fails { Usage } {
+    if args.len() == 0u64 {
+        fail usage("dene: missing subcommand")
+    }
+    let head: str = args[0].clone()
+    if head == "--help" || head == "-h" || head == "help" {
+        return .Help
+    }
+    if head == "--version" || head == "-V" {
+        return .Version
+    }
+    let rest: Vec<str> = []
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+    if head == "run" { return .Run(parse_run(rest)?) }
+    if head == "hammer" { return .Hammer(parse_hammer(rest)?) }
+    if head == "ci" { return .Ci(parse_ci(rest)?) }
+    if head == "init" { return .Init(parse_init(rest)?) }
+    if head == "hook" { return .Hook(parse_hook(rest)?) }
+    if head == "checkpoint" { return .Checkpoint(parse_checkpoint(rest)?) }
+    if head == "undo" { return .Undo(parse_undo(rest)?) }
+    if head == "mcp" { return .Mcp }
+    fail usage("dene: unrecognized subcommand '${head}'")
+}
+
+priv fn parse_run(args: Vec<str>) -> RunArgs fails { Usage } {
+    let out: RunArgs = RunArgs { command: [] }
+    let i: u64 = 0u64
+    let in_command: bool = false
+    while i < args.len() {
+        let tok: str = args[i].clone()
+        if in_command {
+            out.command.push(tok.clone())
+            i += 1u64
+            continue
+        }
+        if tok == "--" {
+            in_command = true
+            i += 1u64
+            continue
+        }
+        if tok == "-y" || tok == "--apply" { out.apply = true; i += 1u64; continue }
+        if tok == "--discard" { out.discard = true; i += 1u64; continue }
+        if tok == "--no-cache-bypass" { out.no_cache_bypass = true; i += 1u64; continue }
+        if tok == "--keep-sandbox" { out.keep_sandbox = true; i += 1u64; continue }
+        if tok == "--json" { out.json = true; i += 1u64; continue }
+        if tok == "--no-network" { out.no_network = true; i += 1u64; continue }
+        if tok == "--no-retain" { out.no_retain = true; i += 1u64; continue }
+        if tok == "--timeout" {
+            i += 1u64
+            if i >= args.len() { fail usage("dene: --timeout needs a value") }
+            match parse_u64_opt(args[i].clone()) {
+                .Some(v) => if v == 0u64 { fail usage("dene: timeout must be at least 1") } else { out.timeout = .Some(v) },
+                .None => fail usage("dene: invalid value for --timeout"),
+            }
+            i += 1u64
+            continue
+        }
+        match split_long(tok.clone(), "--timeout") {
+            .Some(v) => {
+                match parse_u64_opt(v) {
+                    .Some(n) => if n == 0u64 { fail usage("dene: timeout must be at least 1") } else { out.timeout = .Some(n) },
+                    .None => fail usage("dene: invalid value for --timeout"),
+                }
+                i += 1u64
+                continue
+            },
+            .None => (),
+        }
+        if tok.starts_with("-") && tok != "-" {
+            fail usage("dene: unexpected argument '${tok}'")
+        }
+        in_command = true
+    }
+    if out.command.len() == 0u64 {
+        fail usage("dene: run requires a command")
+    }
+    out
+}
+
+priv fn parse_hammer(args: Vec<str>) -> HammerArgs fails { Usage } {
+    let out: HammerArgs = HammerArgs { command: [] }
+    let i: u64 = 0u64
+    let in_command: bool = false
+    while i < args.len() {
+        let tok: str = args[i].clone()
+        if in_command {
+            out.command.push(tok.clone())
+            i += 1u64
+            continue
+        }
+        if tok == "--" { in_command = true; i += 1u64; continue }
+        if tok == "-n" || tok == "--runs" {
+            i += 1u64
+            if i >= args.len() { fail usage("dene: --runs needs a value") }
+            match parse_u64_opt(args[i].clone()) {
+                .Some(v) => out.runs = v,
+                .None => fail usage("dene: invalid value for --runs"),
+            }
+            i += 1u64
+            continue
+        }
+        if tok == "-j" || tok == "--jobs" {
+            i += 1u64
+            if i >= args.len() { fail usage("dene: --jobs needs a value") }
+            match parse_u64_opt(args[i].clone()) {
+                .Some(v) => out.jobs = .Some(v),
+                .None => fail usage("dene: invalid value for --jobs"),
+            }
+            i += 1u64
+            continue
+        }
+        if tok == "--fail-fast" { out.fail_fast = true; i += 1u64; continue }
+        if tok == "--no-cache-bypass" { out.no_cache_bypass = true; i += 1u64; continue }
+        if tok == "--no-network" { out.no_network = true; i += 1u64; continue }
+        if tok == "--json" { out.json = true; i += 1u64; continue }
+        if tok == "--timeout" {
+            i += 1u64
+            if i >= args.len() { fail usage("dene: --timeout needs a value") }
+            match parse_u64_opt(args[i].clone()) {
+                .Some(v) => if v == 0u64 { fail usage("dene: timeout must be at least 1") } else { out.timeout = .Some(v) },
+                .None => fail usage("dene: invalid value for --timeout"),
+            }
+            i += 1u64
+            continue
+        }
+        if tok.starts_with("-") && tok != "-" {
+            fail usage("dene: unexpected argument '${tok}'")
+        }
+        in_command = true
+    }
+    if out.command.len() == 0u64 {
+        fail usage("dene: hammer requires a command")
+    }
+    out
+}
+
+priv fn parse_ci(args: Vec<str>) -> CiArgs fails { Usage } {
+    let out: CiArgs = CiArgs {}
+    let i: u64 = 0u64
+    let seen_workflow: bool = false
+    while i < args.len() {
+        let tok: str = args[i].clone()
+        if tok == "--job" {
+            i += 1u64
+            if i >= args.len() { fail usage("dene: --job needs a value") }
+            out.job = .Some(args[i].clone())
+            i += 1u64
+            continue
+        }
+        if tok == "--step" { out.step = true; i += 1u64; continue }
+        if tok == "--discard" { out.discard = true; i += 1u64; continue }
+        if tok == "--no-cache-bypass" { out.no_cache_bypass = true; i += 1u64; continue }
+        if tok == "--no-network" { out.no_network = true; i += 1u64; continue }
+        if tok == "--json" { out.json = true; i += 1u64; continue }
+        if tok == "--timeout" {
+            i += 1u64
+            if i >= args.len() { fail usage("dene: --timeout needs a value") }
+            match parse_u64_opt(args[i].clone()) {
+                .Some(v) => if v == 0u64 { fail usage("dene: timeout must be at least 1") } else { out.timeout = .Some(v) },
+                .None => fail usage("dene: invalid value for --timeout"),
+            }
+            i += 1u64
+            continue
+        }
+        if tok.starts_with("-") && tok != "-" {
+            fail usage("dene: unexpected argument '${tok}'")
+        }
+        if seen_workflow {
+            fail usage("dene: ci takes one workflow path")
+        }
+        out.workflow = tok.clone()
+        seen_workflow = true
+        i += 1u64
+    }
+    if !seen_workflow {
+        fail usage("dene: ci requires a workflow path")
+    }
+    out
+}
+
+priv fn parse_init(args: Vec<str>) -> InitArgs fails { Usage } {
+    let out: InitArgs = InitArgs {}
+    for tok in args {
+        if tok == "--claude" { out.claude = true }
+        else if tok == "--codex" { out.codex = true }
+        else if tok == "--copilot" { out.copilot = true }
+        else if tok == "--cursor" { out.cursor = true }
+        else if tok == "--opencode" { out.opencode = true }
+        else if tok == "-g" || tok == "--global" { out.global = true }
+        else if tok == "--hook" { out.hook = true }
+        else if tok == "--uninstall" { out.uninstall = true }
+        else if tok == "--show" { out.show = true }
+        else { fail usage("dene: unexpected argument '${tok}'") }
+    }
+    out
+}
+
+priv fn parse_hook(args: Vec<str>) -> HookArgs fails { Usage } {
+    if args.len() == 0u64 {
+        fail usage("dene: hook requires an agent name")
+    }
+    let out: HookArgs = HookArgs { agent: args[0].clone(), command: [] }
+    for i in 1..args.len() {
+        out.command.push(args[i].clone())
+    }
+    out
+}
+
+priv fn parse_checkpoint(args: Vec<str>) -> CheckpointArgs fails { Usage } {
+    if args.len() == 0u64 {
+        fail usage("dene: checkpoint requires a subcommand")
+    }
+    let sub: str = args[0].clone()
+    if sub == "create" {
+        let label: Option<str> = if args.len() > 1u64 { .Some(args[1].clone()) } else { .None }
+        return CheckpointArgs { command: CheckpointCommands.Create { label } }
+    }
+    if sub == "list" {
+        return CheckpointArgs { command: CheckpointCommands.List }
+    }
+    if sub == "restore" {
+        let label: str = ""
+        let yes: bool = false
+        let got_label: bool = false
+        for i in 1..args.len() {
+            let tok: str = args[i].clone()
+            if tok == "-y" || tok == "--yes" { yes = true }
+            else if !got_label { label = tok.clone(); got_label = true }
+            else { fail usage("dene: unexpected argument '${tok}'") }
+        }
+        if !got_label { fail usage("dene: restore requires a label") }
+        return CheckpointArgs { command: CheckpointCommands.Restore { label, yes } }
+    }
+    if sub == "drop" {
+        if args.len() != 2u64 { fail usage("dene: drop requires a label") }
+        return CheckpointArgs { command: CheckpointCommands.Drop { label: args[1].clone() } }
+    }
+    if sub == "status" {
+        let label: Option<str> = if args.len() > 1u64 { .Some(args[1].clone()) } else { .None }
+        return CheckpointArgs { command: CheckpointCommands.Status { label } }
+    }
+    fail usage("dene: unknown checkpoint subcommand '${sub}'")
+}
+
+priv fn parse_undo(args: Vec<str>) -> UndoArgs fails { Usage } {
+    let out: UndoArgs = UndoArgs {}
+    let got_label: bool = false
+    for tok in args {
+        if tok == "-y" || tok == "--yes" { out.yes = true }
+        else if !got_label { out.label = .Some(tok.clone()); got_label = true }
+        else { fail usage("dene: unexpected argument '${tok}'") }
+    }
+    out
+}

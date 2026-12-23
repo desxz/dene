@@ -3,7 +3,6 @@
 [![CI](https://github.com/desxz/dene/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/desxz/dene/actions/workflows/ci.yml)
 [![Release](https://github.com/desxz/dene/actions/workflows/release.yml/badge.svg)](https://github.com/desxz/dene/releases)
 [![Latest release](https://img.shields.io/github/v/release/desxz/dene)](https://github.com/desxz/dene/releases)
-[![Coverage](https://img.shields.io/badge/coverage-100%25-brightgreen)](https://github.com/desxz/dene/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
@@ -46,8 +45,8 @@ $ dene undo base --yes
 ✔ dene: workspace restored from checkpoint base
 ```
 
-- **毫秒级快照**：在支持 CoW 的文件系统上（APFS `clonefile`、Linux reflink/`FICLONE`、无 root 的 OverlayFS），其他文件系统则回退到普通复制。
-- **单个二进制**（Linux 上可选使用 `fuse-overlayfs` 辅助进程），无守护进程、无 Docker——你的主机工具直接运行。
+- **快速快照**：macOS 上使用 APFS `clonefile`，其他环境回退到普通复制。
+- **单个二进制**，无守护进程、无 Docker——你的主机工具直接运行。
 - **对 agent 友好**：所有命令共用一份稳定的 JSON 契约（见[JSON 输出](#json-输出)），并提供一键 agent 安装（见 [Agent 集成](#agent-集成)）。
 - **缓存感知**：`target/`、`node_modules/`、`.venv/` 等通过符号链接共享而非克隆，即使构建目录有数 GB，快照依然很快。
 
@@ -90,7 +89,7 @@ $ dene undo base --yes
 
 ## 安装
 
-macOS、Linux 与 Windows 的预编译二进制发布在
+macOS（Apple Silicon）与 Linux 的预编译二进制发布在
 [GitHub Releases](https://github.com/desxz/dene/releases)：
 
 ```sh
@@ -100,21 +99,18 @@ sudo cp dene-v0.1.0-aarch64-apple-darwin/dene /usr/local/bin/
 
 # 校验下载完整性（Linux：sha256sum -c ...）
 shasum -a 256 -c dene-v0.1.0-aarch64-apple-darwin.tar.gz.sha256
-# Windows：解压 dene-v0.1.0-x86_64-pc-windows-msvc.tar.gz，把含 dene.exe 的目录加入 PATH
 ```
 
-或从源码构建：
+或使用 Blood 0.0.19 从源码构建（[安装 Blood](https://github.com/anomalyco/blood)）：
 
 ```sh
-cargo install --git https://github.com/desxz/dene --tag v0.1.0
-# 或者，在检出目录中：
-cargo build --release   # 二进制位于 target/release/dene
+blood build --release -o .build/dene   # 二进制位于 .build/dene
 ```
 
 在用 AI 编程 agent？安装后运行 `dene init --claude`（或 `--opencode`）
 接入，见 [Agent 集成](#agent-集成)。
 
-Linux 二进制在 Ubuntu 22.04 上构建，需要该时期或更新的 glibc。
+Linux 二进制在 Ubuntu 24.04 LTS 上构建，需要 glibc 2.39 或更新版本。
 
 ## 快速上手
 
@@ -426,7 +422,7 @@ build
 
 | 变量 | 作用 |
 |---|---|
-| `DENE_NO_OVERLAY=1` | Linux：跳过 OverlayFS 尝试（改为复制）。`SNAP_NO_OVERLAY` 同样有效。 |
+| `DENE_NO_OVERLAY=1` | 兼容性保留；当前 Linux 快照始终使用复制回退。`SNAP_NO_OVERLAY` 同样有效。 |
 | `DENE_ALLOW_EXTERNAL_SYMLINKS=1` | 在沙盒里原样保留指向工作区外的符号链接（见限制）。 |
 | `DENE_QUIET=1` | 抑制 dene 自身的摘要输出（agent 钩子使用，让 agent 只看到命令本身的输出）。 |
 | `DENE_NO_HOOK=1` | 钩子退出：命令前缀加上它便不包装该命令；导出它则为整个 agent 会话禁用钩子。 |
@@ -491,11 +487,10 @@ OpenCode 2.x（`setup` + `execute.before`）与 1.x
 ```
 
 1. **快照。** 工作区被克隆到 `$TMPDIR/dene_workspaces`
-   （模式 0700）：macOS 上整树 APFS `clonefile`（失败时逐项复制回退）；Linux 依次尝试
-   `FICLONE` reflink、无 root 的 `fuse-overlayfs` 挂载、普通复制。
-   缓存目录（见上）以符号链接指向原件而非克隆；OverlayFS 上则由
-   一层符号链接的合成下层来遮蔽，因此数 GB 的 `target/` 从不被遍历。
-   沙盒根目录模式为 0700，且始终位于你的项目之外。
+   （模式 0700）：macOS 上整树 APFS `clonefile`（失败时逐项复制回退）；
+   Linux 当前使用复制回退。缓存目录（见上）以符号链接指向原件而非克隆，
+   因此数 GB 的 `target/` 从不被遍历。沙盒根目录模式为 0700，
+   且始终位于你的项目之外。
 2. **运行。** 命令在克隆体中执行，stdio 继承（交互式工具可用）。
    `hammer` 从一个干净基础快照为每个 worker 播种，并在运行之间就地
    重置；`ci` 在步骤之间保留检查点快照。
@@ -505,28 +500,29 @@ OpenCode 2.x（`setup` + `execute.before`）与 1.x
    部分应用绝不宣称成功。
 4. **清理。** 完成的沙盒会被重命名到 `$TMPDIR/dene_trash`，由后台
    `rm -rf` 回收，因此清理（10k 文件约 200ms 的纯 APFS unlink 成本）
-   不再阻塞命令（Windows 使用分离的 `rmdir`）；SIGKILL 留下的残留会在一小时后清扫。OverlayFS 挂载
-   会先卸载。`hammer` 每个线程复用一个 worker 沙盒，并在运行之间就地
+   不再阻塞命令；SIGKILL 留下的残留会在一小时后清扫。
+   `hammer` 每个线程复用一个 worker 沙盒，并在运行之间就地
    重置（diff + 重连硬链接 + 清扫 socket），而不是重新克隆。
 
 ## 性能
 
-测量方法、数字与回归门槛见 [`docs/performance.md`](docs/performance.md)
-（英文），可用 `scripts/bench.sh` 复现；`--check` 会在超过门槛时失败。
-10k 文件规模下：`dene run` 约 0.28 秒，首个检查点约 1.1 秒，增量检查点
-约 0.05 秒，`hammer` 每次约 0.1 秒。
+测量方法、数字与回归门槛见 [`docs/performance.md`](docs/performance.md) 与
+[`docs/benchmark.md`](docs/benchmark.md)（英文），可用 `scripts/bench.sh`
+复现；`--check` 会在超过门槛时失败。
+10k 文件规模下（Blood 0.0.19）：`dene run` 约 0.27 秒，首个检查点约 0.54 秒，
+增量检查点约 0.04 秒，`hammer` 每次约 0.11 秒，300 MB 同尺寸编辑检查点
+约 0.18 秒。
 
 ## 平台支持
 
 | 平台 | 机制 | 说明 |
 |---|---|---|
-| macOS (APFS) | 整树 `clonefile(2)` | 主要开发平台 |
-| Linux — Btrfs / XFS / bcachefs | 逐文件 `FICLONE` reflink | 无需特权 |
-| Linux — 其他文件系统 | 装有 `fuse-overlayfs` 时用 OverlayFS，否则复制回退 | `DENE_NO_OVERLAY=1` 强制复制 |
+| macOS (APFS) | 整树 `clonefile(2)`，失败回退复制 | 主要开发平台 |
+| Linux | 复制回退 | 当前 Blood 移植尚未实现 FICLONE 与 fuse-overlayfs 挂载 |
 | 其他 | 普通复制 | 正确，只是慢（有一行警告） |
-| Windows | 普通复制 | shell 片段需要 `PATH` 上有 `sh`；agent 钩子面向 POSIX shell |
+| Windows | 当前 Blood 移植不支持 | 仅支持 Unix 主机 |
 
-Linux 预编译二进制需 glibc ≥ 2.35（Ubuntu 22.04 时代）。
+Linux 预编译二进制需 glibc ≥ 2.39（Ubuntu 24.04 时代）。
 
 包管理器：
 
@@ -546,7 +542,8 @@ scoop install dene
   名的变更会替换该名称、断开链接。
 - **指向工作区外的符号链接会被中和**：在沙盒中替换为悬空链接（并给出警告），
   这样命令无法经它写到树外；设 `DENE_ALLOW_EXTERNAL_SYMLINKS=1` 可原样保留。
-  Linux 上，含此类符号链接的工作区会跳过 OverlayFS、改用复制快照。
+- **Linux 快照当前使用复制回退。** 当前 Blood 移植尚未实现 `FICLONE` reflink
+  与 `fuse-overlayfs` 挂载。
 - **`dene ci` 步骤继承你完整的 shell 环境**——不要在导出了密钥的环境里
   运行不可信的工作流（请用净化环境，如 `env -i PATH=$PATH dene ci ...`）。
   解析到沙盒外的 `working-directory:` 会被拒绝，超过 1 MiB 的工作流
@@ -557,8 +554,6 @@ scoop install dene
   会改动真实缓存（这正是目的）——要完全隔离请用 `--no-cache-bypass`。
 - **交互式 stdin 是共享的。** 读取 stdin 的命令（如 `cat`）会吃掉本该给
   `[y/N/d]` 提示的输入；脚本里请用 `--apply`/`--discard`。
-- **OverlayFS 沙盒会运行一个辅助进程**（`fuse-overlayfs`）直到结束。
-  `--keep-sandbox` 会让挂载保持活动；用 `fusermount3 -u <path>` 卸载。
 
 ## 常见问题
 
@@ -571,9 +566,9 @@ scoop install dene
 原生运行，使用你真实的缓存。
 
 **为什么快照慢还带回退警告？**
-你的文件系统（或作为另一卷的 `$TMPDIR`）不支持 CoW 克隆——
-`clonefile`/`FICLONE` 会失败，例如跨卷时的 `EXDEV`。
-把 `TMPDIR` 指向与工作区同一卷，或使用支持 reflink 的文件系统。
+你的文件系统（或作为另一卷的 `$TMPDIR`）不支持 APFS CoW 克隆——
+`clonefile` 会失败，例如跨卷时的 `EXDEV`。
+把 `TMPDIR` 指向与工作区同一 APFS 卷即可。当前 Linux 快照始终使用复制回退。
 
 **编程 agent 能用吗？**
 可以——这是主要用例：`dene init --claude`（或 `--codex`、`--copilot`、
@@ -587,31 +582,33 @@ scoop install dene
 
 ## 开发
 
-要求：Rust 1.88+（edition 2024）。
+要求：Blood 0.0.19（[安装 Blood](https://github.com/anomalyco/blood)）。
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+blood check --all-errors
+blood lint
+BLOOD_NO_VERDICT_CACHE=1 blood test
+blood build --release -o .build/dene
 ```
 
-CI 在 macOS 构建上强制执行 **100% 行覆盖率**（上方覆盖率徽章链接到该 job）：
-测试套件必须覆盖主机平台代码的每一行，包括错误路径——新分支需要新测试。
-Linux 专属模块在 Ubuntu job 中被编译和行使，但不在 100% 门槛内。
-CI 还运行 MSRV（1.88）测试 job 与 `cargo deny check`（许可证/公告）。
+CI 在 macOS 和 Ubuntu 上运行静态检查、lint、完整测试套件和发布构建。
 
 项目布局：
 
 ```
+package.blood     根包清单
+workspace.blood   工作区成员（根包 + natives FFI 包）
+natives/          C 信号 shim + FFI extern 服务
 src/
-  agent/        dene init + agent hooks (all five agents)
-  backend/      snapshot engines: APFS clonefile, Linux reflink/overlay, copy
-  runner/       run / hammer / ci engines (ci split into parse / condition / engine)
-  diff_engine   tree diffing + atomic apply
-  cache_bypass  shared-cache (symlink) policy + .deneignore handling
-  ui            prompts and summaries
-tests/          integration suites for run / hammer / ci / init
-plugins/        Claude Code marketplace plugin (hook delegate)
+  agent/          dene init + agent hooks (all five agents)
+  backend/        snapshot engines: APFS clonefile, Linux overlay/copy fallback
+  checkpoint/     manifests, packed store, retention and drop logic
+  runner/         run / hammer / ci engines (ci split into parse / condition / engine)
+  diff_engine     tree diffing + atomic apply
+  cache_bypass    shared-cache (symlink) policy + .deneignore handling
+  ui              prompts and summaries
+  *_tests.blood   unit and integration suites (next to the code they cover)
+plugins/          Claude Code marketplace plugin (hook delegate)
 ```
 
 自我 dogfood——在 dene 内部运行 dene 自己的 CI 工作流：
@@ -620,15 +617,15 @@ plugins/        Claude Code marketplace plugin (hook delegate)
 dene ci --discard .github/workflows/ci.yml
 ```
 
-发布：推送 `v*` 标签即可；release 工作流会为四个目标构建、
+发布：推送 `v*` 标签即可；release 工作流会为 macOS（Apple Silicon）与 Linux 的三个目标构建、
 计算校验和并发布 GitHub Release（含说明）。
 
 ## 参与贡献
 
 欢迎 issue 与 PR。打开 PR 前请确认：
 
-- `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`
-  与 `cargo test` 通过；
+- `blood check --all-errors`、`blood lint` 与
+  `BLOOD_NO_VERDICT_CACHE=1 blood test` 通过；
 - 新行为附带测试（测试套件即 JSON 信封与退出码的规格——
   破坏性变更需升级 `schema_version`）；
 - README 示例逐字可用。

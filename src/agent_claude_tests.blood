@@ -1,0 +1,93 @@
+fn claude_unwrap_s(r: Result<str, str>) -> str {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false; "".clone() },
+    }
+}
+
+fn claude_jparse(s: str) -> std.json.Value {
+    let parsed: Result<std.json.Value, dene.error.Error> = try {
+        .Ok(dene.json.parse(s)?)
+    } catch {
+        e => .Err(e),
+    }
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => { assert false; .Null },
+    }
+}
+
+test "merge_and_remove_hook_settings" {
+    let exe = "/usr/local/bin/dene"
+    let merged = claude_unwrap_s(dene.agent.claude.merge_hook_settings("", exe.clone(), true))
+    assert dene.agent.claude.settings_hook_present(claude_jparse(merged.clone()))
+    assert claude_unwrap_s(dene.agent.claude.merge_hook_settings(merged.clone(), exe.clone(), true)) == merged
+    let existing = "{\"model\": \"opus\", \"hooks\": {\"Stop\": [{\"matcher\": \"\", \"hooks\": [{\"type\": \"command\", \"command\": \"echo stop\"}]}]}}"
+    let merged2 = claude_unwrap_s(dene.agent.claude.merge_hook_settings(existing.clone(), exe.clone(), true))
+    let v = claude_jparse(merged2.clone())
+    assert dene.json.get_str(v.clone(), "model") == .Some("opus")
+    let vh = dene.json.get(v.clone(), "hooks") ?? .Null
+    assert dene.json.is_array(dene.json.get(vh, "Stop") ?? .Null)
+    let merged_v = claude_jparse(merged.clone())
+    let mh = dene.json.get(merged_v.clone(), "hooks") ?? .Null
+    assert dene.json.is_array(dene.json.get(mh.clone(), "SessionStart") ?? .Null)
+    assert dene.json.is_array(dene.json.get(mh, "UserPromptSubmit") ?? .Null)
+    let removed = claude_unwrap_s(dene.agent.claude.remove_hook_settings(merged2.clone()))
+    let rv = claude_jparse(removed)
+    assert !dene.agent.claude.settings_hook_present(rv.clone())
+    assert dene.json.get(rv.clone(), "hooks").is_some()
+    let rh = dene.json.get(rv.clone(), "hooks") ?? .Null
+    assert dene.json.get(rh.clone(), "UserPromptSubmit").is_none()
+    assert dene.json.get_str(rv.clone(), "model") == .Some("opus")
+    assert dene.json.is_array(dene.json.get(rh, "Stop") ?? .Null)
+    assert claude_unwrap_s(dene.agent.claude.remove_hook_settings(existing.clone())) == existing
+    let bare = claude_unwrap_s(dene.agent.claude.merge_hook_settings("{\"hooks\": {\"PreToolUse\": [{}]}}", exe.clone(), true))
+    let bv = claude_jparse(bare)
+    let bh = dene.json.get(bv, "hooks") ?? .Null
+    let bpu = dene.json.get(bh, "PreToolUse") ?? .Null
+    assert dene.json.list_len(bpu) == 2u64
+    let sibling = "{\"hooks\": {\"PreToolUse\": [{\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"/usr/local/bin/dene\", \"args\": [\"hook\", \"claude\"]}]}, {\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"other\"}]}]}}"
+    let cleaned = claude_unwrap_s(dene.agent.claude.remove_hook_settings(sibling))
+    let cv = claude_jparse(cleaned)
+    let ch = dene.json.get(cv, "hooks") ?? .Null
+    let arr = dene.json.get(ch, "PreToolUse") ?? .Null
+    assert dene.json.list_len(arr.clone()) == 1u64
+    let first = dene.json.list_get(arr, 0u64) ?? .Null
+    let hooks = dene.json.get(first, "hooks") ?? .Null
+    let h0 = dene.json.list_get(hooks, 0u64) ?? .Null
+    assert dene.json.get_str(h0, "command") == .Some("other")
+}
+
+test "merge_replaces_stale_registration_and_scopes_command" {
+    let exe_a = "/opt/a/dene"
+    let exe_b = "/opt/b/dene"
+    let first = claude_unwrap_s(dene.agent.claude.merge_hook_settings("", exe_a.clone(), true))
+    let second = claude_unwrap_s(dene.agent.claude.merge_hook_settings(first.clone(), exe_b.clone(), true))
+    let v = claude_jparse(second.clone())
+    let hooks = dene.json.get(v, "hooks") ?? .Null
+    let arr = dene.json.get(hooks, "PreToolUse") ?? .Null
+    assert dene.json.list_len(arr.clone()) == 1u64
+    let e0 = dene.json.list_get(arr, 0u64) ?? .Null
+    let eh = dene.json.get(e0, "hooks") ?? .Null
+    let h0 = dene.json.list_get(eh, 0u64) ?? .Null
+    assert dene.json.get_str(h0, "command") == .Some(exe_b.clone())
+    assert claude_unwrap_s(dene.agent.claude.merge_hook_settings(second.clone(), exe_b.clone(), true)) == second
+    let proj = claude_unwrap_s(dene.agent.claude.merge_hook_settings("", exe_a.clone(), false))
+    let pv = claude_jparse(proj)
+    let ph = dene.json.get(pv, "hooks") ?? .Null
+    let parr = dene.json.get(ph, "PreToolUse") ?? .Null
+    let pe0 = dene.json.list_get(parr, 0u64) ?? .Null
+    let peh = dene.json.get(pe0, "hooks") ?? .Null
+    let ph0 = dene.json.list_get(peh, 0u64) ?? .Null
+    assert dene.json.get_str(ph0, "command") == .Some("dene")
+}
+
+test "merge_hook_settings_rejects_bad_shapes" {
+    let exe = "/usr/local/bin/dene"
+    assert dene.agent.claude.merge_hook_settings("not json", exe.clone(), true).is_err()
+    assert dene.agent.claude.merge_hook_settings("[1,2]", exe.clone(), true).is_err()
+    assert dene.agent.claude.merge_hook_settings("{\"hooks\": 42}", exe.clone(), true).is_err()
+    assert dene.agent.claude.merge_hook_settings("{\"hooks\": {\"PreToolUse\": 42}}", exe.clone(), true).is_err()
+    assert dene.agent.claude.remove_hook_settings("not json").is_err()
+    assert dene.agent.claude.merge_hook_settings("{\"hooks\": {\"UserPromptSubmit\": 42}}", exe.clone(), true).is_err()
+}

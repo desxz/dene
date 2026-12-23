@@ -2,7 +2,7 @@
 # Story: a failing agent command trashes the tree when run plain;
 # inside dene run the same failure leaves the workspace untouched,
 # and a good change still applies after review.
-# Record with:  PATH="$PWD/target/release:$PATH" vhs docs/demo/demo.tape
+# Record with:  PATH="$PWD/.build:$PATH" vhs docs/demo/demo.tape
 # (dene must be on PATH so the tape types plain `dene` commands.)
 # Produces:     docs/demo/demo.gif
 # Fallback:     docs/demo/run-demo.sh tells the same story in a terminal.

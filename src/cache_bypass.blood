@@ -1,0 +1,138 @@
+/// Shared build-cache directories and `.deneignore`/`.snapignore` matching.
+namespace dene.cache_bypass
+
+pub const CACHE_NAMES: [str; 8] = [
+    "target", "node_modules", ".next", ".nuxt", ".venv", "venv", "__pycache__",
+    ".pytest_cache",
+]
+
+pub const DIFF_ALWAYS_EXCLUDE: str = ".git"
+
+fn trim_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    let e: u64 = end
+    while e > 0 && s.byte(e - 1) == '/' {
+        e -= 1
+    }
+    s[0..e].clone()
+}
+
+pub fn excludes_for(source: str) -> Vec<str> needs { dene.Host } {
+    let out: Vec<str> = []
+    for name in CACHE_NAMES {
+        out.push(name.clone())
+    }
+    for name in [".deneignore", ".snapignore"] {
+        let path: str = dene.paths.join(source, name)
+        let text: str = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        for raw in text.lines() {
+            let line: str = raw.trim()
+            let line = trim_slashes(line)
+            let clean: str = if line.starts_with("./") { line[2..].clone() } else { line }
+            if clean.is_empty() || clean.starts_with("#") || clean == "." {
+                continue
+            }
+            out.push(clean)
+        }
+    }
+    out
+}
+
+pub fn snapshot_excludes(source: str, bypass: bool) -> Vec<str> needs { dene.Host } {
+    if bypass { excludes_for(source) } else { [] }
+}
+
+pub fn diff_excludes(source: str, bypass: bool) -> Vec<str> needs { dene.Host } {
+    let out: Vec<str> = snapshot_excludes(source, bypass)
+    out.push(DIFF_ALWAYS_EXCLUDE.clone())
+    out
+}
+
+pub fn glob_match(pattern: str, name: str) -> bool {
+    let parts: Vec<str> = pattern.split("*")
+    if parts.len() == 1u64 {
+        return pattern == name
+    }
+    let first: str = parts[0]
+    if !name.starts_with(first) {
+        return false
+    }
+    let pos: u64 = first.len()
+    let last_idx: u64 = parts.len() - 1u64
+    let i: u64 = 1u64
+    while i < last_idx {
+        let part: str = parts[i]
+        match std.text.find_sub_in(name, pos, name.len(), part) {
+            .Some(found) => pos = found + part.len(),
+            .None => return false,
+        }
+        i += 1u64
+    }
+    name[pos..].ends_with(parts[last_idx])
+}
+
+pub struct ExcludeMatcher {
+    pub literals: std.Set<str>,
+    pub globs: Vec<str>,
+    pub paths: Vec<str>,
+}
+
+pub fn ExcludeMatcher.new(excludes: [str]) -> ExcludeMatcher {
+    let m = ExcludeMatcher {
+        literals: std.Set.new<str>(),
+        globs: [],
+        paths: [],
+    }
+    for pat in excludes {
+        if pat.contains("/") {
+            let p: str = if pat.starts_with("/") { pat[1..].clone() } else { pat.clone() }
+            m.paths.push(p)
+        } else if pat.contains("*") {
+            m.globs.push(pat.clone())
+        } else {
+            m.literals.insert(pat.clone())
+        }
+    }
+    m
+}
+
+pub fn ExcludeMatcher.is_excluded(m: ExcludeMatcher, rel: str) -> bool {
+    if m.literals.len() > 0u64 {
+        for comp in rel.split("/") {
+            if comp.is_empty() { continue }
+            if m.literals.contains(comp) {
+                return true
+            }
+        }
+    }
+    if m.globs.len() > 0u64 {
+        for comp in rel.split("/") {
+            if comp.is_empty() { continue }
+            for pat in m.globs {
+                if glob_match(pat, comp) {
+                    return true
+                }
+            }
+        }
+    }
+    if m.paths.len() > 0u64 {
+        for pat in m.paths {
+            if rel == pat || rel.starts_with("${pat}/") || glob_match(pat, rel) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn cargo_target_dir(source: str) -> Option<str> needs { dene.Host } {
+    if dene.fs.exists(dene.paths.join(source, "Cargo.toml"))
+        || dene.fs.exists(dene.paths.join(source, "target"))
+    {
+        return .Some(dene.paths.join(source, "target"))
+    }
+    .None
+}

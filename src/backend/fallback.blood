@@ -1,0 +1,9 @@
+/// Plain copy fallback for filesystems without CoW support.
+namespace dene.backend
+
+pub fn fallback_clone_file(src: str, dst: str) -> () needs { dene.Host } fails { dene.error.Error } {
+    let bytes: Vec<u8> = dene.fs.read(src.clone())?
+    dene.fs.write(dst.clone(), bytes)?
+    let st: std.sys.Stat = dene.fs.stat(src)?
+    dene.sys.chmod(dst, st.mode.to_u32())?
+}

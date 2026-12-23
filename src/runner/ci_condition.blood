@@ -1,0 +1,153 @@
+/// Step `if:` condition evaluation for `dene ci`: literals, always/success/
+/// failure, comparisons over matrix.*/env.*/runner.os, `&&`/`||`/`!`,
+/// optionally wrapped in `${{ }}`. Unknown functions evaluate true.
+namespace dene.runner.ci_condition
+
+fn trim_str(s: str) -> str {
+    std.text.trim(s)
+}
+
+priv fn lookup_operand(
+    token: str,
+    matrix: Vec<(str, str)>,
+    env: Vec<(str, str)>,
+    runner_os: str,
+) -> Option<str> {
+    let tok: str = trim_str(token)
+    if tok.starts_with("matrix.") {
+        let v: str = tok["matrix.".len()..].clone()
+        for pair in matrix {
+            let (k, val) = pair
+            if k == v {
+                return .Some(val.clone())
+            }
+        }
+        return .None
+    }
+    if tok.starts_with("env.") {
+        let v: str = tok["env.".len()..].clone()
+        for pair in env {
+            let (k, val) = pair
+            if k == v {
+                return .Some(val.clone())
+            }
+        }
+        return .None
+    }
+    if tok == "runner.os" {
+        return .Some(runner_os.clone())
+    }
+    .None
+}
+
+priv fn operand_value(
+    token: str,
+    matrix: Vec<(str, str)>,
+    env: Vec<(str, str)>,
+    runner_os: str,
+) -> Option<str> {
+    let tok: str = trim_str(token)
+    if tok.len() >= 2u64 && tok.byte(0) == '\'' && tok.byte(tok.len() - 1u64) == '\'' {
+        return .Some(tok[1..tok.len() - 1u64].clone())
+    }
+    match lookup_operand(tok.clone(), matrix.clone(), env.clone(), runner_os.clone()) {
+        .Some(v) => return .Some(v),
+        .None => (),
+    }
+    if tok == "true" { .Some("true") }
+    else if tok == "false" { .Some("false") }
+    else { .None }
+}
+
+fn truthy(value: Option<str>) -> bool {
+    match value {
+        .None => false,
+        .Some(v) => {
+            let low: str = std.text.ascii_lower_str(trim_str(v))
+            !(low.is_empty() || low == "false" || low == "0")
+        },
+    }
+}
+
+fn split_once(hay: str, needle: str) -> Option<(str, str)> {
+    let pos_res: Result<u64, std.NotFound> = try {
+        .Ok(std.text.find(hay.clone(), needle.clone())?)
+    } catch {
+        std.NotFound { .. } => .Err(std.NotFound {}),
+    }
+    match pos_res {
+        .Err(_) => .None,
+        .Ok(pos) => .Some((
+            hay[0..pos].clone(),
+            hay[pos + needle.len()..].clone(),
+        )),
+    }
+}
+
+fn eval_or(expr: str, matrix: Vec<(str, str)>, env: Vec<(str, str)>, runner_os: str) -> bool {
+    for part in expr.split("||") {
+        if eval_and(part.clone(), matrix, env, runner_os) {
+            return true
+        }
+    }
+    false
+}
+
+fn eval_and(expr: str, matrix: Vec<(str, str)>, env: Vec<(str, str)>, runner_os: str) -> bool {
+    for part in expr.split("&&") {
+        if !eval_unary(part.clone(), matrix, env, runner_os) {
+            return false
+        }
+    }
+    true
+}
+
+fn eval_unary(expr: str, matrix: Vec<(str, str)>, env: Vec<(str, str)>, runner_os: str) -> bool {
+    let e: str = trim_str(expr)
+    if e.starts_with("!") {
+        return !eval_unary(e[1..].clone(), matrix, env, runner_os)
+    }
+    match split_once(e.clone(), "==") {
+        .Some(pair) => {
+            let (lhs, rhs) = pair
+            let l: Option<str> = operand_value(lhs.clone(), matrix.clone(), env.clone(), runner_os.clone())
+            let r: Option<str> = operand_value(rhs.clone(), matrix.clone(), env.clone(), runner_os.clone())
+            let eq: bool = match (l.clone(), r.clone()) {
+                (.Some(a), .Some(b)) => a == b,
+                _ => false,
+            }
+            return eq && match l { .Some(_) => true, .None => false }
+        },
+        .None => (),
+    }
+    match split_once(e.clone(), "!=") {
+        .Some(pair) => {
+            let (lhs, rhs) = pair
+            let l: Option<str> = operand_value(lhs.clone(), matrix.clone(), env.clone(), runner_os.clone())
+            let r: Option<str> = operand_value(rhs.clone(), matrix.clone(), env.clone(), runner_os.clone())
+            return l != r
+        },
+        .None => (),
+    }
+    if e == "true" { return true }
+    if e == "false" { return false }
+    if e == "always()" || e == "success()" { return true }
+    if e == "failure()" { return false }
+    if e.ends_with(")") && e.contains("(") { return true }
+    truthy(lookup_operand(e, matrix, env, runner_os))
+}
+
+pub fn eval_condition(
+    expr: str,
+    matrix: Vec<(str, str)>,
+    env: Vec<(str, str)>,
+    runner_os: str,
+) -> bool {
+    let trimmed: str = trim_str(expr)
+    let inner: str = if trimmed.starts_with("$${{") && trimmed.ends_with("}}") {
+        trim_str(trimmed[3..trimmed.len() - 2u64].clone())
+    } else {
+        trimmed.clone()
+    }
+    eval_or(inner, matrix, env, runner_os)
+}

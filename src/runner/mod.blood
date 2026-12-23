@@ -1,0 +1,413 @@
+namespace dene.runner
+
+pub const CAPTURE_LIMIT: u64 = 65_536u64
+priv const TRUNCATION_NOTE: str = "[... output truncated, showing last 64 KiB ...]\n"
+
+pub struct Captured {
+    pub status: std.sys.Exit,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool,
+}
+
+pub fn current_workspace() -> str needs { dene.Host } {
+    match dene.state.State.workspace_override() {
+        .Some(v) => return v,
+        .None => (),
+    }
+    let got: Result<str, dene.error.Error> = try {
+        .Ok(dene.fs.resolve(".")?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(v) => v,
+        .Err(_) => ".",
+    }
+}
+
+pub fn active_pid_list() -> Vec<u32> needs { dene.Host } {
+    dene.state.State.active_pids()
+}
+
+pub fn interrupt_children() needs { dene.Host } {
+    for pid in dene.state.State.active_pids() {
+        dene.sys.signal_group(pid.to_i32(), std.os.SIGINT)
+    }
+}
+
+pub fn cancel_children() needs { dene.Host } {
+    dene.state.State.set_cancelled()
+    interrupt_children()
+}
+
+pub fn register_child(pid: u32) needs { dene.Host } {
+    dene.state.State.register_pid(pid)
+    if dene.state.State.interrupted() || dene.state.State.cancelled() {
+        dene.sys.signal_group(pid.to_i32(), std.os.SIGINT)
+    }
+}
+
+pub fn unregister_child(pid: u32) needs { dene.Host } {
+    dene.state.State.unregister_pid(pid)
+}
+
+pub fn exit_code(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128i32 + number.to_i32(),
+        .Unknown => 128i32,
+    }
+}
+
+pub fn command_env(source: str, sandbox: str, bypass: bool) -> Vec<(str, str)> needs { dene.Host } {
+    let target: Option<str> = dene.cache_bypass.cargo_target_dir(source.clone())
+    match target {
+        .None => [],
+        .Some(t) => {
+            match dene.vars.Vars.var("CARGO_TARGET_DIR") {
+                .Some(_) => [],
+                .None => {
+                    let value: str = if bypass {
+                        t
+                    } else {
+                        dene.paths.join(sandbox, "target")
+                    }
+                    [("CARGO_TARGET_DIR", value)]
+                },
+            }
+        },
+    }
+}
+
+fn looks_like_shell(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == ' ' || b == '\t' || b == ';' || b == '|' || b == '&' || b == '>' || b == '<' || b == '`' {
+            return true
+        }
+    }
+    false
+}
+
+pub fn resolve_command(command: Vec<str>, cwd: str) -> (str, Vec<str>) needs { dene.Host } {
+    if command.len() == 1u64 {
+        let only: str = command[0].clone()
+        let is_existing: bool = dene.fs.exists(dene.paths.join(cwd.clone(), only.clone()))
+            || dene.fs.exists(only.clone())
+        if looks_like_shell(only.clone()) && !is_existing {
+            return (default_shell(), ["-c", only])
+        }
+    }
+    let program: str = command[0].clone()
+    let args: Vec<str> = []
+    for i in 1..command.len() {
+        args.push(command[i].clone())
+    }
+    (program, args)
+}
+
+pub fn wrap_no_network(program: str, args: Vec<str>, no_network: bool) -> (str, Vec<str>) {
+    if !no_network {
+        return (program.clone(), args.clone())
+    }
+    if std.os.macos() {
+        let profile: str = "(version 1)(allow default)(deny network-outbound)(deny network-inbound)"
+        let wrapped: Vec<str> = ["-p", profile, program.clone()]
+        for a in args { wrapped.push(a.clone()) }
+        return ("sandbox-exec", wrapped)
+    }
+    if std.os.linux() {
+        let wrapped: Vec<str> = ["-Urn", program.clone()]
+        for a in args { wrapped.push(a.clone()) }
+        return ("unshare", wrapped)
+    }
+    (program.clone(), args.clone())
+}
+
+pub fn default_shell() -> str {
+    "/bin/sh"
+}
+
+pub fn build_options(
+    inherit_io: bool,
+) -> std.sys.SpawnOptions {
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    if inherit_io {
+        opts.stdin = .Inherit
+        opts.stdout = .Inherit
+        opts.stderr = .Inherit
+    } else {
+        opts.stdin = .Null
+        opts.stdout = .Capture
+        opts.stderr = .Capture
+    }
+    opts.own_group = true
+    opts.reset_sigpipe = true
+    opts
+}
+
+pub fn build_command(
+    command: Vec<str>,
+    cwd: str,
+    env: Vec<(str, str)>,
+    no_network: bool,
+) -> std.sys.Command needs { dene.Host } {
+    let resolved: (str, Vec<str>) = resolve_command(command, cwd.clone())
+    let wrapped: (str, Vec<str>) = wrap_no_network(resolved.0, resolved.1, no_network)
+    let cmd: std.sys.Command = std.sys.command(wrapped.0)
+    for a in wrapped.1 {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, cwd)
+    let merged: Vec<(str, str)> = dene.vars.Vars.all()
+    for pair in env {
+        let k: str = pair.0.clone()
+        let v: str = pair.1.clone()
+        let replaced: bool = false
+        let updated: Vec<(str, str)> = []
+        for mp in merged.clone() {
+            let (mk, mv) = mp
+            if mk == k {
+                updated.push((mk.clone(), v.clone()))
+                replaced = true
+            } else {
+                updated.push((mk.clone(), mv.clone()))
+            }
+        }
+        if !replaced { updated.push((k.clone(), v.clone())) }
+        merged.clear()
+        for u in updated { merged.push(u.clone()) }
+    }
+    let pairs: Vec<str> = []
+    for pair in merged {
+        let (k, v) = pair
+        pairs.push("${k}=${v}")
+    }
+    cmd.env = .Some(pairs)
+    cmd
+}
+
+pub fn cap_text(text: str) -> str {
+    if text.len() <= CAPTURE_LIMIT { return text.clone() }
+    let start: u64 = text.len() - CAPTURE_LIMIT
+    // Keep the tail valid UTF-8 when the cut lands on a continuation byte.
+    let pos: u64 = start
+    while pos < text.len() && (text.byte(pos) & 0xc0u8) == 0x80u8 {
+        pos += 1u64
+    }
+    let out: str = TRUNCATION_NOTE.clone()
+    out.push(text[pos..].clone())
+    out
+}
+
+struct WaitOutcome {
+    out: std.sys.Output,
+    timed_out: bool,
+}
+
+fn wait_and_close(
+    move child: std.sys.IoChild,
+    timeout_ns: Option<u64>,
+) -> WaitOutcome needs { dene.Host } fails { dene.error.Error } {
+    let pid: u32 = child.pid()
+    register_child(pid)
+    let started: u64 = std.sys.Clock.now()
+    let deadline: Option<u64> = match timeout_ns {
+        .Some(ns) => .Some(started + ns),
+        .None => .None,
+    }
+    let exit_opt: Option<std.sys.Exit> = .None
+    let timed_out: bool = false
+    let grace_deadline: u64 = 0u64
+    let kill_sent: bool = false
+    let wait_err: Option<dene.error.Error> = .None
+    loop {
+        if exit_opt is .Some(_) || wait_err is .Some(_) {
+            break
+        }
+        if dene.signal.pending() {
+            dene.signal.clear()
+            dene.state.State.set_interrupted()
+            interrupt_children()
+        } else if dene.state.State.cancelled() {
+            interrupt_children()
+        }
+        let polled: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+            .Ok(std.sys.IoChild.try_wait(mut child)?)
+        } catch {
+            e => .Err(e),
+        }
+        match polled {
+            .Ok(.Some(ex)) => {
+                exit_opt = .Some(ex)
+            },
+            .Ok(.None) => {
+                let now: u64 = std.sys.Clock.now()
+                match deadline {
+                    .Some(dl) => {
+                        if !timed_out && now >= dl {
+                            timed_out = true
+                            grace_deadline = now + 250_000_000u64
+                            dene.sys.signal_group(pid.to_i32(), std.os.SIGTERM)
+                        } else if timed_out && now >= grace_deadline && !kill_sent {
+                            kill_sent = true
+                            dene.sys.signal_group(pid.to_i32(), std.sys.SIGKILL)
+                        }
+                    },
+                    .None => (),
+                }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            },
+            .Err(e) => {
+                wait_err = .Some(dene.error.Error.from_io(e))
+            },
+        }
+    }
+    unregister_child(pid)
+    match wait_err {
+        .Some(e) => {
+            std.sys.IoChild.abort(move child)
+            fail e
+        },
+        .None => (),
+    }
+    let closed: Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok(std.sys.IoChild.close(move child)?)
+    } catch {
+        e => .Err(e),
+    }
+    match closed {
+        .Ok(out) => WaitOutcome { out, timed_out },
+        .Err(e) => fail dene.error.Error.from_io(e),
+    }
+}
+
+pub fn run_inherit(
+    command: Vec<str>,
+    cwd: str,
+    env: Vec<(str, str)>,
+    timeout_ns: Option<u64>,
+    no_network: bool,
+) -> std.sys.Exit needs { dene.Host } fails { dene.error.Error } {
+    if dene.state.State.test_capture_io() {
+        let cap: Captured = run_capture(command, cwd, env, timeout_ns, no_network)?
+        if cap.stdout.len() > 0u64 {
+            dene.ui.write_stdout_quiet(cap.stdout.clone())
+        }
+        if cap.stderr.len() > 0u64 {
+            dene.ui.write_stderr_quiet(cap.stderr.clone())
+        }
+        return cap.status
+    }
+    let cmd: std.sys.Command = build_command(command, cwd, env, no_network)
+    let opts: std.sys.SpawnOptions = build_options(true)
+    let child_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        e => .Err(e),
+    }
+    let child: std.sys.IoChild = match child_res {
+        .Ok(c) => c,
+        .Err(e) => fail dene.error.Error.from_io(e),
+    }
+    let outcome: WaitOutcome = wait_and_close(move child, timeout_ns)?
+    outcome.out.status
+}
+
+pub fn run_capture(
+    command: Vec<str>,
+    cwd: str,
+    env: Vec<(str, str)>,
+    timeout_ns: Option<u64>,
+    no_network: bool,
+) -> Captured needs { dene.Host } fails { dene.error.Error } {
+    let cmd: std.sys.Command = build_command(command, cwd, env, no_network)
+    let opts: std.sys.SpawnOptions = build_options(false)
+    let child_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        e => .Err(e),
+    }
+    let child: std.sys.IoChild = match child_res {
+        .Ok(c) => c,
+        .Err(e) => fail dene.error.Error.from_io(e),
+    }
+    let outcome: WaitOutcome = wait_and_close(move child, timeout_ns)?
+    Captured {
+        status: outcome.out.status,
+        stdout: cap_text(outcome.out.stdout),
+        stderr: cap_text(outcome.out.stderr),
+        timed_out: outcome.timed_out,
+    }
+}
+
+pub fn run_shell_inherit(
+    script: str,
+    program: str,
+    cwd: str,
+    env: Vec<(str, str)>,
+    timeout_ns: Option<u64>,
+    no_network: bool,
+) -> std.sys.Exit needs { dene.Host } fails { dene.error.Error } {
+    run_inherit([program.clone(), "-c", script.clone()], cwd, env, timeout_ns, no_network)?
+}
+
+pub fn run_shell_capture(
+    script: str,
+    program: str,
+    cwd: str,
+    env: Vec<(str, str)>,
+    timeout_ns: Option<u64>,
+    no_network: bool,
+) -> Captured needs { dene.Host } fails { dene.error.Error } {
+    run_capture([program.clone(), "-c", script.clone()], cwd, env, timeout_ns, no_network)?
+}
+
+pub fn apply_and_report(
+    modified: str,
+    target: str,
+    report: dene.diff_engine.DiffReport,
+) -> Vec<str> needs { dene.Host } {
+    let failures: Vec<(str, str)> = dene.diff_engine.apply_diff(modified, target, report)
+    let out: Vec<str> = []
+    for pair in failures {
+        let (rel, reason) = pair
+        dene.ui.eprintln_quiet("${dene.ui.red("✖")} Failed to apply ${rel}: ${reason}")
+        out.push("${rel}: ${reason}")
+    }
+    out
+}
+
+pub fn envelope_map(command: str, success: bool, exit_code: i32) -> std.json.Value {
+    let root: std.json.Value = dene.json.object_new()
+    root = dene.json.set(root, "command", .Str { value: command.clone() })
+    root = dene.json.set(root, "schema_version", std.json.Value.from_u64(1u64))
+    root = dene.json.set(root, "success", .Bool { value: success })
+    root = dene.json.set(root, "exit_code", std.json.Value.from_i64(exit_code.to_i64()))
+    root
+}
+
+pub fn merge_report(envelope: std.json.Value, report: dene.diff_engine.DiffReport) -> std.json.Value {
+    let rv: std.json.Value = dene.diff_engine.DiffReport.to_json_value(report)
+    let out: std.json.Value = envelope.clone()
+    let keys: [str; 5] = ["added", "modified", "deleted", "added_dirs", "deleted_dirs"]
+    for key in keys {
+        match dene.json.get(rv, key.clone()) {
+            .Some(v) => out = dene.json.set(out, key.clone(), v),
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn report_error(command: str, json: bool, code: i32, message: str) -> i32 needs { dene.Host } {
+    if json {
+        let root: std.json.Value = envelope_map(command, false, code)
+        root = dene.json.set(root, "error", .Str { value: message.clone() })
+        dene.ui.print_line(dene.json.encode(root))
+    } else {
+        dene.ui.eprintln_quiet("${dene.ui.red("✖")} dene: ${message}")
+    }
+    code
+}

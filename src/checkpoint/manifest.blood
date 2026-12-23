@@ -1,0 +1,1623 @@
+namespace dene.checkpoint.manifest
+
+pub struct ManifestEntry {
+    pub path: str,
+    pub kind: str,
+    pub hash: str,
+    pub len: u64,
+    pub mtime_set: bool,
+    pub mtime_secs: u64,
+    pub mtime_nanos: u32,
+    pub mode: u32,
+    pub target: str,
+    pub ctime_set: bool,
+    pub ctime_secs: u64,
+    pub ctime_nanos: u32,
+    pub ino: u64,
+    pub dev: u64,
+    pub pack: u64,
+    pub offset: u64,
+}
+
+pub struct Manifest {
+    pub upserts: Vec<ManifestEntry>,
+    pub deletes: Vec<str>,
+    pub dir_upserts: Vec<(str, u32)>,
+    pub dir_deletes: Vec<str>,
+}
+
+pub fn Manifest.empty() -> Manifest {
+    Manifest { upserts: [], deletes: [], dir_upserts: [], dir_deletes: [] }
+}
+
+@derive(Eq)
+pub struct ResolvedEntry {
+    pub entry: dene.diff_engine.EntryKind,
+    pub hash: str,
+    pub pack: u64,
+    pub offset: u64,
+}
+
+pub struct ResolvedState {
+    pub files: std.Map<str, ResolvedEntry>,
+    pub dirs: std.Map<str, u32>,
+}
+
+pub fn ResolvedState.empty() -> ResolvedState {
+    ResolvedState { files: std.Map.new<str, ResolvedEntry>(), dirs: std.Map.new<str, u32>() }
+}
+
+pub fn manifest_path(root: str, id: str) -> str {
+    dene.paths.join(root, "${id}.manifest.json")
+}
+
+fn encode_time_ns(ns: i64) -> (u64, u32) {
+    if ns <= 0i64 {
+        (0u64, 0u32)
+    } else {
+        let n: u64 = ns.to_u64()
+        (n / 1_000_000_000u64, (n % 1_000_000_000u64).to_u32())
+    }
+}
+
+pub fn entry_to_manifest(path: str, entry: dene.diff_engine.EntryKind, hash: str) -> ManifestEntry {
+    match entry {
+        .File { len, mtime, mtime_set, mode, ctime, ctime_set, ino, dev } => {
+            let mt: (u64, u32) = if mtime_set && mtime >= 0i64 { encode_time_ns(mtime) } else { (0u64, 0u32) }
+            let ct: (u64, u32) = if ctime_set && ctime >= 0i64 { encode_time_ns(ctime) } else { (0u64, 0u32) }
+            ManifestEntry {
+                path: path.clone(),
+                kind: "f",
+                hash: hash.clone(),
+                len,
+                mtime_set: mtime_set && mtime >= 0i64,
+                mtime_secs: mt.0,
+                mtime_nanos: mt.1,
+                mode,
+                target: "",
+                ctime_set: ctime_set && ctime >= 0i64,
+                ctime_secs: ct.0,
+                ctime_nanos: ct.1,
+                ino,
+                dev,
+                pack: 0u64,
+                offset: 0u64,
+            }
+        },
+        .Symlink { target } => ManifestEntry {
+            path: path.clone(),
+            kind: "l",
+            hash: "",
+            len: 0u64,
+            mtime_set: false,
+            mtime_secs: 0u64,
+            mtime_nanos: 0u32,
+            mode: 0u32,
+            target: target.clone(),
+            ctime_set: false,
+            ctime_secs: 0u64,
+            ctime_nanos: 0u32,
+            ino: 0u64,
+            dev: 0u64,
+            pack: 0u64,
+            offset: 0u64,
+        },
+        .Fifo { mode } => ManifestEntry {
+            path: path.clone(),
+            kind: "p",
+            hash: "",
+            len: 0u64,
+            mtime_set: false,
+            mtime_secs: 0u64,
+            mtime_nanos: 0u32,
+            mode,
+            target: "",
+            ctime_set: false,
+            ctime_secs: 0u64,
+            ctime_nanos: 0u32,
+            ino: 0u64,
+            dev: 0u64,
+            pack: 0u64,
+            offset: 0u64,
+        },
+    }
+}
+
+fn manifest_entry_resolved(me: ManifestEntry) -> (str, ResolvedEntry) {
+    let kind: str = me.kind.clone()
+    let entry: dene.diff_engine.EntryKind = if kind == "l" {
+        .Symlink { target: me.target.clone() }
+    } else if kind == "p" {
+        .Fifo { mode: me.mode }
+    } else {
+        let mtime_ns: i64 = if me.mtime_set {
+            (me.mtime_secs * 1_000_000_000u64 + me.mtime_nanos.to_u64()).to_i64()
+        } else {
+            0i64
+        }
+        let ctime_ns: i64 = if me.ctime_set {
+            (me.ctime_secs * 1_000_000_000u64 + me.ctime_nanos.to_u64()).to_i64()
+        } else {
+            0i64
+        }
+        .File {
+            len: me.len,
+            mtime: mtime_ns,
+            mtime_set: me.mtime_set,
+            mode: me.mode,
+            ctime: ctime_ns,
+            ctime_set: me.ctime_set,
+            ino: me.ino,
+            dev: me.dev,
+        }
+    }
+    (
+        me.path.clone(),
+        ResolvedEntry {
+            entry,
+            hash: me.hash.clone(),
+            pack: me.pack,
+            offset: me.offset,
+        },
+    )
+}
+
+
+priv struct Writer {
+    data: Vec<u8>,
+}
+
+priv fn Writer.new() -> Writer {
+    Writer { data: [] }
+}
+
+priv fn write_u8(mut w: Writer, b: u8) {
+    w.data.push(b)
+}
+
+priv fn write_raw(mut w: Writer, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        w.data.push(bytes[i])
+    }
+}
+
+priv fn write_var_u64(mut w: Writer, v: u64) {
+    let cur: u64 = v
+    loop {
+        let b: u8 = (cur & 0x7fu64).to_u8()
+        cur = cur >> 7u32
+        if cur == 0u64 {
+            write_u8(mut w, b)
+            break
+        }
+        write_u8(mut w, b | 0x80u8)
+    }
+}
+
+priv fn write_var_u32(mut w: Writer, v: u32) {
+    write_var_u64(mut w, v.to_u64())
+}
+
+priv fn write_var_i64(mut w: Writer, v: i64) {
+    let sign: u64 = if v < 0i64 { 0xffff_ffff_ffff_ffffu64 } else { 0u64 }
+    let zz: u64 = (v.to_u64() << 1u32) ^ sign
+    write_var_u64(mut w, zz)
+}
+
+priv fn write_boolean(mut w: Writer, b: bool) {
+    if b { write_u8(mut w, 1u8) } else { write_u8(mut w, 0u8) }
+}
+
+priv fn write_text(mut w: Writer, s: str) {
+    write_var_u64(mut w, s.len())
+    for i in 0..s.len() {
+        write_u8(mut w, s.byte(i))
+    }
+}
+
+priv struct Reader {
+    data: Vec<u8>,
+    pos: u64,
+}
+
+priv fn Reader.new(data: [u8]) -> Reader {
+    Reader { data: data.to_vec(), pos: 0u64 }
+}
+
+priv fn read_u8(mut r: Reader) -> u8 fails { dene.error.Error } {
+    if r.pos >= r.data.len() {
+        fail dene.error.Error.msg("unexpected end of binary manifest")
+    }
+    let b: u8 = r.data[r.pos]
+    r.pos += 1u64
+    b
+}
+
+priv fn read_raw(mut r: Reader, n: u64) -> Vec<u8> fails { dene.error.Error } {
+    if n > r.data.len() - r.pos {
+        fail dene.error.Error.msg("unexpected end of binary manifest")
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let end: u64 = r.pos + n
+    while r.pos < end {
+        out.push(r.data[r.pos])
+        r.pos += 1u64
+    }
+    out
+}
+
+priv fn read_var_u64(mut r: Reader) -> u64 fails { dene.error.Error } {
+    let result: u64 = 0u64
+    let shift: u32 = 0u32
+    loop {
+        let b: u8 = read_u8(mut r)?
+        if shift >= 64u32 {
+            fail dene.error.Error.msg("invalid varint in binary manifest")
+        }
+        result = result | (b & 0x7fu8).to_u64() << shift
+        if (b & 0x80u8) == 0u8 {
+            break result
+        }
+        shift += 7u32
+        if shift >= 64u32 {
+            fail dene.error.Error.msg("invalid varint in binary manifest")
+        }
+    }
+}
+
+priv fn read_var_u32(mut r: Reader) -> u32 fails { dene.error.Error } {
+    let v: u64 = read_var_u64(mut r)?
+    if v > 0xffff_ffffu64 {
+        fail dene.error.Error.msg("u32 varint overflow")
+    }
+    v.to_u32()
+}
+
+priv fn read_var_i64(mut r: Reader) -> i64 fails { dene.error.Error } {
+    let u: u64 = read_var_u64(mut r)?
+    let mag: u64 = u >> 1u32
+    if (u & 1u64) != 0u64 {
+        (mag ^ 0xffff_ffff_ffff_ffffu64).to_i64()
+    } else {
+        mag.to_i64()
+    }
+}
+
+priv fn read_boolean(mut r: Reader) -> bool fails { dene.error.Error } {
+    let b: u8 = read_u8(mut r)?
+    if b == 0u8 {
+        false
+    } else if b == 1u8 {
+        true
+    } else {
+        fail dene.error.Error.msg("invalid bool in binary manifest")
+    }
+}
+
+priv fn read_text(mut r: Reader) -> str fails { dene.error.Error } {
+    let n: u64 = read_var_u64(mut r)?
+    let bytes: Vec<u8> = read_raw(mut r, n)?
+    try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => fail dene.error.Error.msg("invalid utf8 in binary manifest"),
+    }
+}
+
+priv fn write_hash(mut w: Writer, hash: str) -> () {
+    if hash.len() == 0u64 {
+        write_var_u32(mut w, 0u32)
+    } else if hash.len() == 64u64 && all_hex(hash) {
+        write_var_u32(mut w, 1u32)
+        for i in 0..32u64 {
+            let hi: u8 = hex_val(hash.byte((i * 2u64)))
+            let lo: u8 = hex_val(hash.byte((i * 2u64 + 1u64)))
+            write_u8(mut w, (hi << 4u8) | lo)
+        }
+    } else {
+        write_var_u32(mut w, 2u32)
+        write_text(mut w, hash)
+    }
+}
+
+priv fn read_hash(mut r: Reader) -> str fails { dene.error.Error } {
+    let tag: u32 = read_var_u32(mut r)?
+    if tag == 0u32 {
+        ""
+    } else if tag == 1u32 {
+        let raw: Vec<u8> = read_raw(mut r, 32u64)?
+        std.enc.hex_str(raw.view_of())
+    } else if tag == 2u32 {
+        read_text(mut r)?
+    } else {
+        fail dene.error.Error.msg("invalid hash wire tag")
+    }
+}
+
+fn all_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10u8 }
+    else { b - 'A' + 10u8 }
+}
+
+fn delta_u64(cur: u64, prev: u64) -> i64 {
+    cur.wrapping_sub(prev).to_i64()
+}
+
+fn char_boundary(s: str, idx: u64) -> bool {
+    if idx == 0u64 || idx >= s.len() { return true }
+    (s.byte(idx) & 0xc0u8) != 0x80u8
+}
+
+fn time_to_u64(set: bool, secs: u64, nanos: u32) -> u64 {
+    if !set { return 0u64 }
+    let base: u64 = if secs > 18_446_744_072u64 { 0xffff_ffff_ffff_ffffu64 } else { secs * 1_000_000_000u64 }
+    let withn: u64 = if base > 0xffff_ffff_ffff_ffffu64 - nanos.to_u64() { 0xffff_ffff_ffff_ffffu64 } else { base + nanos.to_u64() }
+    if withn == 0xffff_ffff_ffff_ffffu64 { 0xffff_ffff_ffff_ffffu64 } else { withn + 1u64 }
+}
+
+fn time_from_u64(v: u64) -> (bool, u64, u32) {
+    if v == 0u64 { return (false, 0u64, 0u32) }
+    let n: u64 = v - 1u64
+    (true, n / 1_000_000_000u64, (n % 1_000_000_000u64).to_u32())
+}
+
+fn kind_to_tag(kind: str) -> u8 {
+    if kind == "l" { 1u8 } else if kind == "p" { 2u8 } else { 0u8 }
+}
+
+fn kind_from_tag(tag: u8) -> str {
+    if tag == 1u8 { "l" } else if tag == 2u8 { "p" } else { "f" }
+}
+
+pub fn encode_v3(manifest: Manifest) -> Vec<u8> {
+    let w: Writer = Writer.new()
+    write_raw(mut w, b"DENE-MF3\n")
+    let packs: Vec<u64> = []
+    let pack_index: std.Map<u64, u32> = std.Map.new<u64, u32>()
+    let previous: str = ""
+    let prev_mtime: u64 = 0u64
+    let prev_ctime: u64 = 0u64
+    let prev_ino: u64 = 0u64
+    let prev_dev: u64 = 0u64
+    write_var_u64(mut w, manifest.upserts.len())
+    for e in manifest.upserts {
+        let pi: u32 = if e.pack == 0u64 {
+            0u32
+        } else {
+            match pack_index.lookup(e.pack) {
+                .Some(idx) => idx,
+                .None => {
+                    packs.push(e.pack)
+                    let idx: u32 = packs.len().to_u32()
+                    pack_index.insert(e.pack, idx)
+                    idx
+                },
+            }
+        }
+        let common_max: u64 = std.num.min<u64>(previous.len(), e.path.len())
+        let prefix_len: u64 = 0u64
+        while prefix_len < common_max && previous.byte(prefix_len) == e.path.byte(prefix_len) {
+            prefix_len += 1u64
+        }
+        while prefix_len > 0u64 && (!char_boundary(previous, prefix_len) || !char_boundary(e.path, prefix_len)) {
+            prefix_len -= 1u64
+        }
+        let suffix: str = e.path[prefix_len..].clone()
+        let mtime: u64 = time_to_u64(e.mtime_set, e.mtime_secs, e.mtime_nanos)
+        let ctime: u64 = time_to_u64(e.ctime_set, e.ctime_secs, e.ctime_nanos)
+        write_var_u32(mut w, prefix_len.to_u32())
+        write_text(mut w, suffix)
+        write_u8(mut w, kind_to_tag(e.kind.clone()))
+        write_hash(mut w, e.hash.clone())
+        write_var_u64(mut w, e.len)
+        write_var_i64(mut w, delta_u64(mtime, prev_mtime))
+        write_var_u32(mut w, e.mode)
+        write_text(mut w, e.target.clone())
+        write_var_i64(mut w, delta_u64(ctime, prev_ctime))
+        write_var_i64(mut w, delta_u64(e.ino, prev_ino))
+        write_var_i64(mut w, delta_u64(e.dev, prev_dev))
+        write_var_u32(mut w, pi)
+        write_var_u64(mut w, e.offset)
+        previous = e.path.clone()
+        prev_mtime = mtime
+        prev_ctime = ctime
+        prev_ino = e.ino
+        prev_dev = e.dev
+    }
+    write_var_u64(mut w, manifest.deletes.len())
+    for d in manifest.deletes { write_text(mut w, d.clone()) }
+    write_var_u64(mut w, manifest.dir_upserts.len())
+    for pair in manifest.dir_upserts {
+        let (p, m) = pair
+        write_text(mut w, p.clone())
+        write_var_u32(mut w, m)
+    }
+    write_var_u64(mut w, manifest.dir_deletes.len())
+    for d in manifest.dir_deletes { write_text(mut w, d.clone()) }
+    write_var_u64(mut w, packs.len())
+    for p in packs { write_var_u64(mut w, p) }
+    w.data
+}
+
+pub fn decode_v3(payload: [u8]) -> Manifest fails { dene.error.Error } {
+    let r: Reader = Reader.new(payload)
+    let n_up: u64 = read_var_u64(mut r)?
+    let upserts: Vec<ManifestEntry> = []
+    let prev_mtime: u64 = 0u64
+    let prev_ctime: u64 = 0u64
+    let prev_ino: u64 = 0u64
+    let prev_dev: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n_up {
+        let prefix_len: u64 = read_var_u32(mut r)?.to_u64()
+        let suffix: str = read_text(mut r)?
+        let kind_tag: u8 = read_u8(mut r)?
+        let hash: str = read_hash(mut r)?
+        let len: u64 = read_var_u64(mut r)?
+        let mtime_delta: i64 = read_var_i64(mut r)?
+        let mode: u32 = read_var_u32(mut r)?
+        let target: str = read_text(mut r)?
+        let ctime_delta: i64 = read_var_i64(mut r)?
+        let ino_delta: i64 = read_var_i64(mut r)?
+        let dev_delta: i64 = read_var_i64(mut r)?
+        let pack_index: u32 = read_var_u32(mut r)?
+        let offset: u64 = read_var_u64(mut r)?
+        let previous: str = if upserts.len() == 0u64 { "" } else { upserts[upserts.len() - 1u64].path.clone() }
+        if prefix_len > previous.len() || !char_boundary(previous, prefix_len) {
+            fail dene.error.Error.msg("invalid path prefix")
+        }
+        let path: str = previous[0..prefix_len].clone()
+        path.push(suffix)
+        let mtime: u64 = prev_mtime.wrapping_add(mtime_delta.to_u64())
+        let ctime: u64 = prev_ctime.wrapping_add(ctime_delta.to_u64())
+        let ino: u64 = prev_ino.wrapping_add(ino_delta.to_u64())
+        let dev: u64 = prev_dev.wrapping_add(dev_delta.to_u64())
+        prev_mtime = mtime
+        prev_ctime = ctime
+        prev_ino = ino
+        prev_dev = dev
+        let (mtime_set, mtime_secs, mtime_nanos) = time_from_u64(mtime)
+        let (ctime_set, ctime_secs, ctime_nanos) = time_from_u64(ctime)
+        upserts.push(ManifestEntry {
+            path,
+            kind: kind_from_tag(kind_tag),
+            hash,
+            len,
+            mtime_set,
+            mtime_secs,
+            mtime_nanos,
+            mode,
+            target,
+            ctime_set,
+            ctime_secs,
+            ctime_nanos,
+            ino,
+            dev,
+            pack: pack_index.to_u64(),
+            offset,
+        })
+        i += 1u64
+    }
+    let n_del: u64 = read_var_u64(mut r)?
+    let deletes: Vec<str> = []
+    for _ in 0..n_del {
+        deletes.push(read_text(mut r)?)
+    }
+    let n_du: u64 = read_var_u64(mut r)?
+    let dir_upserts: Vec<(str, u32)> = []
+    for _ in 0..n_du {
+        let p: str = read_text(mut r)?
+        let m: u32 = read_var_u32(mut r)?
+        dir_upserts.push((p, m))
+    }
+    let n_dd: u64 = read_var_u64(mut r)?
+    let dir_deletes: Vec<str> = []
+    for _ in 0..n_dd {
+        dir_deletes.push(read_text(mut r)?)
+    }
+    let n_packs: u64 = read_var_u64(mut r)?
+    let packs: Vec<u64> = []
+    for _ in 0..n_packs {
+        packs.push(read_var_u64(mut r)?)
+    }
+    let out_upserts: Vec<ManifestEntry> = []
+    for e in upserts {
+        let fixed: ManifestEntry = e.clone()
+        if fixed.pack != 0u64 {
+            if fixed.pack > packs.len() {
+                fail dene.error.Error.msg("invalid pack index")
+            }
+            fixed.pack = packs[(fixed.pack - 1u64)]
+        }
+        out_upserts.push(fixed)
+    }
+    Manifest { upserts: out_upserts, deletes, dir_upserts, dir_deletes }
+}
+
+pub fn encode_postcard(manifest: Manifest) -> Vec<u8> {
+    let w: Writer = Writer.new()
+    write_var_u64(mut w, manifest.upserts.len())
+    for e in manifest.upserts {
+        write_text(mut w, e.path.clone())
+        write_text(mut w, e.kind.clone())
+        write_text(mut w, e.hash.clone())
+        write_var_u64(mut w, e.len)
+        write_boolean(mut w, e.mtime_set)
+        write_var_u64(mut w, e.mtime_secs)
+        write_var_u32(mut w, e.mtime_nanos)
+        write_var_u32(mut w, e.mode)
+        write_text(mut w, e.target.clone())
+        write_boolean(mut w, e.ctime_set)
+        write_var_u64(mut w, e.ctime_secs)
+        write_var_u32(mut w, e.ctime_nanos)
+        write_var_u64(mut w, e.ino)
+        write_var_u64(mut w, e.dev)
+    }
+    write_var_u64(mut w, manifest.deletes.len())
+    for d in manifest.deletes { write_text(mut w, d.clone()) }
+    write_var_u64(mut w, manifest.dir_upserts.len())
+    for pair in manifest.dir_upserts {
+        let (p, m) = pair
+        write_text(mut w, p.clone())
+        write_var_u32(mut w, m)
+    }
+    write_var_u64(mut w, manifest.dir_deletes.len())
+    for d in manifest.dir_deletes { write_text(mut w, d.clone()) }
+    w.data
+}
+
+pub fn decode_postcard(payload: [u8]) -> Manifest fails { dene.error.Error } {
+    let r: Reader = Reader.new(payload)
+    let n_up: u64 = read_var_u64(mut r)?
+    let upserts: Vec<ManifestEntry> = []
+    for _ in 0..n_up {
+        let path: str = read_text(mut r)?
+        let kind: str = read_text(mut r)?
+        let hash: str = read_text(mut r)?
+        let len: u64 = read_var_u64(mut r)?
+        let mtime_set: bool = read_boolean(mut r)?
+        let mtime_secs: u64 = read_var_u64(mut r)?
+        let mtime_nanos: u32 = read_var_u32(mut r)?
+        let mode: u32 = read_var_u32(mut r)?
+        let target: str = read_text(mut r)?
+        let ctime_set: bool = read_boolean(mut r)?
+        let ctime_secs: u64 = read_var_u64(mut r)?
+        let ctime_nanos: u32 = read_var_u32(mut r)?
+        let ino: u64 = read_var_u64(mut r)?
+        let dev: u64 = read_var_u64(mut r)?
+        upserts.push(ManifestEntry {
+            path, kind, hash, len, mtime_set, mtime_secs, mtime_nanos, mode, target,
+            ctime_set, ctime_secs, ctime_nanos, ino, dev, pack: 0u64, offset: 0u64,
+        })
+    }
+    let n_del: u64 = read_var_u64(mut r)?
+    let deletes: Vec<str> = []
+    for _ in 0..n_del { deletes.push(read_text(mut r)?) }
+    let n_du: u64 = read_var_u64(mut r)?
+    let dir_upserts: Vec<(str, u32)> = []
+    for _ in 0..n_du {
+        let p: str = read_text(mut r)?
+        let m: u32 = read_var_u32(mut r)?
+        dir_upserts.push((p, m))
+    }
+    let n_dd: u64 = read_var_u64(mut r)?
+    let dir_deletes: Vec<str> = []
+    for _ in 0..n_dd { dir_deletes.push(read_text(mut r)?) }
+    Manifest { upserts, deletes, dir_upserts, dir_deletes }
+}
+
+fn parse_v2_entry(v: std.json.Value, mut out: Vec<ManifestEntry>) -> () fails { dene.error.Error } {
+    if !(v is .List { .. }) {
+        fail dene.error.Error.msg("invalid legacy manifest")
+    }
+    if dene.json.list_len(v.clone()) != 14u64 {
+        fail dene.error.Error.msg("invalid legacy manifest")
+    }
+    let path: str = field_str(v.clone(), 0u64)?
+    let kind: str = field_str(v.clone(), 1u64)?
+    let hash: str = field_str(v.clone(), 2u64)?
+    let len: u64 = field_u64(v.clone(), 3u64)?
+    let mtime_set: bool = field_bool(v.clone(), 4u64)?
+    let mtime_secs: u64 = field_u64(v.clone(), 5u64)?
+    let mtime_nanos: u32 = field_u64(v.clone(), 6u64)?.to_u32()
+    let mode: u32 = field_u64(v.clone(), 7u64)?.to_u32()
+    let target: str = field_str(v.clone(), 8u64)?
+    let ctime_set: bool = field_bool(v.clone(), 9u64)?
+    let ctime_secs: u64 = field_u64(v.clone(), 10u64)?
+    let ctime_nanos: u32 = field_u64(v.clone(), 11u64)?.to_u32()
+    let ino: u64 = field_u64(v.clone(), 12u64)?
+    let dev: u64 = field_u64(v.clone(), 13u64)?
+    out.push(ManifestEntry {
+        path, kind, hash, len, mtime_set, mtime_secs, mtime_nanos, mode, target,
+        ctime_set, ctime_secs, ctime_nanos, ino, dev, pack: 0u64, offset: 0u64,
+    })
+}
+
+priv fn field_value(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    dene.json.list_get(v, i)
+}
+
+priv fn field_str(v: std.json.Value, i: u64) -> str fails { dene.error.Error } {
+    match field_value(v, i) {
+        .Some(x) => match x {
+            .Str { value } => value,
+            _ => fail dene.error.Error.msg("invalid manifest field"),
+        },
+        .None => fail dene.error.Error.msg("invalid manifest field"),
+    }
+}
+
+priv fn field_u64(v: std.json.Value, i: u64) -> u64 fails { dene.error.Error } {
+    match field_value(v, i) {
+        .Some(x) => match x.as_u64() {
+            .Some(n) => n,
+            .None => fail dene.error.Error.msg("invalid manifest field"),
+        },
+        .None => fail dene.error.Error.msg("invalid manifest field"),
+    }
+}
+
+priv fn field_bool(v: std.json.Value, i: u64) -> bool fails { dene.error.Error } {
+    match field_value(v, i) {
+        .Some(x) => match x.as_bool() {
+            .Some(n) => n,
+            .None => fail dene.error.Error.msg("invalid manifest field"),
+        },
+        .None => fail dene.error.Error.msg("invalid manifest field"),
+    }
+}
+
+priv fn json_str_array(v: std.json.Value, key: str) -> Vec<str> fails { dene.error.Error } {
+    match dene.json.get(v, key) {
+        .None => [],
+        .Some(arr) => {
+            if !(arr is .List { .. }) {
+                fail dene.error.Error.msg("invalid manifest field ${key}")
+            }
+            let out: Vec<str> = []
+            for i in 0..dene.json.list_len(arr.clone()) {
+                match dene.json.list_get(arr, i) {
+                    .Some(x) => match x {
+                        .Str { value } => out.push(value),
+                        _ => fail dene.error.Error.msg("invalid manifest field ${key}"),
+                    },
+                    .None => (),
+                }
+            }
+            out
+        },
+    }
+}
+
+pub fn encode_json(manifest: Manifest) -> str {
+    let upserts: Vec<std.json.Value> = []
+    for e in manifest.upserts {
+        let row: Vec<std.json.Value> = [
+            .Str { value: e.path.clone() },
+            .Str { value: e.kind.clone() },
+            .Str { value: e.hash.clone() },
+            std.json.Value.from_u64(e.len),
+            .Bool { value: e.mtime_set },
+            std.json.Value.from_u64(e.mtime_secs),
+            std.json.Value.from_u64(e.mtime_nanos.to_u64()),
+            std.json.Value.from_u64(e.mode.to_u64()),
+            .Str { value: e.target.clone() },
+            .Bool { value: e.ctime_set },
+            std.json.Value.from_u64(e.ctime_secs),
+            std.json.Value.from_u64(e.ctime_nanos.to_u64()),
+            std.json.Value.from_u64(e.ino),
+            std.json.Value.from_u64(e.dev),
+        ]
+        upserts.push(dene.json.list_from(row))
+    }
+    let del: Vec<std.json.Value> = []
+    for d in manifest.deletes { del.push(.Str { value: d.clone() }) }
+    let du: Vec<std.json.Value> = []
+    for pair in manifest.dir_upserts {
+        let (p, m) = pair
+        let row: Vec<std.json.Value> = [.Str { value: p.clone() }, std.json.Value.from_u64(m.to_u64())]
+        du.push(dene.json.list_from(row))
+    }
+    let dd: Vec<std.json.Value> = []
+    for d in manifest.dir_deletes { dd.push(.Str { value: d.clone() }) }
+    let root: std.json.Value = dene.json.object_new()
+    root = dene.json.set(root, "upserts", dene.json.list_from(upserts))
+    root = dene.json.set(root, "deletes", dene.json.list_from(del))
+    root = dene.json.set(root, "dir_upserts", dene.json.list_from(du))
+    root = dene.json.set(root, "dir_deletes", dene.json.list_from(dd))
+    dene.json.encode(root)
+}
+
+pub fn decode_json(text: str) -> Manifest fails { dene.error.Error } {
+    let root: std.json.Value = dene.json.parse(text)?
+    if !dene.json.is_object(root.clone()) {
+        fail dene.error.Error.msg("invalid manifest JSON")
+    }
+    let upserts: Vec<ManifestEntry> = []
+    match dene.json.get(root.clone(), "upserts") {
+        .None => (),
+        .Some(arr) => {
+            if !(arr is .List { .. }) {
+                fail dene.error.Error.msg("invalid manifest upserts")
+            }
+            for i in 0..dene.json.list_len(arr.clone()) {
+                match dene.json.list_get(arr, i) {
+                    .Some(item) => parse_v2_entry(item, mut upserts)?,
+                    .None => (),
+                }
+            }
+        },
+    }
+    let deletes: Vec<str> = json_str_array(root.clone(), "deletes")?
+    let dir_deletes: Vec<str> = json_str_array(root.clone(), "dir_deletes")?
+    let dir_upserts: Vec<(str, u32)> = []
+    match dene.json.get(root, "dir_upserts") {
+        .None => (),
+        .Some(arr) => {
+            if !(arr is .List { .. }) {
+                fail dene.error.Error.msg("invalid manifest dir_upserts")
+            }
+            for i in 0..dene.json.list_len(arr.clone()) {
+                match dene.json.list_get(arr, i) {
+                    .Some(item) => {
+                        if dene.json.list_len(item.clone()) != 2u64 {
+                            fail dene.error.Error.msg("invalid manifest dir_upserts")
+                        }
+                        let p: str = field_str(item.clone(), 0u64)?
+                        let m: u32 = field_u64(item, 1u64)?.to_u32()
+                        dir_upserts.push((p, m))
+                    },
+                    .None => (),
+                }
+            }
+        },
+    }
+    Manifest { upserts, deletes, dir_upserts, dir_deletes }
+}
+
+fn has_magic(bytes: [u8], magic: [u8]) -> bool {
+    std.bytes.starts_with(bytes, magic)
+}
+
+pub fn load_manifest(root: str, id: str) -> Manifest needs { dene.Host } fails { dene.error.Error } {
+    let path: str = manifest_path(root, id)
+    let bytes: Vec<u8> = try {
+        dene.fs.read(path.clone())?
+    } catch {
+        e => fail dene.error.Error.msg("cannot read checkpoint manifest ${path}: ${dene.error.Error.text(e)}"),
+    }
+    let m3: [u8] = b"DENE-MF3\n"
+    let m2: [u8] = b"DENE-MF2\n"
+    if has_magic(bytes.view_of(), m3) {
+        let payload: [u8] = bytes[9..]
+        let got: Result<Manifest, dene.error.Error> = try {
+            .Ok(decode_v3(payload)?)
+        } catch {
+            e => .Err(e),
+        }
+        match got {
+            .Ok(m) => return m,
+            .Err(e) => fail dene.error.Error.msg("corrupt checkpoint manifest ${path}: ${dene.error.Error.text(e)}"),
+        }
+    }
+    if has_magic(bytes.view_of(), m2) {
+        let payload: [u8] = bytes[9..]
+        let got: Result<Manifest, dene.error.Error> = try {
+            .Ok(decode_postcard(payload)?)
+        } catch {
+            e => .Err(e),
+        }
+        match got {
+            .Ok(m) => return m,
+            .Err(e) => fail dene.error.Error.msg("corrupt checkpoint manifest ${path}: ${dene.error.Error.text(e)}"),
+        }
+    }
+    let text: Result<str, dene.error.Error> = try {
+        .Ok(std.bytes.to_str(bytes)?)
+    } catch {
+        e => .Err(dene.error.Error.msg("invalid UTF-8")),
+    }
+    match text {
+        .Err(e) => fail dene.error.Error.msg("corrupt checkpoint manifest ${path}: ${dene.error.Error.text(e)}"),
+        .Ok(s) => {
+            let got: Result<Manifest, dene.error.Error> = try {
+                .Ok(decode_json(s)?)
+            } catch {
+                e => .Err(e),
+            }
+            match got {
+                .Ok(m) => m,
+                .Err(e) => fail dene.error.Error.msg("corrupt checkpoint manifest ${path}: ${dene.error.Error.text(e)}"),
+            }
+        },
+    }
+}
+
+pub fn atomic_write(path: str, content: [u8]) -> () needs { dene.Host } fails { dene.error.Error } {
+    let name: str = match dene.paths.file_name(path.clone()) {
+        .Some(n) => n,
+        .None => "",
+    }
+    let parent: str = match dene.paths.parent(path.clone()) {
+        .Some(p) => p,
+        .None => ".",
+    }
+    let pid: u32 = std.sys.Process.pid()
+    let tmp: str = dene.paths.join(parent, ".${name}.tmp-${pid}")
+    let written: Result<(), dene.error.Error> = try {
+        dene.fs.write(tmp.clone(), content)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match written {
+        .Err(e) => fail dene.error.Error.msg("cannot write ${path}: ${dene.error.Error.text(e)}"),
+        .Ok(_) => (),
+    }
+    let renamed: Result<(), dene.error.Error> = try {
+        dene.fs.rename(tmp.clone(), path.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match renamed {
+        .Ok(_) => (),
+        .Err(e) => {
+            dene.fs.remove_quiet(tmp)
+            fail dene.error.Error.msg("cannot write ${path}: ${dene.error.Error.text(e)}")
+        },
+    }
+}
+
+pub fn write_manifest(root: str, id: str, manifest: Manifest) -> () needs { dene.Host } fails { dene.error.Error } {
+    let bytes: Vec<u8> = encode_v3(manifest)
+    atomic_write(manifest_path(root, id), bytes.view_of())?
+}
+
+pub fn write_sidecar(root: str, id: str, meta: dene.checkpoint.Meta) -> () needs { dene.Host } fails { dene.error.Error } {
+    let path: str = dene.paths.join(root, "${id}.json")
+    let text: str = dene.checkpoint.encode_meta_json(meta)
+    atomic_write(path, text)?
+}
+
+pub fn remove_meta_files(root: str, id: str) -> () needs { dene.Host } {
+    dene.fs.remove_quiet(manifest_path(root.clone(), id.clone()))
+    dene.fs.remove_quiet(dene.paths.join(root, "${id}.json"))
+}
+
+
+pub fn full_chain(root: str, key: str) -> Vec<(str, dene.checkpoint.Meta)> needs { dene.Host } {
+    full_chain_in(dene.checkpoint.read_metas(root), key)
+}
+
+pub fn full_chain_in(metas: Vec<(str, dene.checkpoint.Meta)>, key: str) -> Vec<(str, dene.checkpoint.Meta)> {
+    let chain: Vec<(str, dene.checkpoint.Meta)> = []
+    for pair in metas {
+        let (id, meta) = pair
+        if meta.kind == "full" && meta.workspace == key {
+            chain.push((id.clone(), meta.clone()))
+        }
+    }
+    chain.sort_by { a, b => dene.checkpoint.pair_cmp(a.clone(), b.clone()) }
+    chain
+}
+
+pub fn apply_manifest(mut files: std.Map<str, ResolvedEntry>, mut dirs: std.Map<str, u32>, manifest: Manifest) -> () {
+    for entry in manifest.upserts {
+        let (path, resolved) = manifest_entry_resolved(entry)
+        files.insert(path, resolved)
+    }
+    for rel in manifest.deletes {
+        let _ = files.remove(rel)
+    }
+    for pair in manifest.dir_upserts {
+        let (rel, mode) = pair.clone()
+        dirs.insert(rel.clone(), mode)
+    }
+    for rel in manifest.dir_deletes {
+        let _ = dirs.remove(rel)
+    }
+    ()
+}
+
+pub fn resolve_chain(root: str, chain: Vec<(str, dene.checkpoint.Meta)>) -> ResolvedState needs { dene.Host } fails { dene.error.Error } {
+    let files: std.Map<str, ResolvedEntry> = std.Map.new<str, ResolvedEntry>()
+    let dirs: std.Map<str, u32> = std.Map.new<str, u32>()
+    for pair in chain {
+        let (id, meta) = pair
+        let manifest: Manifest = load_manifest(root, id.clone())?
+        apply_manifest(mut files, mut dirs, manifest)
+    }
+    ResolvedState { files, dirs }
+}
+
+pub fn delta_map(root: str, id: str) -> std.Map<str, ResolvedEntry> needs { dene.Host } fails { dene.error.Error } {
+    let manifest: Manifest = load_manifest(root, id)?
+    let files: std.Map<str, ResolvedEntry> = std.Map.new<str, ResolvedEntry>()
+    let dirs: std.Map<str, u32> = std.Map.new<str, u32>()
+    apply_manifest(mut files, mut dirs, manifest)
+    files
+}
+
+pub fn compose_manifests(first: Manifest, second: Manifest) -> Manifest {
+    let files: std.Map<str, Option<ManifestEntry>> = std.Map.new<str, Option<ManifestEntry>>()
+    let dirs: std.Map<str, Option<u32>> = std.Map.new<str, Option<u32>>()
+    for e in first.upserts { files.insert(e.path.clone(), .Some(e.clone())) }
+    for p in first.deletes { files.insert(p.clone(), .None) }
+    for pair in first.dir_upserts {
+        let (p, m) = pair
+        dirs.insert(p.clone(), .Some(m))
+    }
+    for p in first.dir_deletes { dirs.insert(p.clone(), .None) }
+    for e in second.upserts { files.insert(e.path.clone(), .Some(e.clone())) }
+    for p in second.deletes { files.insert(p.clone(), .None) }
+    for pair in second.dir_upserts {
+        let (p, m) = pair
+        dirs.insert(p.clone(), .Some(m))
+    }
+    for p in second.dir_deletes { dirs.insert(p.clone(), .None) }
+    let out: Manifest = Manifest.empty()
+    let fkeys: Vec<str> = files.keys()
+    fkeys.sort()
+    for p in fkeys {
+        match files.lookup_str(p.clone()) {
+            .Some(opt) => match opt {
+                .Some(e) => out.upserts.push(e.clone()),
+                .None => out.deletes.push(p.clone()),
+            },
+            .None => (),
+        }
+    }
+    let dkeys: Vec<str> = dirs.keys()
+    dkeys.sort()
+    for p in dkeys {
+        match dirs.lookup_str(p.clone()) {
+            .Some(opt) => match opt {
+                .Some(m) => out.dir_upserts.push((p.clone(), m)),
+                .None => out.dir_deletes.push(p.clone()),
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn drop_full(root: str, key: str, id: str) -> () needs { dene.Host } fails { dene.error.Error } {
+    let chain: Vec<(str, dene.checkpoint.Meta)> = full_chain(root.clone(), key)
+    let pos_opt: Option<u64> = .None
+    for i in 0..chain.len() {
+        if chain[i].0 == id {
+            pos_opt = .Some(i)
+            break
+        }
+    }
+    match pos_opt {
+        .Some(pos) => {
+            if pos + 1u64 < chain.len() {
+                let succ_id: str = chain[(pos + 1u64)].0.clone()
+                let dropped: Manifest = load_manifest(root.clone(), id.clone())?
+                let succ: Manifest = load_manifest(root.clone(), succ_id.clone())?
+                let composed: Manifest = compose_manifests(dropped, succ)
+                write_manifest(root.clone(), succ_id, composed)?
+            }
+        },
+        .None => (),
+    }
+    remove_meta_files(root, id)
+}
+
+pub fn resolved_for(root: str, key: str, id: str) -> ResolvedState needs { dene.Host } fails { dene.error.Error } {
+    let chain: Vec<(str, dene.checkpoint.Meta)> = full_chain(root.clone(), key)
+    let pos_opt: Option<u64> = .None
+    for i in 0..chain.len() {
+        if chain[i].0 == id {
+            pos_opt = .Some(i)
+            break
+        }
+    }
+    let pos: u64 = match pos_opt {
+        .Some(v) => v,
+        .None => fail dene.error.Error.msg("unknown checkpoint ${id}"),
+    }
+    let prefix: Vec<(str, dene.checkpoint.Meta)> = []
+    for i in 0..=pos {
+        prefix.push((chain[i].0.clone(), chain[i].1.clone()))
+    }
+    resolve_chain(root, prefix)?
+}
+
+pub fn resolved_entry_map(files: std.Map<str, ResolvedEntry>) -> std.Map<str, dene.diff_engine.EntryKind> {
+    let out: std.Map<str, dene.diff_engine.EntryKind> = std.Map.new<str, dene.diff_engine.EntryKind>()
+    let keys: Vec<str> = files.keys()
+    for rel in keys {
+        match files.lookup_str(rel.clone()) {
+            .Some(entry) => out.insert(rel.clone(), entry.entry.clone()),
+            .None => (),
+        }
+    }
+    out
+}
+
+
+pub fn path_strings(paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths { out.push(p.clone()) }
+    out
+}
+
+pub fn preimage_kind(workspace: str, rel: str) -> dene.diff_engine.EntryKind needs { dene.Host } fails { dene.error.Error } {
+    let src: str = dene.paths.join(workspace, rel.clone())
+    let st: Result<std.sys.Stat, dene.error.Error> = try {
+        .Ok(dene.fs.stat(src.clone())?)
+    } catch {
+        e => .Err(dene.error.Error.msg("cannot capture ${rel}: ${dene.error.Error.text(e)}")),
+    }
+    let info: std.sys.Stat = match st {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    if info.kind is .Symlink {
+        let target: Result<str, dene.error.Error> = try {
+            .Ok(dene.fs.read_link(src.clone())?)
+        } catch {
+            e => .Err(dene.error.Error.msg("cannot capture ${rel}: ${dene.error.Error.text(e)}")),
+        }
+        match target {
+            .Ok(t) => .Symlink { target: t },
+            .Err(e) => fail e,
+        }
+    } else if dene.diff_engine.is_fifo_stat(info) {
+        .Fifo { mode: info.mode.to_u32() }
+    } else {
+        dene.diff_engine.file_entry_of(info)
+    }
+}
+
+pub fn same_content(retained: ResolvedEntry, current: str) -> bool needs { dene.Host } {
+    let st: Result<std.sys.Stat, dene.error.Error> = try {
+        .Ok(dene.fs.stat(current.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let md: std.sys.Stat = match st {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if dene.diff_engine.file_entry_of(md) == retained.entry {
+        return true
+    }
+    let mode: u32 = match retained.entry {
+        .File { mode, .. } => mode,
+        _ => return false,
+    }
+    if retained.hash.len() == 0u64 || md.mode.to_u32() != mode {
+        return false
+    }
+    match dene.sha256.hash_file_hex(current) {
+        .Some(hash) => hash == retained.hash,
+        .None => false,
+    }
+}
+
+pub fn status_delta(meta: dene.checkpoint.Meta, pre: std.Map<str, ResolvedEntry>, root: str, workspace: str) -> dene.diff_engine.DiffReport needs { dene.Host } fails { dene.error.Error } {
+    let report: dene.diff_engine.DiffReport = dene.diff_engine.DiffReport.empty()
+    let rels: Vec<str> = pre.keys()
+    rels.sort()
+    for rel in rels {
+        let retained: ResolvedEntry = match pre.lookup_str(rel.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let current: str = dene.paths.join(workspace, rel.clone())
+        match retained.entry {
+            .Symlink { target } => {
+                let same: bool = try {
+                    let t: str = dene.fs.read_link(current.clone())?
+                    t == target
+                } catch {
+                    dene.error.Error.Io { .. } => false,
+                    dene.error.Error.Msg { .. } => false,
+                }
+                if !same {
+                    if dene.fs.exists(current) { report.modified.push(rel.clone()) }
+                    else { report.deleted.push(rel.clone()) }
+                }
+            },
+            .Fifo { mode } => {
+                let st: Result<std.sys.Stat, dene.error.Error> = try {
+                    .Ok(dene.fs.stat(current.clone())?)
+                } catch {
+                    e => .Err(e),
+                }
+                match st {
+                    .Err(_) => report.deleted.push(rel.clone()),
+                    .Ok(v) => {
+                        if dene.diff_engine.is_fifo_stat(v) && v.mode.to_u32() == mode {
+                        } else {
+                            report.modified.push(rel.clone())
+                        }
+                    },
+                }
+            },
+            .File { .. } => {
+                if !dene.fs.exists(current.clone()) {
+                    report.deleted.push(rel.clone())
+                } else if !same_content(retained, current) {
+                    report.modified.push(rel.clone())
+                }
+            },
+        }
+    }
+    for rel in meta.added {
+        if dene.fs.exists(dene.paths.join(workspace, rel.clone())) {
+            report.added.push(rel.clone())
+        }
+    }
+    for rel in meta.added_dirs {
+        let ok: bool = try {
+            let st = dene.fs.stat(dene.paths.join(workspace, rel.clone()))?
+            st.kind is .Dir
+        } catch {
+            dene.error.Error.Io { .. } => false,
+            dene.error.Error.Msg { .. } => false,
+        }
+        if ok { report.added_dirs.push(rel.clone()) }
+    }
+    for rel in meta.deleted_dirs {
+        if !dene.fs.exists(dene.paths.join(workspace, rel.clone())) {
+            report.deleted_dirs.push(rel.clone())
+        }
+    }
+    report
+}
+
+pub fn resolved_file_ref(root: str, workspace: str, rel: str, entry: ResolvedEntry) -> dene.diff_engine.FileRef {
+    if entry.pack != 0u64 {
+        let len: u64 = match entry.entry {
+            .File { len, .. } => len,
+            _ => 0u64,
+        }
+        return .Packed {
+            path: dene.checkpoint.pack.pack_path(root, entry.pack),
+            offset: entry.offset,
+            len,
+        }
+    }
+    if entry.hash.len() > 0u64 {
+        .Path { path: dene.checkpoint.store.blob_path(root, entry.hash.clone()) }
+    } else {
+        .Path { path: dene.paths.join(workspace, rel) }
+    }
+}
+
+pub fn place_resolved(
+    files: std.Map<str, ResolvedEntry>,
+    root: str,
+    workspace: str,
+    rel: str,
+    mut created_dirs: std.Set<str>,
+) -> () needs { dene.Host } fails { dene.error.Error } {
+    let dst: str = dene.paths.join(workspace.clone(), rel.clone())
+    dene.diff_engine.prepare_parent(dst, mut created_dirs)?
+    place_resolved_ready(files, root, workspace, rel)?
+}
+
+fn place_resolved_ready(
+    files: std.Map<str, ResolvedEntry>,
+    root: str,
+    workspace: str,
+    rel: str,
+) -> () needs { dene.Host } fails { dene.error.Error } {
+    let entry: ResolvedEntry = match files.lookup_str(rel.clone()) {
+        .Some(v) => v,
+        .None => fail dene.error.Error.msg("missing resolved entry"),
+    }
+    match entry.entry {
+        .File { len, mode, .. } => {
+            if entry.pack != 0u64 {
+                let bytes: Result<Vec<u8>, dene.error.Error> = try {
+                    .Ok(dene.checkpoint.pack.read_packed(root.clone(), entry.pack, entry.offset, len)?)
+                } catch {
+                    e => .Err(dene.error.Error.msg("cannot read: checkpoint blob for ${rel} was replaced")),
+                }
+                let payload: Vec<u8> = match bytes {
+                    .Ok(v) => v,
+                    .Err(e) => fail e,
+                }
+                return dene.diff_engine.place_bytes_at(workspace, rel, payload.view_of(), mode)?
+            }
+            let blob: str = dene.checkpoint.store.blob_path(root, entry.hash.clone())
+            let replaced: bool = try {
+                let st: std.sys.Stat = dene.fs.stat(blob.clone())?
+                st.kind is .Symlink || !(st.kind is .File) || st.len != len
+            } catch {
+                dene.error.Error.Io { .. } => true,
+                dene.error.Error.Msg { .. } => true,
+            }
+            if replaced {
+                fail dene.error.Error.msg("cannot read: checkpoint blob for ${rel} was replaced")
+            }
+            dene.diff_engine.place_entry_from(blob, workspace, rel.clone())?
+            let changed: Result<(), dene.error.Error> = try {
+                dene.sys.chmod(dene.paths.join(workspace.clone(), rel.clone()), mode)?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            match changed { .Ok(_) => (), .Err(_) => () }
+            ()
+        },
+        .Symlink { target } => {
+            dene.diff_engine.place_special_entry(
+                workspace, rel, "create symlink",
+                dene.diff_engine.Special.Symlink { target },
+            )?
+        },
+        .Fifo { mode } => {
+            dene.diff_engine.place_special_entry(
+                workspace, rel, "create fifo",
+                dene.diff_engine.Special.Fifo { mode },
+            )?
+        },
+    }
+}
+
+pub fn restore_delta(
+    meta: dene.checkpoint.Meta,
+    pre: std.Map<str, ResolvedEntry>,
+    root: str,
+    workspace: str,
+) -> dene.diff_engine.DiffReport needs { dene.Host } fails { dene.error.Error } {
+    let before: dene.diff_engine.DiffReport = status_delta(meta, pre, root, workspace)?
+    let created_dirs: std.Set<str> = std.Set.new<str>()
+    let rels: Vec<str> = pre.keys()
+    rels.sort()
+    for rel in rels {
+        let placed: Result<(), dene.error.Error> = try {
+            place_resolved(pre, root, workspace, rel.clone(), mut created_dirs)?
+            .Ok(())
+        } catch {
+            e => .Err(dene.error.Error.msg("cannot restore ${rel}: ${dene.error.Error.text(e)}")),
+        }
+        match placed { .Ok(_) => (), .Err(e) => fail e }
+    }
+    for rel in meta.added {
+        let path: str = dene.paths.join(workspace, rel.clone())
+        let ok_not_dir: bool = try {
+            let st: std.sys.Stat = dene.fs.stat(path.clone())?
+            !(st.kind is .Dir)
+        } catch {
+            dene.error.Error.Io { .. } => false,
+            dene.error.Error.Msg { .. } => false,
+        }
+        if ok_not_dir { dene.fs.remove_quiet(path) }
+    }
+    for rel in meta.deleted_dirs {
+        let dst: str = dene.paths.join(workspace, rel.clone())
+        let made: Result<(), dene.error.Error> = try {
+            dene.fs.make_dir_all(dst.clone())?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match made {
+            .Ok(_) => (),
+            .Err(e) => fail dene.error.Error.msg("cannot restore ${rel}: ${dene.error.Error.text(e)}"),
+        }
+    }
+    let added_dirs: Vec<str> = []
+    for rel in meta.added_dirs { added_dirs.push(rel.clone()) }
+    added_dirs.sort_by { a, b => dene.paths.component_count(b).cmp(dene.paths.component_count(a)) }
+    for rel in added_dirs {
+        let removed: Result<(), dene.error.Error> = try {
+            .Ok(dene.fs.remove_dir(dene.paths.join(workspace, rel.clone()))?)
+        } catch {
+            e => .Err(e),
+        }
+        let _ = removed
+    }
+    ()
+
+    dene.diff_engine.DiffReport {
+        incomplete: false,
+        added: before.deleted,
+        modified: before.modified,
+        deleted: before.added,
+        added_dirs: before.deleted_dirs,
+        deleted_dirs: before.added_dirs,
+    }
+}
+
+pub fn apply_resolved(
+    files: std.Map<str, ResolvedEntry>,
+    dirs: std.Map<str, u32>,
+    root: str,
+    workspace: str,
+    report: dene.diff_engine.DiffReport,
+) -> Vec<(str, str)> needs { dene.Host } {
+    let failures: Vec<(str, str)> = dene.diff_engine.apply_deletions(workspace.clone(), report.deleted, report.deleted_dirs)
+    let created_dirs: std.Set<str> = std.Set.new<str>()
+    for rel in report.added {
+        let dst: str = dene.paths.join(workspace, rel.clone())
+        let res: Result<(), dene.error.Error> = try {
+            dene.diff_engine.prepare_parent(dst, mut created_dirs)?
+            place_resolved_ready(files, root, workspace, rel.clone())?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Ok(_) => (),
+            .Err(e) => failures.push((rel.clone(), dene.error.Error.text(e))),
+        }
+    }
+    for rel in report.modified {
+        let dst: str = dene.paths.join(workspace, rel.clone())
+        let res: Result<(), dene.error.Error> = try {
+            dene.diff_engine.prepare_parent(dst, mut created_dirs)?
+            place_resolved_ready(files, root, workspace, rel.clone())?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Ok(_) => (),
+            .Err(e) => failures.push((rel.clone(), dene.error.Error.text(e))),
+        }
+    }
+    let added_dirs: Vec<str> = []
+    for rel in report.added_dirs { added_dirs.push(rel.clone()) }
+    added_dirs.sort_by { a, b => dene.paths.component_count(a).cmp(dene.paths.component_count(b)) }
+    for rel in added_dirs {
+        let dst: str = dene.paths.join(workspace, rel.clone())
+        let made: Result<(), dene.error.Error> = try {
+            dene.fs.make_dir_all(dst.clone())?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match made {
+            .Ok(_) => {
+                let mode: u32 = match dirs.lookup_str(rel.clone()) {
+                    .Some(v) => v,
+                    .None => 0o755u32,
+                }
+                let ch: Result<(), dene.error.Error> = try {
+                    dene.sys.chmod(dst.clone(), mode)?
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                }
+                match ch { .Ok(_) => (), .Err(_) => () }
+            },
+            .Err(e) => failures.push((rel.clone(), "cannot create directory: ${dene.error.Error.text(e)}".clone())),
+        }
+    }
+    failures
+}
+
+pub fn restore_manifest(
+    files: std.Map<str, ResolvedEntry>,
+    dirs: std.Map<str, u32>,
+    root: str,
+    workspace: str,
+) -> dene.diff_engine.DiffReport needs { dene.Host } fails { dene.error.Error } {
+    let excludes: Vec<str> = dene.cache_bypass.diff_excludes(workspace.clone(), true)
+    let ws: dene.diff_engine.Collected = dene.diff_engine.collect(workspace.clone(), excludes)
+    if ws.incomplete {
+        fail dene.error.Error.msg("cannot restore: unreadable entries in workspace; left unchanged")
+    }
+    let trust: bool = dene.diff_engine.mtime_trusted(workspace.clone())
+    let target: dene.diff_engine.Collected = dene.diff_engine.Collected {
+        files: resolved_entry_map(files.clone()),
+        dirs: dirs.clone(),
+        incomplete: false,
+    }
+    let report: dene.diff_engine.DiffReport = dene.diff_engine.diff_collected(
+        ws, target,
+        { rel => dene.diff_engine.FileRef.Path { path: dene.paths.join(workspace.clone(), rel) } },
+        { rel => resolved_file_ref(root.clone(), workspace.clone(), rel.clone(), match files.lookup_str(rel) { .Some(v) => v, .None => ResolvedEntry { entry: .Fifo { mode: 0u32 }, hash: "", pack: 0u64, offset: 0u64 } }) },
+        trust, true,
+    )
+    let failures: Vec<(str, str)> = apply_resolved(files, dirs, root, workspace, report)
+    if failures.len() == 0u64 {
+        report
+    } else {
+        let first_rel: str = failures[0].0.clone()
+        let first_msg: str = failures[0].1.clone()
+        fail dene.error.Error.msg("restore incomplete: ${failures.len()} file(s) failed; first: ${first_rel}: ${first_msg}")
+    }
+}
+
+priv enum ProbeOutcome {
+    Unchanged,
+    Changed { hash: str },
+    Rehash,
+}
+
+priv fn probe_touched(prev: ResolvedEntry, entry: dene.diff_engine.EntryKind, ws_path: str) -> ProbeOutcome needs { dene.Host } {
+    match (prev.entry, entry) {
+        (.File { len: pl, mode: pm, .. }, .File { len: cl, mode: cm, .. }) => {
+            if pl == cl && pm == cm && prev.hash.len() > 0u64 {
+                match dene.sha256.hash_file_hex(ws_path) {
+                    .Some(hash) => if hash == prev.hash { .Unchanged } else { .Changed { hash } },
+                    .None => .Rehash,
+                }
+            } else {
+                .Rehash
+            }
+        },
+        _ => .Rehash,
+    }
+}
+
+pub fn capture_entries(
+    root: str,
+    workspace: str,
+    pending: Vec<(str, dene.diff_engine.EntryKind, Option<str>)>,
+) -> Vec<ManifestEntry> needs { dene.Host } fails { dene.error.Error } {
+    let small_count: u64 = 0u64
+    for item in pending {
+        let (rel, entry, pre) = item
+        match entry {
+            .File { len, .. } => if len <= dene.checkpoint.pack.PACK_MAX_FILE { small_count += 1u64 },
+            _ => (),
+        }
+    }
+    let pack_mode: bool = small_count >= dene.checkpoint.pack.PACK_MIN_SMALL_FILES
+    let builder: dene.checkpoint.pack.PackBuilder = dene.checkpoint.pack.PackBuilder.new(root.clone())
+    // shortcut: no Drop in Blood; defer aborts any unfinished pack temp on error,
+    // and finish() clears tmp on success.
+    defer { dene.checkpoint.pack.PackBuilder.abort(mut builder) }
+    let registry: std.Map<str, (u64, u64)> = std.Map.new<str, (u64, u64)>()
+    let shards: std.Set<str> = std.Set.new<str>()
+    let out: Vec<ManifestEntry> = []
+    for item in pending {
+        let (rel, entry, precomputed) = item
+        match entry {
+            .File { len, .. } => {
+                let src: str = dene.paths.join(workspace, rel.clone())
+                if pack_mode && len <= dene.checkpoint.pack.PACK_MAX_FILE {
+                    let bytes: Vec<u8> = try {
+                        dene.fs.read(src.clone())?
+                    } catch {
+                        e => fail dene.error.Error.msg("cannot capture ${rel}: unreadable"),
+                    }
+                    let hash: str = match precomputed {
+                        .Some(h) => h,
+                        .None => dene.sha256.hash_bytes_hex(bytes.view_of()),
+                    }
+                    let loc: (u64, u64) = match registry.lookup_str(hash.clone()) {
+                        .Some(found) => found,
+                        .None => {
+                            let appended = builder.append(bytes.view_of())?
+                            registry.insert(hash.clone(), appended)
+                            appended
+                        },
+                    }
+                    let me: ManifestEntry = entry_to_manifest(rel.clone(), entry, hash)
+                    me.pack = loc.0
+                    me.offset = loc.1
+                    out.push(me)
+                } else {
+                    let found: Option<str> = match precomputed {
+                        .Some(h) => dene.checkpoint.store.materialize_blob_with_hash(root, src.clone(), h, mut shards),
+                        .None => dene.checkpoint.store.materialize_blob(root, src.clone(), mut shards),
+                    }
+                    match found {
+                        .Some(h) => out.push(entry_to_manifest(rel.clone(), entry, h)),
+                        .None => fail dene.error.Error.msg("cannot capture ${rel}: unreadable"),
+                    }
+                }
+            },
+            _ => out.push(entry_to_manifest(rel.clone(), entry, "")),
+        }
+    }
+    if pack_mode {
+        builder.finish()?
+    }
+    out
+}
+
+pub fn create_at(root: str, workspace: str, label: str, origin: str) -> dene.checkpoint.Meta needs { dene.Host } fails { dene.error.Error } {
+    let key: str = dene.checkpoint.workspace_key(workspace.clone())
+    let metas: Vec<(str, dene.checkpoint.Meta)> = dene.checkpoint.read_metas(root.clone())
+    match dene.checkpoint.find_meta_in(metas.clone(), key.clone(), label.clone()) {
+        .Some(_) => fail dene.error.Error.msg("checkpoint ${label} already exists for this workspace"),
+        .None => (),
+    }
+    let id: str = dene.checkpoint.new_id()
+    let excludes: Vec<str> = dene.cache_bypass.diff_excludes(workspace.clone(), true)
+    let chain: Vec<(str, dene.checkpoint.Meta)> = full_chain_in(metas, key.clone())
+    let prev: ResolvedState = resolve_chain(root.clone(), chain.clone())?
+    let ws: Result<dene.diff_engine.Collected, dene.error.Error> = try {
+        .Ok(dene.diff_engine.collect_strict(workspace.clone(), excludes)?)
+    } catch {
+        e => .Err(dene.error.Error.msg("cannot create checkpoint: ${dene.error.Error.text(e)}")),
+    }
+    let cur: dene.diff_engine.Collected = match ws {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    let manifest: Manifest = Manifest.empty()
+    let pending: Vec<(str, dene.diff_engine.EntryKind, Option<str>)> = []
+    let dsorted: Vec<str> = cur.dirs.keys()
+    dsorted.sort()
+    for rel in dsorted {
+        let mode: u32 = match cur.dirs.lookup_str(rel.clone()) { .Some(v) => v, .None => 0u32 }
+        match prev.dirs.lookup_str(rel.clone()) {
+            .Some(pm) => if pm != mode { manifest.dir_upserts.push((rel.clone(), mode)) },
+            .None => manifest.dir_upserts.push((rel.clone(), mode)),
+        }
+    }
+    let pdkeys: Vec<str> = prev.dirs.keys()
+    pdkeys.sort()
+    for rel in pdkeys {
+        if !cur.dirs.contains_str(rel.clone()) {
+            manifest.dir_deletes.push(rel.clone())
+        }
+    }
+    let sorted_files: Vec<str> = cur.files.keys()
+    sorted_files.sort()
+    for rel in sorted_files {
+        let entry: dene.diff_engine.EntryKind = match cur.files.lookup_str(rel.clone()) { .Some(v) => v, .None => continue }
+        let ws_path: str = dene.paths.join(workspace, rel.clone())
+        match prev.files.lookup_str(rel.clone()) {
+            .Some(prev_entry) => {
+                if prev_entry.entry == entry {
+                } else {
+                    match probe_touched(prev_entry.clone(), entry.clone(), ws_path.clone()) {
+                        .Unchanged => {
+                            let me: ManifestEntry = entry_to_manifest(rel.clone(), entry, prev_entry.hash.clone())
+                            me.pack = prev_entry.pack
+                            me.offset = prev_entry.offset
+                            manifest.upserts.push(me.clone())
+                        },
+                        .Changed { hash } => pending.push((rel.clone(), entry, .Some(hash))),
+                        .Rehash => pending.push((rel.clone(), entry, .None)),
+                    }
+                }
+            },
+            .None => pending.push((rel.clone(), entry, .None)),
+        }
+    }
+    let prev_fkeys: Vec<str> = prev.files.keys()
+    prev_fkeys.sort()
+    for rel in prev_fkeys {
+        if !cur.files.contains_str(rel.clone()) {
+            manifest.deletes.push(rel.clone())
+        }
+    }
+    let captured: Vec<ManifestEntry> = capture_entries(root.clone(), workspace.clone(), pending)?
+    for me in captured { manifest.upserts.push(me.clone()) }
+    manifest.upserts.sort_by { a, b => a.path.cmp(b.path) }
+    if origin == "turn" && chain.len() > 0u64
+        && manifest.upserts.len() == 0u64 && manifest.deletes.len() == 0u64
+        && manifest.dir_upserts.len() == 0u64 && manifest.dir_deletes.len() == 0u64
+    {
+        fail dene.error.Error.msg("turn checkpoint unchanged")
+    }
+    write_manifest(root.clone(), id.clone(), manifest)?
+    let meta: dene.checkpoint.Meta = dene.checkpoint.Meta {
+        label: label.clone(),
+        workspace: key,
+        created: dene.checkpoint.now_secs(),
+        origin: origin.clone(),
+        kind: "full",
+        added: [],
+        added_dirs: [],
+        deleted_dirs: [],
+    }
+    write_sidecar(root, id, meta)?
+    meta
+}

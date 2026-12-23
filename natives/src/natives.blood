@@ -1,0 +1,19 @@
+/// Native FFI bindings isolated in a dependency package so the root
+/// binary can opt in with `allow_ffi: true`.
+namespace dene.natives
+
+pub shareable extern service RawSys {
+    fn clonefile(src: std.ffi.CStr, dst: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "clonefile";
+    fn mkfifo(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+    fn geteuid() -> u32 = "geteuid";
+    fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    fn link(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "link";
+}
+
+pub shareable extern service Sig {
+    fn install() -> i32 = "dene_signal_install";
+    fn set_mode(mode: i32) = "dene_signal_mode";
+    fn pending() -> i32 = "dene_signal_pending";
+    fn clear() = "dene_signal_clear";
+}

@@ -1,0 +1,968 @@
+fn ic_reset_stdin() needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    let left: u64 = std.sys.Stdio.Capture.stdin_left()
+    while left > 0u64 {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let max: u64 = if left > 4096u64 { 4096u64 } else { left }
+        let got_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Stdio.read_in_max(mut chunk, max)?)
+        } catch {
+            e => .Err(e),
+        }
+        let got: u64 = match got_res { .Ok(v) => v, .Err(_) => 0u64 }
+        if got == 0u64 { break }
+        left -= got
+    }
+}
+
+fn ic_path(p: dene.test_support.Proj, rel: str) -> str {
+    dene.paths.join(p.dir, rel)
+}
+
+fn ic_dene(
+    p: dene.test_support.Proj,
+    args: [str],
+    stdin: str,
+) -> dene.test_support.Out needs { dene.Host, std.sys.Stdio.CaptureControl } {
+    ic_reset_stdin()
+    dene.test_support.dene(p, args, stdin)
+}
+
+fn ic_dene_env(
+    p: dene.test_support.Proj,
+    args: [str],
+    extra: [(str, str)],
+    stdin: str,
+) -> dene.test_support.Out needs { dene.Host, std.sys.Stdio.CaptureControl } {
+    ic_reset_stdin()
+    dene.test_support.dene_env(p, args, extra, stdin)
+}
+
+fn ic_parse(out: dene.test_support.Out) -> std.json.Value {
+    let parsed: Result<std.json.Value, dene.error.Error> = try {
+        .Ok(dene.json.parse(out.stdout.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => { assert false; .Null },
+    }
+}
+
+fn ic_jget(v: std.json.Value, key: str) -> std.json.Value {
+    match dene.json.get(v, key.clone()) {
+        .Some(x) => x,
+        .None => .Null,
+    }
+}
+
+fn ic_jstr(v: std.json.Value, key: str) -> Option<str> {
+    dene.json.get_str(v, key.clone())
+}
+
+fn ic_jbool(v: std.json.Value, key: str) -> Option<bool> {
+    dene.json.get_bool(v, key.clone())
+}
+
+fn ic_ju64(v: std.json.Value, key: str) -> Option<u64> {
+    dene.json.get_u64(v, key.clone())
+}
+
+fn ic_opt_contains(opt: Option<str>, needle: str) -> bool {
+    match opt {
+        .Some(s) => s.contains(needle.clone()),
+        .None => false,
+    }
+}
+
+fn ic_list_has_str(v: std.json.Value, needle: str) -> bool {
+    if !dene.json.is_array(v.clone()) { return false }
+    for i in 0..dene.json.list_len(v.clone()) {
+        match dene.json.list_get(v, i) {
+            .Some(item) => match item.as_str() {
+                .Some(s) => if s == needle { return true },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+fn ic_repeat(chunk: str, times: u64) -> str {
+    let out: str = ""
+    for _ in 0..times { out.push(chunk) }
+    out
+}
+
+fn ic_dir_names(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.list(path)?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(entries) => {
+            for e in entries { out.push(e.name.clone()) }
+        },
+        .Err(_) => (),
+    }
+    out
+}
+
+const IC_BASIC: str = r#"
+name: CI
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make file
+        run: printf 'hello\n' > made.txt
+      - name: Env check
+        run: test "$FOO" = bar && printf 'foo-ok\n' > foo.txt
+        env:
+          FOO: bar
+"#;
+
+const IC_BLOCK: str = r#"
+jobs:
+  build:
+    env:
+      GREETING: from-job
+    steps:
+      - name: Block scalar
+        run: |
+          printf '%s\n' "$GREETING" > greet.txt
+          printf 'second line\n' >> greet.txt
+"#;
+
+const IC_FAILING: str = r#"
+jobs:
+  build:
+    steps:
+      - run: printf 'a\n' > a.txt
+      - name: Boom
+        run: |
+          printf 'b\n' > b.txt
+          exit 7
+"#;
+
+const IC_RETRY: str = r#"
+jobs:
+  build:
+    steps:
+      - run: |
+          printf 'x\n' >> target/count
+          c=$(wc -l < target/count | tr -d ' ')
+          if [ "$c" = "1" ]; then printf 'junk\n' > junk.txt; mkdir junkdir; exit 1; fi
+          if [ -d junkdir ]; then exit 3; fi
+          printf 'ok\n' > final.txt
+"#;
+
+const IC_MATRIX: str = r#"
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [alpha, beta]
+    steps:
+      - run: |
+          mkdir -p sub
+      - working-directory: sub
+        run: printf '%s\n' '${{ matrix.os }}' > where.txt
+"#;
+
+const IC_ANCHOR: str = r#"
+shared: &shared-env
+  FOO: from-anchor
+jobs:
+  build:
+    env: *shared-env
+    steps:
+      - name: Anchored run
+        run: &script |
+          printf '%s\n' "$FOO" > anchor.txt
+      - run: *script
+"#;
+
+const IC_ENV_LAYERS: str = r#"
+env:
+  FOO: workflow
+jobs:
+  build:
+    env:
+      FOO: job
+    steps:
+      - run: printf '%s\n' "$FOO" > runtime.txt
+      - env:
+          FOO: step
+        run: printf '%s\n' "$FOO" '${{ env.FOO }}' > subst.txt
+"#;
+
+const IC_TWO_JOBS: str = r#"
+jobs:
+  first:
+    steps:
+      - run: printf '1\n' > first.txt
+  second:
+    steps:
+      - run: printf '2\n' > second.txt
+"#;
+
+const IC_ROLLBACK_FAIL: str = r#"
+jobs:
+  build:
+    steps:
+      - run: |
+          printf 'x\n' >> target/count
+          c=$(wc -l < target/count | tr -d ' ')
+          if [ "$c" = "1" ]; then mkdir ro; printf 'x\n' > ro/f.txt; chmod 555 ro; exit 1; fi
+          chmod 755 ro; rm -rf ro; printf 'ok\n' > final.txt
+"#;
+
+const IC_SWAP_TEMPLATE: str = r#"
+jobs:
+  build:
+    steps:
+      - name: Swap
+        run: |
+          d=$PWD; cd /; rm -rf "$d"; ln -s "__VICTIM__" "$d"; exit 9
+"#;
+
+test "ci_skips_uses_runs_steps_and_applies" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-basic")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        dene.test_support.write(p.clone(), "ci.yml", IC_BASIC)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "")
+        assert dene.test_support.Out.success(out.clone())
+        let text: str = dene.test_support.combined(out.clone())
+        assert text.contains("Skipping remote action: actions/checkout@v4")
+        assert dene.test_support.read(p.clone(), "made.txt") == .Some("hello\n")
+        assert dene.test_support.read(p.clone(), "foo.txt") == .Some("foo-ok\n")
+    }
+}
+
+test "ci_block_scalar_and_job_env" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-block")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", IC_BLOCK)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.read(p.clone(), "greet.txt") == .Some("from-job\nsecond line\n")
+    }
+}
+
+test "ci_abort_discards_everything_and_preserves_exit_code" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-abort")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", IC_FAILING)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "a\n")
+        assert out.code == 7i32
+        assert !dene.test_support.exists(p.clone(), "a.txt")
+        assert !dene.test_support.exists(p.clone(), "b.txt")
+    }
+}
+
+test "ci_eof_on_prompt_aborts_instead_of_hanging" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-eof")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", IC_FAILING)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "")
+        assert out.code == 7i32
+        assert !dene.test_support.exists(p.clone(), "b.txt")
+    }
+}
+
+test "ci_json_failure_reports_failed_step" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-json-fail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", IC_FAILING)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", "--json", ic_path(p.clone(), "ci.yml")], "")
+        assert out.code == 7i32
+        let v = ic_parse(out.clone())
+        assert ic_jbool(v.clone(), "success") == .Some(false)
+        assert ic_ju64(v.clone(), "exit_code") == .Some(7u64)
+        let failed = ic_jget(v.clone(), "failed_step")
+        assert ic_jstr(failed, "name") == .Some("Boom")
+        assert ic_jstr(v.clone(), "command") == .Some("ci")
+        assert ic_ju64(v.clone(), "schema_version") == .Some(1u64)
+        assert ic_jbool(v.clone(), "applied") == .Some(false)
+        let discarded = ic_jget(v.clone(), "discarded_changes")
+        assert ic_list_has_str(ic_jget(discarded, "added"), "a.txt")
+        assert !dene.test_support.exists(p.clone(), "a.txt")
+        assert !dene.test_support.exists(p.clone(), "b.txt")
+    }
+}
+
+test "ci_json_missing_file_is_json_error" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-json-missing")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", "--json", ic_path(p.clone(), "nope.yml")], "")
+        assert out.code == 1i32
+        let v = ic_parse(out.clone())
+        assert ic_jbool(v.clone(), "success") == .Some(false)
+        assert ic_jstr(v.clone(), "command") == .Some("ci")
+        assert ic_opt_contains(ic_jstr(v.clone(), "error"), "nope.yml")
+    }
+}
+
+test "ci_json_success_shape" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-json-ok")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", IC_BASIC)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", "--json", ic_path(p.clone(), "ci.yml")], "")
+        assert dene.test_support.Out.success(out.clone())
+        let v = ic_parse(out.clone())
+        assert ic_jstr(v.clone(), "command") == .Some("ci")
+        assert ic_ju64(v.clone(), "schema_version") == .Some(1u64)
+        assert ic_jbool(v.clone(), "success") == .Some(true)
+        assert ic_jbool(v.clone(), "applied") == .Some(true)
+        assert ic_list_has_str(ic_jget(v.clone(), "added"), "made.txt")
+    }
+}
+
+test "ci_rollback_and_retry_recovers" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-retry")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "target/.keep", "")?
+        dene.test_support.write(p.clone(), "ci.yml", IC_RETRY)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "r\n")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.read(p.clone(), "final.txt") == .Some("ok\n")
+        assert !dene.test_support.exists(p.clone(), "junk.txt")
+        assert !dene.test_support.exists(p.clone(), "junkdir")
+    }
+}
+
+test "ci_shell_in_snapshot_then_abort" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-shell")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", IC_FAILING)?
+        // Adaptation: in-process children get Null stdin, so SHELL is a script
+        // that performs the shell edit instead of reading staged stdin.
+        let shell = dene.paths.join(p.tmpdir.clone(), "ci-shell.sh")
+        dene.test_support.write_path(shell.clone(), "#!/bin/sh\nprintf 'seen\\n' > shell.txt\n")?
+        dene.test_support.chmod_path(shell.clone(), 0o755u32)
+        let out: dene.test_support.Out = ic_dene_env(
+            p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], [("SHELL", shell)], "s\na\n",
+        )
+        assert out.code == 7i32
+        assert !dene.test_support.exists(p.clone(), "shell.txt")
+        assert !dene.test_support.exists(p.clone(), "a.txt")
+    }
+}
+
+test "ci_matrix_and_working_directory" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-matrix")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", IC_MATRIX)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.combined(out.clone()).contains("build (os=beta)")
+        assert dene.test_support.read(p.clone(), "sub/where.txt") == .Some("beta\n")
+    }
+}
+
+test "ci_yaml_anchors_are_resolved" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-anchor")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", IC_ANCHOR)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.read(p.clone(), "anchor.txt") == .Some("from-anchor\n")
+    }
+}
+
+test "ci_json_spawn_error_stays_json" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-spawn-err")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", r#"
+jobs:
+  build:
+    steps:
+      - name: Bad working dir
+        working-directory: does-not-exist
+        run: echo hi
+"#)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", "--json", ic_path(p.clone(), "ci.yml")], "")
+        assert out.code == 1i32
+        let v = ic_parse(out.clone())
+        assert ic_jbool(v.clone(), "success") == .Some(false)
+        assert ic_ju64(v.clone(), "exit_code") == .Some(1u64)
+        let failed = ic_jget(v.clone(), "failed_step")
+        assert ic_jstr(failed, "name") == .Some("Bad working dir")
+        assert ic_opt_contains(ic_jstr(v.clone(), "stderr"), "cannot start step")
+    }
+}
+
+test "ci_env_last_layer_wins_for_shell_and_expressions" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-env-layers")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", IC_ENV_LAYERS)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.read(p.clone(), "runtime.txt") == .Some("job\n")
+        assert dene.test_support.read(p.clone(), "subst.txt") == .Some("step\nstep\n")
+    }
+}
+
+test "ci_job_filter_runs_only_that_job" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-job")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", IC_TWO_JOBS)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml"), "--job", "second"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert !dene.test_support.exists(p.clone(), "first.txt")
+        assert dene.test_support.read(p.clone(), "second.txt") == .Some("2\n")
+    }
+}
+
+test "ci_step_pause_proceeds_and_abort_letters" {
+    let fix1 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-step-proceed")
+    }
+    let p1 = fix1.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix1.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p1.clone(), "ci.yml", "jobs:\n  b:\n    steps:\n      - run: printf 'x\\n' > made.txt\n")?
+        let out: dene.test_support.Out = ic_dene(p1.clone(), ["ci", "--step", ic_path(p1.clone(), "ci.yml")], "\n")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.read(p1.clone(), "made.txt") == .Some("x\n")
+    }
+    let fix2 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-step-abort")
+    }
+    let p2 = fix2.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix2.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p2.clone(), "ci.yml", "jobs:\n  b:\n    steps:\n      - run: printf 'x\\n' > made.txt\n")?
+        let out: dene.test_support.Out = ic_dene(p2.clone(), ["ci", "--step", ic_path(p2.clone(), "ci.yml")], "a\n")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("Aborted before step")
+        assert !dene.test_support.exists(p2.clone(), "made.txt")
+    }
+    let fix3 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-step-eof")
+    }
+    let p3 = fix3.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix3.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p3.clone(), "ci.yml", "jobs:\n  b:\n    steps:\n      - run: printf 'x\\n' > made.txt\n")?
+        let out: dene.test_support.Out = ic_dene(p3.clone(), ["ci", "--step", ic_path(p3.clone(), "ci.yml")], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("Aborted (EOF)")
+        assert !dene.test_support.exists(p3.clone(), "made.txt")
+    }
+}
+
+test "ci_step_shell_then_proceed" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-step-shell")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", "jobs:\n  b:\n    steps:\n      - run: printf 'step\\n' > step.txt\n")?
+        // Adaptation: the child shell runs with Null stdin in-process, so SHELL
+        // points at a script that performs the staged edit and exits.
+        let shell = dene.paths.join(p.tmpdir.clone(), "ci-step-shell.sh")
+        dene.test_support.write_path(shell.clone(), "#!/bin/sh\nprintf 'from-shell\\n' > shellstep.txt\n")?
+        dene.test_support.chmod_path(shell.clone(), 0o755u32)
+        let out: dene.test_support.Out = ic_dene_env(
+            p.clone(), ["ci", "--step", ic_path(p.clone(), "ci.yml")], [("SHELL", shell)], "s\n\n",
+        )
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.read(p.clone(), "shellstep.txt") == .Some("from-shell\n")
+        assert dene.test_support.read(p.clone(), "step.txt") == .Some("step\n")
+    }
+}
+
+test "ci_timeout_json_reports_timed_out_step" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-timeout-json")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(
+            p.clone(),
+            "ci.yml",
+            "jobs:\n  b:\n    steps:\n      - name: Slow\n        run: sleep 5\n",
+        )?
+        let out: dene.test_support.Out = ic_dene(
+            p.clone(), ["ci", "--json", "--timeout", "1", ic_path(p.clone(), "ci.yml")], "",
+        )
+        assert out.code == 143i32
+        let v = ic_parse(out.clone())
+        assert ic_opt_contains(ic_jstr(v.clone(), "stderr"), "step timed out")
+    }
+}
+
+test "ci_spawn_error_nonjson_reports_and_aborts" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-spawn-plain")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", r#"
+jobs:
+  build:
+    steps:
+      - name: Bad wd
+        working-directory: missing-dir
+        run: echo hi
+"#)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "a\n")
+        assert out.code == 1i32
+        let text: str = dene.test_support.combined(out.clone())
+        assert text.contains("cannot start step")
+        assert text.contains("failed")
+    }
+}
+
+test "ci_rollback_failures_are_reported_and_retry_recovers" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-rollback-fail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "target/.keep", "")?
+        dene.test_support.write(p.clone(), "ci.yml", IC_ROLLBACK_FAIL)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "r\n")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.combined(out.clone()).contains("Rollback failed")
+        assert dene.test_support.read(p.clone(), "final.txt") == .Some("ok\n")
+        assert !dene.test_support.exists(p.clone(), "ro")
+    }
+}
+
+test "ci_json_discard_success_shape" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-json-discard")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", IC_BASIC)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", "--json", "--discard", ic_path(p.clone(), "ci.yml")], "")
+        assert dene.test_support.Out.success(out.clone())
+        let v = ic_parse(out.clone())
+        assert ic_jbool(v.clone(), "applied") == .Some(false)
+        assert ic_jbool(v.clone(), "success") == .Some(true)
+        assert !dene.test_support.exists(p.clone(), "made.txt")
+    }
+}
+
+test "ci_apply_failure_nonjson_exits_1" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-applyfail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ro/.keep", "")?
+        dene.test_support.write(
+            p.clone(),
+            "ci.yml",
+            "jobs:\n  b:\n    steps:\n      - run: chmod 755 ro && printf 'x\\n' > ro/new.txt\n",
+        )?
+        dene.test_support.chmod_path(dene.paths.join(p.dir.clone(), "ro"), 0o555u32)
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "")
+        dene.test_support.chmod_path(dene.paths.join(p.dir.clone(), "ro"), 0o755u32)
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("could not be applied")
+        assert !dene.test_support.exists(p.clone(), "ro/new.txt")
+    }
+}
+
+test "ci_checkpoint_failure_is_reported" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-ckptfail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        dene.test_support.write(p.clone(), "ci.yml", r#"
+jobs:
+  build:
+    steps:
+      - run: |
+          mkdir locked
+          printf 'x\n' > locked/f.txt
+          chmod 000 locked
+      - run: echo never
+"#)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot create checkpoint")
+    }
+}
+
+test "ci_sandbox_failure_is_json_error" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-snapfail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        dene.test_support.write(p.clone(), "locked/f.txt", "x\n")?
+        dene.test_support.write(p.clone(), "ci.yml", "jobs:\n  b:\n    steps:\n      - run: echo hi\n")?
+        dene.test_support.lock_dir(p.clone(), "locked")
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", "--json", ic_path(p.clone(), "ci.yml")], "")
+        dene.test_support.unlock_dir(p.clone(), "locked")
+        assert out.code == 1i32
+        let v = ic_parse(out.clone())
+        assert ic_opt_contains(ic_jstr(v.clone(), "error"), "cannot create sandbox")
+    }
+}
+
+test "ci_json_parse_error_and_no_jobs_and_missing_job" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-json-errors")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "bad.yml", "jobs:\n  b: [unclosed\n")?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", "--json", ic_path(p.clone(), "bad.yml")], "")
+        assert out.code == 1i32
+        let v = ic_parse(out.clone())
+        assert ic_opt_contains(ic_jstr(v.clone(), "error"), "cannot parse")
+
+        dene.test_support.write(p.clone(), "empty.yml", "name: nothing\n")?
+        let out2: dene.test_support.Out = ic_dene(p.clone(), ["ci", "--json", ic_path(p.clone(), "empty.yml")], "")
+        assert out2.code == 1i32
+        let v2 = ic_parse(out2.clone())
+        assert ic_opt_contains(ic_jstr(v2.clone(), "error"), "no jobs found")
+
+        dene.test_support.write(p.clone(), "ok.yml", IC_BASIC)?
+        let out3: dene.test_support.Out = ic_dene(p.clone(), ["ci", "--json", "--job", "missing", ic_path(p.clone(), "ok.yml")], "")
+        assert out3.code == 1i32
+        let v3 = ic_parse(out3.clone())
+        assert ic_opt_contains(ic_jstr(v3.clone(), "error"), "not found")
+    }
+}
+
+test "ci_recovery_invalid_answer_reprompts" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-reprompt")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", IC_FAILING)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "x\na\n")
+        assert out.code == 7i32
+        assert dene.test_support.combined(out.clone()).contains("Please answer r, s, or a.")
+    }
+}
+
+test "ci_discard_nonjson_success" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-discard-plain")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", IC_BASIC)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", "--discard", ic_path(p.clone(), "ci.yml")], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.combined(out.clone()).contains("Changes discarded")
+        assert !dene.test_support.exists(p.clone(), "made.txt")
+    }
+}
+
+test "ci_working_directory_escape_is_step_failure" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-wd-escape")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", r#"
+jobs:
+  build:
+    steps:
+      - name: Escape
+        working-directory: ../outside
+        run: printf 'pwned\n' > pwned.txt
+"#)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", "--json", ic_path(p.clone(), "ci.yml")], "")
+        assert out.code == 1i32
+        let v = ic_parse(out.clone())
+        let failed = ic_jget(v.clone(), "failed_step")
+        assert ic_jstr(failed, "name") == .Some("Escape")
+        assert ic_opt_contains(ic_jstr(v.clone(), "stderr"), "escapes workspace")
+        assert !dene.test_support.path_exists(dene.paths.join(p.tmpdir.clone(), "dene_workspaces/outside/pwned.txt"))
+    }
+}
+
+test "ci_workspace_replaced_by_step_is_refused" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-ws-swap")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", r#"
+jobs:
+  build:
+    steps:
+      - run: |
+          d=$PWD; cd /; rm -rf "$d"; ln -s /tmp "$d"
+      - run: echo never
+"#)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("sandbox integrity")
+    }
+}
+
+test "ci_oversized_workflow_is_rejected" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-too-large")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let big: str = "jobs:\n  b:\n    steps:\n      - run: echo hi\n# "
+        big.push(ic_repeat("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 11_000u64))
+        big.push("\n")
+        dene.test_support.write(p.clone(), "ci.yml", big)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", "--json", ic_path(p.clone(), "ci.yml")], "")
+        assert out.code == 1i32
+        let v = ic_parse(out.clone())
+        assert ic_opt_contains(ic_jstr(v.clone(), "error"), "too large")
+    }
+}
+
+test "ci_if_condition_skips_step" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-if-skip")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", r#"
+jobs:
+  build:
+    steps:
+      - name: Never
+        if: false
+        run: printf 'no\n' > skipped.txt
+      - name: Always
+        if: true
+        run: printf 'yes\n' > ran.txt
+      - name: Cross only
+        if: ${{ matrix.cross }}
+        run: printf 'cross\n' > cross.txt
+"#)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "")
+        assert dene.test_support.Out.success(out.clone())
+        let text: str = dene.test_support.combined(out.clone())
+        assert text.contains("Skipping step 1")
+        assert text.contains("Skipping step 3")
+        assert !dene.test_support.exists(p.clone(), "skipped.txt")
+        assert !dene.test_support.exists(p.clone(), "cross.txt")
+        assert dene.test_support.read(p.clone(), "ran.txt") == .Some("yes\n")
+    }
+}
+
+test "ci_rollback_refused_when_workspace_replaced" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-rswap")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let victim = dene.paths.join(p.tmpdir.clone(), "victim")
+        dene.test_support.mkdir_path(victim.clone())?
+        dene.test_support.write_path(dene.paths.join(victim.clone(), "keep.txt"), "KEEP ME\n")?
+        let yml = std.text.replace(IC_SWAP_TEMPLATE.clone(), "__VICTIM__", victim.clone())
+        dene.test_support.write(p.clone(), "ci.yml", yml)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "r\n")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("sandbox integrity")
+        assert dene.test_support.read_path(dene.paths.join(victim.clone(), "keep.txt")) == .Some("KEEP ME\n")
+        let names = ic_dir_names(victim)
+        assert names.len() == 1u64 && names[0] == "keep.txt"
+    }
+}
+
+test "ci_shell_refused_when_workspace_replaced" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-sswap")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let victim = dene.paths.join(p.tmpdir.clone(), "victim")
+        dene.test_support.mkdir_path(victim.clone())?
+        dene.test_support.write_path(dene.paths.join(victim.clone(), "keep.txt"), "KEEP ME\n")?
+        let yml = std.text.replace(IC_SWAP_TEMPLATE.clone(), "__VICTIM__", victim.clone())
+        dene.test_support.write(p.clone(), "ci.yml", yml)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "s\na\n")
+        assert out.code == 9i32
+        assert dene.test_support.combined(out.clone()).contains("sandbox integrity")
+        assert dene.test_support.read_path(dene.paths.join(victim, "keep.txt")) == .Some("KEEP ME\n")
+    }
+}
+
+test "ci_workspace_replaced_in_last_step_is_refused" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-ws-swap-last")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", r#"
+jobs:
+  build:
+    steps:
+      - run: |
+          d=$PWD; cd /; rm -rf "$d"; ln -s /tmp "$d"
+"#)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("sandbox integrity")
+        assert !dene.test_support.exists(p.clone(), "made.txt")
+    }
+}
+
+test "ci_json_replaced_workspace_failure_shape" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-ws-swap-json")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", r#"
+jobs:
+  build:
+    steps:
+      - name: Swap and fail
+        run: |
+          d=$PWD; cd /; rm -rf "$d"; ln -s /tmp "$d"; exit 9
+"#)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", "--json", ic_path(p.clone(), "ci.yml")], "")
+        assert out.code == 9i32
+        let v = ic_parse(out.clone())
+        let failed = ic_jget(v.clone(), "failed_step")
+        assert ic_jstr(failed, "name") == .Some("Swap and fail")
+        let dc = ic_jget(v.clone(), "discarded_changes")
+        for key in ["added", "modified", "deleted", "added_dirs", "deleted_dirs"] {
+            let arr = ic_jget(dc, key.clone())
+            assert dene.json.is_array(arr.clone())
+            assert dene.json.list_len(arr) == 0u64
+        }
+    }
+}
+
+test "ci_runner_os_condition_uses_matrix_axis" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-runner-os")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ci.yml", r#"
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - run: |
+          if [ "$DENE_MATRIX_OS" = "x" ]; then :; fi
+          printf 'ran\n' >> oslog.txt
+        env:
+          DENE_MATRIX_OS: x
+      - if: runner.os == 'macOS'
+        run: printf 'mac\n' > mac.txt
+      - if: runner.os == 'Linux'
+        run: printf 'linux\n' > linux.txt
+"#)?
+        let out: dene.test_support.Out = ic_dene(p.clone(), ["ci", ic_path(p.clone(), "ci.yml")], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.read(p.clone(), "mac.txt") == .Some("mac\n")
+        assert dene.test_support.read(p.clone(), "linux.txt") == .Some("linux\n")
+    }
+}
+
+test "ci_no_network_flag_blocks_step_connect" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-no-network")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(
+            p.clone(),
+            "ci.yml",
+            "jobs:\n  build:\n    steps:\n      - run: python3 probe.py\n",
+        )?
+        let listener_res: Result<std.os.Fd, std.os.Errno> = try {
+            .Ok(std.os.tcp_listen(2130706433u32, 0u16, 16i32)?)
+        } catch {
+            e => .Err(e),
+        }
+        let listener: std.os.Fd = match listener_res {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        let port_res: Result<u16, std.os.Errno> = try {
+            .Ok(std.os.port_of(listener)?)
+        } catch {
+            e => .Err(e),
+        }
+        let port: u16 = match port_res {
+            .Ok(v) => v,
+            .Err(_) => { std.os.close_quiet(move listener); assert false; return },
+        }
+        let probe: str = "import socket\nsocket.create_connection(('127.0.0.1',${port}),timeout=3)\n"
+        let wrote: bool = try {
+            dene.test_support.write(p.clone(), "probe.py", probe)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            std.os.close_quiet(move listener)
+            assert false
+            return
+        }
+        let out: dene.test_support.Out = ic_dene(
+            p.clone(), ["ci", "--no-network", "--discard", ic_path(p.clone(), "ci.yml")], "",
+        )
+        assert !dene.test_support.Out.success(out.clone())
+        let out2: dene.test_support.Out = ic_dene(p.clone(), ["ci", "--discard", ic_path(p.clone(), "ci.yml")], "")
+        assert dene.test_support.Out.success(out2.clone())
+        std.os.close_quiet(move listener)
+    }
+}

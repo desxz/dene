@@ -1,0 +1,1186 @@
+namespace dene.runner.ci_yaml
+
+pub struct Step {
+    pub name: Option<str>,
+    pub run: Option<str>,
+    pub uses: Option<str>,
+    pub env: Vec<(str, str)>,
+    pub working_directory: Option<str>,
+    pub shell: Option<str>,
+    pub condition: Option<str>,
+}
+
+pub struct Job {
+    pub id: str,
+    pub name: str,
+    pub env: Vec<(str, str)>,
+    pub steps: Vec<Step>,
+    pub working_directory: Option<str>,
+    pub shell: Option<str>,
+    pub matrix: Vec<(str, str)>,
+}
+
+pub struct Workflow {
+    pub env: Vec<(str, str)>,
+    pub jobs: Vec<Job>,
+    pub working_directory: Option<str>,
+    pub shell: Option<str>,
+    pub parse_error: Option<str>,
+}
+
+pub fn Workflow.empty() -> Workflow {
+    Workflow {
+        env: [], jobs: [], working_directory: .None, shell: .None, parse_error: .None,
+    }
+}
+
+pub fn Step.empty() -> Step {
+    Step {
+        name: .None, run: .None, uses: .None, env: [], working_directory: .None,
+        shell: .None, condition: .None,
+    }
+}
+
+fn resolve_node(doc: yaml.Doc, id: yaml.NodeId) -> Option<yaml.NodeId> {
+    yaml.Doc.resolve(doc.clone(), id)
+}
+
+fn map_node(doc: yaml.Doc, id: yaml.NodeId) -> Option<yaml.NodeId> {
+    let rid: yaml.NodeId = match resolve_node(doc.clone(), id) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if yaml.Doc.kind(doc.clone(), rid) is .Map {
+        .Some(rid)
+    } else {
+        .None
+    }
+}
+
+fn seq_node(doc: yaml.Doc, id: yaml.NodeId) -> Option<yaml.NodeId> {
+    let rid: yaml.NodeId = match resolve_node(doc.clone(), id) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if yaml.Doc.kind(doc.clone(), rid) is .Seq {
+        .Some(rid)
+    } else {
+        .None
+    }
+}
+
+/// Scalar as YAML text; Null forms yield None so env values default to empty.
+pub fn scalar_node(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    let rid: yaml.NodeId = match resolve_node(doc.clone(), id) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !(yaml.Doc.kind(doc.clone(), rid) is .Scalar) {
+        return .None
+    }
+    let val: str = match yaml.Doc.as_str(doc.clone(), rid) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if yaml.Doc.scalar_style(doc.clone(), rid) is .Plain {
+        if val.is_empty() || val == "~" || val == "null" || val == "Null" || val == "NULL" {
+            return .None
+        }
+    }
+    .Some(val)
+}
+
+fn str_at(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<str> {
+    match yaml.Doc.get(doc.clone(), map_id, key) {
+        .None => .None,
+        .Some(v) => scalar_node(doc.clone(), v),
+    }
+}
+
+fn get_map(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    match yaml.Doc.get(doc.clone(), map_id, key) {
+        .None => .None,
+        .Some(v) => map_node(doc.clone(), v),
+    }
+}
+
+fn get_seq(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    match yaml.Doc.get(doc.clone(), map_id, key) {
+        .None => .None,
+        .Some(v) => seq_node(doc.clone(), v),
+    }
+}
+
+fn map_entries(doc: yaml.Doc, map_id: yaml.NodeId) -> Vec<(yaml.NodeId, yaml.NodeId)> {
+    let out: Vec<(yaml.NodeId, yaml.NodeId)> = []
+    let n: u64 = yaml.Doc.pair_count(doc.clone(), map_id)
+    for i in 0..n {
+        let k_opt: Option<yaml.NodeId> = yaml.Doc.at(doc, map_id, i * 2u64)
+        let v_opt: Option<yaml.NodeId> = yaml.Doc.at(doc, map_id, i * 2u64 + 1u64)
+        match (k_opt, v_opt) {
+            (.Some(k), .Some(v)) => out.push((k, v)),
+            _ => (),
+        }
+    }
+    out
+}
+
+fn seq_items(doc: yaml.Doc, seq_id: yaml.NodeId) -> Vec<yaml.NodeId> {
+    let out: Vec<yaml.NodeId> = []
+    let n: u64 = yaml.Doc.child_count(doc.clone(), seq_id)
+    for i in 0..n {
+        match yaml.Doc.at(doc, seq_id, i) {
+            .Some(id) => out.push(id),
+            .None => (),
+        }
+    }
+    out
+}
+
+fn trim_end_newlines(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '\n' {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+fn env_of_node(doc: yaml.Doc, value_opt: Option<yaml.NodeId>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let id: yaml.NodeId = match value_opt {
+        .None => return out,
+        .Some(v) => v,
+    }
+    let map_id: yaml.NodeId = match map_node(doc.clone(), id) {
+        .Some(v) => v,
+        .None => return out,
+    }
+    for pair in map_entries(doc.clone(), map_id) {
+        let (k, v) = pair
+        let key: str = match scalar_node(doc, k) {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let val: str = match scalar_node(doc, v) {
+            .Some(s) => s,
+            .None => "",
+        }
+        out.push((key, val))
+    }
+    out
+}
+
+fn env_at(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Vec<(str, str)> {
+    let v_opt: Option<yaml.NodeId> = yaml.Doc.get(doc.clone(), map_id, key)
+    env_of_node(doc, v_opt)
+}
+
+fn defaults_of(doc: yaml.Doc, map_id: yaml.NodeId) -> (Option<str>, Option<str>) {
+    let defaults_id: yaml.NodeId = match get_map(doc.clone(), map_id, "defaults") {
+        .Some(v) => v,
+        .None => return (.None, .None),
+    }
+    let run_id: yaml.NodeId = match get_map(doc.clone(), defaults_id, "run") {
+        .Some(v) => v,
+        .None => return (.None, .None),
+    }
+    (str_at(doc.clone(), run_id, "working-directory"), str_at(doc.clone(), run_id, "shell"))
+}
+
+fn parse_steps(doc: yaml.Doc, value_opt: Option<yaml.NodeId>) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let id: yaml.NodeId = match value_opt {
+        .None => return out,
+        .Some(v) => v,
+    }
+    let seq_id: yaml.NodeId = match seq_node(doc.clone(), id) {
+        .Some(v) => v,
+        .None => return out,
+    }
+    for item in seq_items(doc.clone(), seq_id) {
+        let m: yaml.NodeId = match map_node(doc, item) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let run_opt: Option<str> = match str_at(doc, m, "run") {
+            .Some(r) => .Some(trim_end_newlines(r)),
+            .None => .None,
+        }
+        out.push(Step {
+            name: str_at(doc, m, "name"),
+            run: run_opt,
+            uses: str_at(doc, m, "uses"),
+            env: env_at(doc, m, "env"),
+            working_directory: str_at(doc, m, "working-directory"),
+            shell: str_at(doc, m, "shell"),
+            condition: str_at(doc, m, "if"),
+        })
+    }
+    out
+}
+
+fn pairs_of(doc: yaml.Doc, map_id: yaml.NodeId) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in map_entries(doc.clone(), map_id) {
+        let (k, v) = pair
+        let key: str = match scalar_node(doc, k) {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let val: str = match scalar_node(doc, v) {
+            .Some(s) => s,
+            .None => "",
+        }
+        out.push((key, val))
+    }
+    out
+}
+
+fn contains_pair(pairs: Vec<(str, str)>, k: str, v: str) -> bool {
+    for pair in pairs {
+        let (pk, pv) = pair
+        if pk == k && pv == v {
+            return true
+        }
+    }
+    false
+}
+
+fn all_pairs_match(
+    combo: Vec<(str, str)>,
+    required: Vec<(str, str)>,
+) -> bool {
+    for pair in required {
+        let (k, v) = pair
+        if !contains_pair(combo, k, v) {
+            return false
+        }
+    }
+    true
+}
+
+fn expand_matrix(doc: yaml.Doc, job_id: str, strategy_opt: Option<yaml.NodeId>) -> Vec<(str, Vec<(str, str)>)> {
+    let single: Vec<(str, Vec<(str, str)>)> = [(job_id.clone(), [])]
+    let strategy_id: yaml.NodeId = match strategy_opt {
+        .None => return single,
+        .Some(v) => v,
+    }
+    let strategy_map: yaml.NodeId = match map_node(doc.clone(), strategy_id) {
+        .Some(v) => v,
+        .None => return single,
+    }
+    let matrix_id: yaml.NodeId = match get_map(doc.clone(), strategy_map, "matrix") {
+        .Some(v) => v,
+        .None => return single,
+    }
+    let axes: Vec<(str, Vec<str>)> = []
+    for pair in map_entries(doc.clone(), matrix_id) {
+        let (k, v) = pair
+        let key: str = match scalar_node(doc, k) {
+            .Some(s) => s,
+            .None => continue,
+        }
+        if key == "include" || key == "exclude" { continue }
+        let values: Vec<str> = []
+        match seq_node(doc, v) {
+            .Some(sid) => {
+                for item in seq_items(doc, sid) {
+                    match scalar_node(doc, item) {
+                        .Some(s) => values.push(s),
+                        .None => (),
+                    }
+                }
+            },
+            .None => match scalar_node(doc, v) {
+                .Some(s) => values.push(s),
+                .None => (),
+            },
+        }
+        if values.len() > 0u64 {
+            axes.push((key, values))
+        }
+    }
+    let axis_keys: Vec<str> = []
+    for pair in axes.clone() {
+        axis_keys.push(pair.0.clone())
+    }
+    let combos: Vec<Vec<(str, str)>> = if axes.len() == 0u64 {
+        []
+    } else {
+        [[]]
+    }
+    for apair in axes {
+        let (key, values) = apair
+        let next: Vec<Vec<(str, str)>> = []
+        for combo in combos.clone() {
+            for value in values {
+                let c: Vec<(str, str)> = combo.clone()
+                c.push((key.clone(), value.clone()))
+                next.push(c)
+            }
+        }
+        combos = next
+    }
+    match get_seq(doc.clone(), matrix_id, "exclude") {
+        .Some(ex_seq) => {
+            let excludes: Vec<Vec<(str, str)>> = []
+            for item in seq_items(doc.clone(), ex_seq) {
+                match map_node(doc, item) {
+                    .Some(m) => excludes.push(pairs_of(doc, m)),
+                    .None => (),
+                }
+            }
+            let kept: Vec<Vec<(str, str)>> = []
+            for combo in combos.clone() {
+                let drop: bool = false
+                for ex in excludes.clone() {
+                    if all_pairs_match(combo, ex) {
+                        drop = true
+                        break
+                    }
+                }
+                if !drop { kept.push(combo.clone()) }
+            }
+            combos = kept
+        },
+        .None => (),
+    }
+    match get_seq(doc.clone(), matrix_id, "include") {
+        .Some(inc_seq) => {
+            for item in seq_items(doc.clone(), inc_seq) {
+                let inc_map: yaml.NodeId = match map_node(doc, item) {
+                    .Some(v) => v,
+                    .None => continue,
+                }
+                let pairs: Vec<(str, str)> = pairs_of(doc, inc_map)
+                if axes.len() == 0u64 {
+                    combos.push(pairs)
+                    continue
+                }
+                let axis_pairs: Vec<(str, str)> = []
+                let extra_pairs: Vec<(str, str)> = []
+                for pair in pairs.clone() {
+                    let k: str = pair.0.clone()
+                    let v: str = pair.1.clone()
+                    if axis_keys.contains(k.clone()) {
+                        axis_pairs.push((k, v))
+                    } else {
+                        extra_pairs.push((k, v))
+                    }
+                }
+                let matching: Vec<u64> = []
+                for i in 0..combos.len() {
+                    if all_pairs_match(combos[i].clone(), axis_pairs.clone()) {
+                        matching.push(i)
+                    }
+                }
+                if matching.len() == 0u64 {
+                    combos.push(pairs)
+                    continue
+                }
+                for idx in matching {
+                    let combo: Vec<(str, str)> = combos[idx].clone()
+                    for ep in extra_pairs.clone() {
+                        let ek: str = ep.0.clone()
+                        let ev: str = ep.1.clone()
+                        let found: bool = false
+                        let updated: Vec<(str, str)> = []
+                        for cp in combo.clone() {
+                            let ck: str = cp.0.clone()
+                            let cv: str = cp.1.clone()
+                            if ck == ek {
+                                updated.push((ck, ev.clone()))
+                                found = true
+                            } else {
+                                updated.push((ck, cv))
+                            }
+                        }
+                        if !found {
+                            updated.push((ek.clone(), ev.clone()))
+                        }
+                        combo.clear()
+                        for u in updated { combo.push(u.clone()) }
+                    }
+                    combos[idx] = combo
+                }
+            }
+        },
+        .None => (),
+    }
+    if combos.len() == 0u64 {
+        combos.push([])
+    }
+    let out: Vec<(str, Vec<(str, str)>)> = []
+    for vars in combos {
+        if vars.len() == 0u64 {
+            out.push((job_id.clone(), vars.clone()))
+        } else {
+            let suffix: str = ""
+            for i in 0..vars.len() {
+                if i > 0u64 { suffix.push(", ") }
+                let (k, v) = vars[i]
+                suffix.push("${k}=${v}")
+            }
+            out.push(("${job_id} (${suffix})", vars.clone()))
+        }
+    }
+    out
+}
+
+pub fn substitute_exprs(text: str, vars: Vec<(str, str)>, context: str) -> str {
+    let out: str = text.clone()
+    for pair in vars {
+        let (key, value) = pair
+        let spaced: str = ""
+        spaced.push_byte('$')
+        spaced.push("{")
+        spaced.push("{")
+        spaced.push(" ")
+        spaced.push(context)
+        spaced.push_byte('.')
+        spaced.push(key.clone())
+        spaced.push(" ")
+        spaced.push("}")
+        spaced.push("}")
+        let tight: str = ""
+        tight.push_byte('$')
+        tight.push("{")
+        tight.push("{")
+        tight.push(context)
+        tight.push_byte('.')
+        tight.push(key.clone())
+        tight.push("}")
+        tight.push("}")
+        out = std.text.replace(out.clone(), spaced, value.clone())
+        out = std.text.replace(out.clone(), tight.clone(), value.clone())
+    }
+    out
+}
+
+pub fn parse_workflow(text: str) -> Workflow {
+    let parsed: Result<yaml.Doc, yaml.Error> = try {
+        .Ok(yaml.parse(text.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let doc: yaml.Doc = match parsed {
+        .Ok(v) => v,
+        .Err(e) => {
+            let wf: Workflow = Workflow.empty()
+            wf.parse_error = .Some(std.text.show(e))
+            return wf
+        },
+    }
+    let root_id: yaml.NodeId = match yaml.Doc.root_id(doc.clone()) {
+        .Some(v) => v,
+        .None => return Workflow.empty(),
+    }
+    let root_map: yaml.NodeId = match map_node(doc.clone(), root_id) {
+        .Some(v) => v,
+        .None => return Workflow.empty(),
+    }
+    let wf_defaults: (Option<str>, Option<str>) = defaults_of(doc.clone(), root_map)
+    let wf: Workflow = Workflow.empty()
+    wf.env = env_at(doc.clone(), root_map, "env")
+    wf.working_directory = wf_defaults.0
+    wf.shell = wf_defaults.1
+    let jobs_id: yaml.NodeId = match get_map(doc.clone(), root_map, "jobs") {
+        .Some(v) => v,
+        .None => return wf,
+    }
+    for pair in map_entries(doc.clone(), jobs_id) {
+        let (key, value) = pair
+        let id: str = match scalar_node(doc, key) {
+            .Some(s) => s,
+            .None => "",
+        }
+        let job_map: yaml.NodeId = match map_node(doc, value) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let job_defaults: (Option<str>, Option<str>) = defaults_of(doc, job_map)
+        let steps_opt: Option<yaml.NodeId> = yaml.Doc.get(doc, job_map, "steps")
+        let base_steps: Vec<Step> = parse_steps(doc, steps_opt)
+        let job_env: Vec<(str, str)> = env_at(doc, job_map, "env")
+        let strategy_opt: Option<yaml.NodeId> = yaml.Doc.get(doc, job_map, "strategy")
+        for display_pair in expand_matrix(doc, id.clone(), strategy_opt) {
+            let display: str = display_pair.0.clone()
+            let vars: Vec<(str, str)> = display_pair.1.clone()
+            let steps: Vec<Step> = []
+            for base in base_steps {
+                let st: Step = base.clone()
+                st.name = match st.name {
+                    .Some(v) => .Some(substitute_exprs(v, vars, "matrix")),
+                    .None => .None,
+                }
+                st.run = match st.run {
+                    .Some(v) => .Some(substitute_exprs(v, vars, "matrix")),
+                    .None => .None,
+                }
+                let new_env: Vec<(str, str)> = []
+                for ep in st.env.clone() {
+                    let k: str = ep.0.clone()
+                    let v: str = ep.1.clone()
+                    new_env.push((k, substitute_exprs(v, vars, "matrix")))
+                }
+                st.env = new_env
+                steps.push(st)
+            }
+            wf.jobs.push(Job {
+                id: id.clone(),
+                name: display,
+                env: job_env.clone(),
+                steps,
+                working_directory: job_defaults.0.clone(),
+                shell: job_defaults.1.clone(),
+                matrix: vars.clone(),
+            })
+        }
+    }
+    wf
+}
+
+pub fn merge_env(layers: Vec<Vec<(str, str)>>) -> Vec<(str, str)> {
+    let merged: Vec<(str, str)> = []
+    for layer in layers {
+        for pair in layer {
+            let k: str = pair.0.clone()
+            let v: str = pair.1.clone()
+            let found: bool = false
+            let updated: Vec<(str, str)> = []
+            for mp in merged.clone() {
+                let (ek, ev) = mp
+                if ek == k {
+                    updated.push((ek.clone(), v.clone()))
+                    found = true
+                } else {
+                    updated.push((ek.clone(), ev.clone()))
+                }
+            }
+            if !found {
+                updated.push((k.clone(), v.clone()))
+            }
+            merged.clear()
+            for u in updated { merged.push(u.clone()) }
+        }
+    }
+    merged
+}
+
+fn take_chars(s: str, count: u64) -> str {
+    if count == 0u64 { return "" }
+    let seen: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if (b & 0xc0u8) != 0x80u8 {
+            if seen == count {
+                return s[0..i].clone()
+            }
+            seen += 1u64
+        }
+        i += 1u64
+    }
+    s.clone()
+}
+
+fn first_line(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == '\n' {
+            let line: str = s[0..i].clone()
+            let end: u64 = if line.len() > 0u64 && line.byte(line.len() - 1u64) == '\r' {
+                line.len() - 1u64
+            } else {
+                line.len()
+            }
+            return line[0..end].clone()
+        }
+        i += 1u64
+    }
+    s.clone()
+}
+
+pub fn step_title(step: Step) -> str {
+    match step.name {
+        .Some(name) => return name.clone(),
+        .None => (),
+    }
+    match step.run {
+        .Some(run) => {
+            let first: str = std.text.trim(first_line(run))
+            if std.text.char_count(first) > 60u64 {
+                let head: str = take_chars(first, 57u64)
+                head.push("…")
+                return head
+            }
+            return first
+        },
+        .None => (),
+    }
+    match step.uses {
+        .Some(uses) => uses.clone(),
+        .None => "",
+    }
+}
+
+pub fn confined_cwd(ws: str, wd: Option<str>) -> Result<str, str> needs { dene.Host } {
+    let root: str = dene.backend.canonicalize_or_self(ws)
+    let w: str = match wd {
+        .None => return .Ok(root),
+        .Some(v) => v,
+    }
+    let joined: str = if dene.paths.is_absolute(w.clone()) {
+        w.clone()
+    } else {
+        dene.paths.join(root.clone(), w.clone())
+    }
+    let canon: Result<str, dene.error.Error> = try {
+        .Ok(dene.fs.canonicalize(joined.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let resolved: str = match canon {
+        .Ok(v) => v,
+        .Err(_) => dene.backend.normalize_lexically(joined.clone()),
+    }
+    let inside: bool = resolved == root
+        || (root == "/" && dene.paths.is_absolute(resolved.clone()))
+        || resolved.starts_with("${root}/")
+    if inside {
+        .Ok(resolved)
+    } else {
+        .Err("working-directory '${w}' escapes workspace")
+    }
+}
+
+pub fn bash_path() -> str {
+    "/bin/bash"
+}
+
+pub fn shell_program(shell: Option<str>) -> str needs { dene.Host } {
+    match shell {
+        .Some(s) => {
+            if s == "bash" { bash_path() }
+            else if s == "sh" { dene.runner.default_shell() }
+            else if dene.fs.exists(s.clone()) { s.clone() }
+            else { dene.runner.default_shell() }
+        },
+        .None => dene.runner.default_shell(),
+    }
+}
+
+pub fn runner_os_for_matrix(matrix: Vec<(str, str)>) -> Option<str> {
+    let os_val: Option<str> = .None
+    for pair in matrix {
+        let (k, v) = pair
+        if k == "os" {
+            os_val = .Some(v.clone())
+            break
+        }
+    }
+    let raw: str = match os_val {
+        .None => return .None,
+        .Some(v) => v,
+    }
+    let low: str = std.text.ascii_lower_str(raw)
+    if low.contains("macos") { .Some("macOS") }
+    else if low.contains("ubuntu") || low.contains("linux") { .Some("Linux") }
+    else if low.contains("windows") { .Some("Windows") }
+    else { .None }
+}
+
+pub fn runner_os_name() -> str {
+    if std.os.macos() { "macOS" }
+    else if std.os.linux() { "Linux" }
+    else if std.os.windows() { "Windows" }
+    else { "Unknown" }
+}
+
+fn spawn_shell(cwd: str, env: Vec<(str, str)>) needs { dene.Host } {
+    let shell: str = match dene.vars.Vars.var("SHELL") {
+        .Some(v) => v,
+        .None => dene.runner.default_shell(),
+    }
+    let res: Result<std.sys.Exit, dene.error.Error> = try {
+        .Ok(dene.runner.run_inherit([shell], cwd, env, .None, false)?)
+    } catch {
+        e => .Err(e),
+    }
+    match res { .Ok(_) => (), .Err(_) => () }
+}
+
+struct StepExec {
+    kind: str,
+    code: i32,
+    stdout: str,
+    stderr: str,
+    message: str,
+}
+
+fn step_ok() -> StepExec {
+    StepExec { kind: "ok", code: 0i32, stdout: "", stderr: "", message: "" }
+}
+
+fn step_error(message: str) -> StepExec {
+    StepExec { kind: "error", code: 1i32, stdout: "", stderr: "", message: message.clone() }
+}
+
+fn step_failed(code: i32, stdout: str, stderr: str) -> StepExec {
+    StepExec { kind: "failed", code, stdout: stdout.clone(), stderr: stderr.clone(), message: "" }
+}
+
+fn step_abort_plain(message: str) -> StepExec {
+    StepExec { kind: "plain_abort", code: 1i32, stdout: "", stderr: "", message: message.clone() }
+}
+
+fn run_ci_step(
+    ws_path: str,
+    ws_handle: dene.backend.SnapshotHandle,
+    source: str,
+    wf_env: Vec<(str, str)>,
+    job_env: Vec<(str, str)>,
+    step_env: Vec<(str, str)>,
+    matrix: Vec<(str, str)>,
+    runner_os: str,
+    script: str,
+    title: str,
+    idx: u64,
+    step_wd: Option<str>,
+    job_wd: Option<str>,
+    wf_wd: Option<str>,
+    step_shell: Option<str>,
+    job_shell: Option<str>,
+    wf_shell: Option<str>,
+    excludes: Vec<str>,
+    diff_excludes: Vec<str>,
+    bypass: bool,
+    json: bool,
+    step_mode: bool,
+    timeout_ns: Option<u64>,
+    timeout_secs: u64,
+    no_network: bool,
+) -> StepExec needs { dene.Host } {
+    let intact: Result<(), dene.error.Error> = try {
+        .Ok(dene.backend.SnapshotHandle.verify_intact(ws_handle.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match intact {
+        .Err(e) => return step_error("sandbox integrity check failed: ${dene.error.Error.text(e)}"),
+        .Ok(_) => (),
+    }
+    let ck_res: Result<dene.backend.SnapshotHandle, dene.error.Error> = try {
+        .Ok(dene.backend.create_snapshot(ws_path.clone(), dene.backend.unique_sandbox_path(), excludes.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let checkpoint: dene.backend.SnapshotHandle = match ck_res {
+        .Ok(v) => v,
+        .Err(e) => return step_error("cannot create checkpoint: ${dene.error.Error.text(e)}"),
+    }
+    defer { dene.backend.SnapshotHandle.destroy_if_owned(checkpoint.clone()) }
+    let checkpoint_path: str = checkpoint.path.clone()
+    let merged: Vec<(str, str)> = merge_env([wf_env.clone(), job_env.clone(), step_env.clone()])
+    let envs: Vec<(str, str)> = merged.clone()
+    for pair in dene.runner.command_env(source.clone(), ws_path.clone(), bypass) {
+        envs.push((pair.0.clone(), pair.1.clone()))
+    }
+    let script_sub: str = substitute_exprs(script, merged, "env")
+    let wd_choice: Option<str> = match step_wd.clone() {
+        .Some(v) => .Some(v.clone()),
+        .None => match job_wd.clone() {
+            .Some(v) => .Some(v.clone()),
+            .None => wf_wd.clone(),
+        },
+    }
+    let ws_canonical: str = dene.backend.canonicalize_or_self(ws_path.clone())
+    let cwd: Result<str, str> = confined_cwd(ws_canonical, wd_choice)
+    let shell_cwd: str = match cwd.clone() {
+        .Ok(v) => v,
+        .Err(_) => ws_path.clone(),
+    }
+    let shell_choice: Option<str> = match step_shell.clone() {
+        .Some(v) => .Some(v.clone()),
+        .None => match job_shell.clone() {
+            .Some(v) => .Some(v.clone()),
+            .None => wf_shell.clone(),
+        },
+    }
+    let program: str = shell_program(shell_choice)
+    if step_mode && !json {
+        loop {
+            let prompt: str = "Step ${idx + 1u64} \"${title}\" — press [Enter] to run, [s]hell, [a]bort: "
+            match dene.ui.prompt_line(prompt) {
+                .Some(answer) => {
+                    let low: str = std.text.ascii_lower_str(answer)
+                    if low == "s" || low == "shell" {
+                        spawn_shell(shell_cwd, envs.clone())
+                    } else if low == "a" || low == "abort" {
+                        return step_abort_plain("Aborted before step ${idx + 1u64}.")
+                    } else {
+                        break
+                    }
+                },
+                .None => return step_abort_plain("Aborted (EOF) before step ${idx + 1u64}."),
+            }
+        }
+    }
+    if !json {
+        dene.ui.print_line("▶ Step ${idx + 1u64} \"${title}\"")
+    }
+    let attempt: u64 = 0u64
+    let failed_code: i32 = 0i32
+    let failed_stdout: str = ""
+    let failed_stderr: str = ""
+    loop {
+        attempt += 1u64
+        let code: i32 = 0i32
+        let stdout: str = ""
+        let stderr: str = ""
+        match cwd {
+            .Err(msg) => {
+                code = 1i32
+                let message: str = "cannot start step: ${msg}"
+                if !json {
+                    dene.ui.eprintln_quiet("${dene.ui.red("✖")} ${message}")
+                }
+                stderr = message
+            },
+            .Ok(cwd_path) => {
+                if json {
+                    let outcome: Result<dene.runner.Captured, dene.error.Error> = try {
+                        .Ok(dene.runner.run_shell_capture(script_sub, program, cwd_path.clone(), envs.clone(), timeout_ns, no_network)?)
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match outcome {
+                        .Ok(cap) => {
+                            code = dene.runner.exit_code(cap.status)
+                            stdout = cap.stdout
+                            stderr = cap.stderr
+                            if cap.timed_out {
+                                stderr.push("\n[dene ci: step timed out after ${timeout_secs}s]\n")
+                            }
+                        },
+                        .Err(e) => {
+                            code = 1i32
+                            let message: str = "cannot start step: ${dene.error.Error.text(e)}"
+                            if !json {
+                                dene.ui.eprintln_quiet("${dene.ui.red("✖")} ${message}")
+                            }
+                            stderr = message
+                        },
+                    }
+                } else {
+                    let outcome: Result<std.sys.Exit, dene.error.Error> = try {
+                        .Ok(dene.runner.run_shell_inherit(script_sub, program, cwd_path.clone(), envs.clone(), timeout_ns, no_network)?)
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match outcome {
+                        .Ok(st) => {
+                            code = dene.runner.exit_code(st)
+                        },
+                        .Err(e) => {
+                            code = 1i32
+                            let message: str = "cannot start step: ${dene.error.Error.text(e)}"
+                            if !json {
+                                dene.ui.eprintln_quiet("${dene.ui.red("✖")} ${message}")
+                            }
+                            stderr = message
+                        },
+                    }
+                }
+            },
+        }
+        if code == 0i32 {
+            failed_code = 0i32
+            break
+        }
+        if json {
+            failed_code = code
+            failed_stdout = stdout
+            failed_stderr = stderr
+            break
+        }
+        let decision: str = loop {
+            dene.ui.print_line("Step ${idx + 1u64} \"${title}\" failed. [r]ollback & retry | [s]hell in snapshot | [a]bort:")
+            match dene.ui.prompt_line("") {
+                .None => break "a",
+                .Some(answer) => {
+                    let low: str = std.text.ascii_lower_str(answer)
+                    if low == "r" || low == "rollback" || low == "retry" {
+                        break "r"
+                    } else if low == "s" || low == "shell" {
+                        let ok: Result<(), dene.error.Error> = try {
+                            .Ok(dene.backend.SnapshotHandle.verify_intact(ws_handle)?)
+                        } catch {
+                            e => .Err(e),
+                        }
+                        match ok {
+                            .Ok(_) => spawn_shell(shell_cwd, envs),
+                            .Err(e) => dene.ui.eprintln_quiet("${dene.ui.red("✖")} dene: sandbox integrity check failed: ${dene.error.Error.text(e)}"),
+                        }
+                    } else if low == "a" || low == "abort" {
+                        break "a"
+                    } else {
+                        dene.ui.print_line("Please answer r, s, or a.")
+                    }
+                },
+            }
+        }
+        if decision == "r" {
+            let ws_ok: Result<(), dene.error.Error> = try {
+                .Ok(dene.backend.SnapshotHandle.verify_intact(ws_handle)?)
+            } catch {
+                e => .Err(e),
+            }
+            match ws_ok {
+                .Err(e) => return step_error("sandbox integrity check failed: ${dene.error.Error.text(e)}"),
+                .Ok(_) => (),
+            }
+            let ck_ok: Result<(), dene.error.Error> = try {
+                .Ok(dene.backend.SnapshotHandle.verify_intact(checkpoint)?)
+            } catch {
+                e => .Err(e),
+            }
+            match ck_ok {
+                .Err(e) => return step_error("sandbox integrity check failed: ${dene.error.Error.text(e)}"),
+                .Ok(_) => (),
+            }
+            let failures: Vec<(str, str)> = dene.diff_engine.sync_dir(checkpoint_path, ws_path, diff_excludes)
+            for pair in failures {
+                let (rel, reason) = pair
+                dene.ui.eprintln_quiet("${dene.ui.red("✖")} Rollback failed for ${rel}: ${reason}")
+            }
+            dene.ui.print_line("↻ Rolled back to checkpoint; retrying step ${idx + 1u64} (attempt ${attempt + 1u64}).")
+            continue
+        }
+        failed_code = code
+        break
+    }
+    if failed_code == 0i32 {
+        return step_ok()
+    }
+    step_failed(failed_code, failed_stdout, failed_stderr)
+}
+
+fn print_ci_failure_json(
+    code: i32,
+    idx: u64,
+    title: str,
+    stdout: str,
+    stderr: str,
+    discarded: dene.diff_engine.DiffReport,
+    steps_run: u64,
+    steps_skipped: u64,
+) needs { dene.Host } {
+    let root: std.json.Value = dene.runner.envelope_map("ci", false, code)
+    root = dene.json.set(root, "applied", .Bool { value: false })
+    let fs_obj: std.json.Value = dene.json.object_new()
+    fs_obj = dene.json.set(fs_obj, "index", std.json.Value.from_u64(idx + 1u64))
+    fs_obj = dene.json.set(fs_obj, "name", .Str { value: title.clone() })
+    root = dene.json.set(root, "failed_step", fs_obj)
+    root = dene.json.set(root, "stdout", .Str { value: stdout.clone() })
+    root = dene.json.set(root, "stderr", .Str { value: stderr.clone() })
+    root = dene.json.set(root, "discarded_changes", dene.diff_engine.DiffReport.to_json_value(discarded))
+    root = dene.json.set(root, "steps_run", std.json.Value.from_u64(steps_run))
+    root = dene.json.set(root, "steps_skipped", std.json.Value.from_u64(steps_skipped))
+    dene.ui.print_line(dene.json.encode(root))
+}
+
+pub fn run(args: dene.cli.CiArgs) -> i32 needs { dene.Host } {
+    let text_res: Result<str, dene.error.Error> = try {
+        .Ok(dene.fs.read_text(args.workflow.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let text: str = match text_res {
+        .Ok(v) => v,
+        .Err(e) => return dene.runner.report_error("ci", args.json, 1, "cannot read ${args.workflow}: ${dene.error.Error.text(e)}"),
+    }
+    if text.len() > 1_048_576u64 {
+        return dene.runner.report_error("ci", args.json, 1, "workflow too large: ${text.len()} bytes (limit 1048576)")
+    }
+    let wf: Workflow = parse_workflow(text)
+    match wf.parse_error {
+        .Some(err) => return dene.runner.report_error("ci", args.json, 1, "cannot parse ${args.workflow}: ${err}"),
+        .None => (),
+    }
+    if wf.jobs.len() == 0u64 {
+        return dene.runner.report_error("ci", args.json, 1, "no jobs found in ${args.workflow}")
+    }
+    match args.job {
+        .Some(want) => {
+            let found: bool = false
+            for j in wf.jobs.clone() {
+                if j.id == want || j.name == want {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                return dene.runner.report_error("ci", args.json, 1, "job '${want}' not found in ${args.workflow}")
+            }
+        },
+        .None => (),
+    }
+    let raw_source: str = dene.runner.current_workspace()
+    let source: str = dene.backend.canonicalize_or_self(raw_source)
+    let bypass: bool = !args.no_cache_bypass
+    let excludes: Vec<str> = dene.cache_bypass.snapshot_excludes(source.clone(), bypass)
+    let diff_excludes: Vec<str> = dene.cache_bypass.diff_excludes(source.clone(), bypass)
+    let created: Result<dene.backend.SnapshotHandle, dene.error.Error> = try {
+        .Ok(dene.backend.create_snapshot(source.clone(), dene.backend.unique_sandbox_path(), excludes.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let ws: dene.backend.SnapshotHandle = match created {
+        .Ok(h) => h,
+        .Err(e) => return dene.runner.report_error("ci", args.json, 1, "cannot create sandbox: ${dene.error.Error.text(e)}"),
+    }
+    defer { dene.backend.SnapshotHandle.destroy_if_owned(ws.clone()) }
+    let ws_path: str = ws.path.clone()
+    let steps_run: u64 = 0u64
+    let steps_skipped: u64 = 0u64
+    let timeout_ns: Option<u64> = dene.runner.single.secs_to_nanos(args.timeout)
+    let timeout_secs: u64 = match args.timeout {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    for job in wf.jobs.clone() {
+        match args.job {
+            .Some(want) => {
+                if want != job.id && want != job.name { continue }
+            },
+            .None => (),
+        }
+        if !args.json {
+            dene.ui.print_line("▶ Job \"${job.name}\"")
+        }
+        for idx in 0..job.steps.len() {
+            let step: Step = job.steps[idx].clone()
+            let title: str = step_title(step.clone())
+            match step.uses {
+                .Some(uses) => {
+                    if !args.json {
+                        dene.ui.print_line("${dene.ui.yellow("⚠")} Skipping remote action: ${uses}")
+                    }
+                    steps_skipped += 1u64
+                    continue
+                },
+                .None => (),
+            }
+            let script: str = match step.run {
+                .Some(s) => s,
+                .None => continue,
+            }
+            match step.condition {
+                .Some(cond) => {
+                    let merged_for_cond: Vec<(str, str)> = merge_env([wf.env.clone(), job.env.clone(), step.env.clone()])
+                    let effective_os: str = match runner_os_for_matrix(job.matrix) {
+                        .Some(v) => v,
+                        .None => runner_os_name(),
+                    }
+                    if !dene.runner.ci_condition.eval_condition(cond.clone(), job.matrix, merged_for_cond, effective_os) {
+                        if !args.json {
+                            dene.ui.print_line("${dene.ui.yellow("⚠")} Skipping step ${idx + 1u64} \"${title}\" (if: ${cond})")
+                        }
+                        steps_skipped += 1u64
+                        continue
+                    }
+                },
+                .None => (),
+            }
+            let effective_os: str = match runner_os_for_matrix(job.matrix) {
+                .Some(v) => v,
+                .None => runner_os_name(),
+            }
+            let res: StepExec = run_ci_step(
+                ws_path, ws, source,
+                wf.env, job.env, step.env.clone(),
+                job.matrix, effective_os,
+                script, title.clone(), idx,
+                step.working_directory.clone(), job.working_directory, wf.working_directory,
+                step.shell.clone(), job.shell, wf.shell,
+                excludes, diff_excludes, bypass,
+                args.json, args.step, timeout_ns, timeout_secs, args.no_network,
+            )
+            if res.kind == "error" {
+                return dene.runner.report_error("ci", args.json, 1, res.message)
+            }
+            if res.kind == "plain_abort" {
+                dene.ui.print_line(res.message)
+                return 1i32
+            }
+            steps_run += 1u64
+            if res.kind == "failed" {
+                let failed_code: i32 = res.code
+                let discarded: dene.diff_engine.DiffReport = if args.json {
+                    let ok: Result<(), dene.error.Error> = try {
+                        .Ok(dene.backend.SnapshotHandle.verify_intact(ws.clone())?)
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match ok {
+                        .Ok(_) => dene.diff_engine.compute_diff(source.clone(), ws_path.clone(), diff_excludes.clone()),
+                        .Err(_) => dene.diff_engine.DiffReport.empty(),
+                    }
+                } else {
+                    dene.diff_engine.DiffReport.empty()
+                }
+                if args.json {
+                    print_ci_failure_json(
+                        failed_code, idx, title.clone(), res.stdout, res.stderr,
+                        discarded, steps_run, steps_skipped,
+                    )
+                } else {
+                    dene.ui.print_line("${dene.ui.red("✖")} CI aborted at step ${idx + 1u64} \"${title}\" (exit code ${failed_code}). Workspace untouched.")
+                }
+                return failed_code
+            }
+        }
+    }
+    let intact: Result<(), dene.error.Error> = try {
+        .Ok(dene.backend.SnapshotHandle.verify_intact(ws.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match intact {
+        .Err(e) => return dene.runner.report_error("ci", args.json, 1, "sandbox integrity check failed: ${dene.error.Error.text(e)}"),
+        .Ok(_) => (),
+    }
+    let report: dene.diff_engine.DiffReport = dene.diff_engine.compute_diff(source.clone(), ws_path.clone(), diff_excludes)
+    if args.json {
+        let failures: Vec<str> = if args.discard {
+            []
+        } else {
+            dene.runner.apply_and_report(ws_path.clone(), source.clone(), report.clone())
+        }
+        let success: bool = failures.len() == 0u64
+        let code: i32 = if success { 0i32 } else { 1i32 }
+        let root: std.json.Value = dene.runner.envelope_map("ci", success, code)
+        root = dene.json.set(root, "applied", .Bool { value: !args.discard && success })
+        root = dene.json.set(root, "apply_failures", dene.json.list_strings(failures))
+        root = dene.json.set(root, "steps_run", std.json.Value.from_u64(steps_run))
+        root = dene.json.set(root, "steps_skipped", std.json.Value.from_u64(steps_skipped))
+        root = dene.runner.merge_report(root, report)
+        dene.ui.print_line(dene.json.encode(root))
+        return code
+    }
+    if args.discard {
+        dene.ui.print_line("${dene.ui.green("✔")} CI succeeded. Changes discarded (--discard).")
+        return 0i32
+    }
+    dene.ui.print_line("${dene.ui.green("✔")} CI succeeded. Changes in isolated snapshot:")
+    dene.ui.print_change_list(report.clone(), source.clone(), ws_path.clone())
+    let failures: Vec<str> = dene.runner.apply_and_report(ws_path.clone(), source.clone(), report)
+    if failures.len() == 0u64 {
+        dene.ui.print_line("${dene.ui.green("✔")} Applied to workspace.")
+        0i32
+    } else {
+        dene.ui.print_line("${dene.ui.red("✖")} CI finished, but ${failures.len()} change(s) could not be applied. Workspace left partially updated.")
+        1i32
+    }
+}

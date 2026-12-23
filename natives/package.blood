@@ -1,0 +1,9 @@
+Package {
+    name: "natives"
+    version: "0.1.0"
+    src: "src"
+    ffi: Ffi {
+        symbols: ["clonefile", "mkfifo", "geteuid", "kill", "chmod", "link", "dene_signal_*"]
+        common: Link { c_sources: ["src/signal.c"] }
+    }
+}

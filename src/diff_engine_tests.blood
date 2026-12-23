@@ -1,0 +1,597 @@
+fn df_setup(p: dene.test_support.Proj) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = dene.paths.join(p.dir.clone(), "base")
+    let modified = dene.paths.join(p.dir.clone(), "mod")
+    let _: bool = try { std.sys.Fs.remove_tree(base.clone())?; true } catch { std.sys.IoError { .. } => false }
+    let _: bool = try { std.sys.Fs.remove_tree(modified.clone())?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.make_dir_all(base.clone())?
+    std.sys.Fs.make_dir_all(modified.clone())?
+    (base, modified)
+}
+
+fn df_write(dir: str, rel: str, contents: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    dene.test_support.write_path(dene.paths.join(dir, rel), contents)?
+}
+
+fn df_report_empty() -> dene.diff_engine.DiffReport {
+    dene.diff_engine.DiffReport.empty()
+}
+
+test "detects_added_modified_deleted_and_applies" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-basic") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        df_write(base.clone(), "keep.txt", "same\n")?
+        df_write(base.clone(), "mod.txt", "old\n")?
+        df_write(base.clone(), "del.txt", "gone\n")?
+        df_write(modified.clone(), "keep.txt", "same\n")?
+        df_write(modified.clone(), "mod.txt", "new\n")?
+        df_write(modified.clone(), "add.txt", "fresh\n")?
+        let report = dene.diff_engine.compute_diff(base.clone(), modified.clone(), [])
+        assert report.added == ["add.txt"]
+        assert report.modified == ["mod.txt"]
+        assert report.deleted == ["del.txt"]
+        let failures = dene.diff_engine.apply_diff(modified, base.clone(), report)
+        assert failures.len() == 0u64
+        assert dene.test_support.read_path(dene.paths.join(base.clone(), "mod.txt")) == .Some("new\n")
+        assert dene.test_support.read_path(dene.paths.join(base.clone(), "add.txt")) == .Some("fresh\n")
+        assert !dene.test_support.path_exists(dene.paths.join(base, "del.txt"))
+    }
+}
+
+test "mode_only_change_counts_as_modified" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-mode") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        df_write(base.clone(), "s.sh", "echo hi\n")?
+        df_write(modified.clone(), "s.sh", "echo hi\n")?
+        dene.test_support.chmod_path(dene.paths.join(modified.clone(), "s.sh"), 0o755u32)
+        let report = dene.diff_engine.compute_diff(base, modified, [])
+        assert report.modified == ["s.sh"]
+    }
+}
+
+test "touch_only_is_not_modified" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-touch") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        df_write(base.clone(), "a.txt", "data\n")?
+        df_write(modified.clone(), "a.txt", "data\n")?
+        let report = dene.diff_engine.compute_diff(base, modified, [])
+        assert dene.diff_engine.DiffReport.is_empty(report)
+    }
+}
+
+test "apply_diff_reports_blocked_paths" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-blocked") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        df_write(base.clone(), "blocked", "i am a file\n")?
+        df_write(modified.clone(), "blocked/x.txt", "x\n")?
+        let report = dene.diff_engine.DiffReport { added: ["blocked/x.txt"], modified: [], deleted: [], added_dirs: [], deleted_dirs: [], incomplete: false }
+        let failures = dene.diff_engine.apply_diff(modified, base.clone(), report)
+        assert failures.len() == 1u64
+        assert failures[0].0 == "blocked/x.txt"
+        assert !dene.test_support.path_exists(dene.paths.join(base, "blocked/x.txt"))
+    }
+}
+
+test "detects_added_and_deleted_dirs_and_applies" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-dirs") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        dene.test_support.mkdir_path(dene.paths.join(base.clone(), "gone/sub"))?
+        dene.test_support.mkdir_path(dene.paths.join(modified.clone(), "fresh/inner"))?
+        let report = dene.diff_engine.compute_diff(base.clone(), modified.clone(), [])
+        assert report.added_dirs == ["fresh", "fresh/inner"]
+        assert report.deleted_dirs == ["gone", "gone/sub"]
+        let failures = dene.diff_engine.apply_diff(modified, base.clone(), report)
+        assert failures.len() == 0u64
+        assert dene.test_support.path_exists(dene.paths.join(base.clone(), "fresh/inner"))
+        assert !dene.test_support.path_exists(dene.paths.join(base, "gone"))
+    }
+}
+
+test "file_replaced_by_symlink_counts_as_modified" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-swaplink") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        df_write(base.clone(), "x", "data\n")?
+        df_write(modified.clone(), "target.txt", "data\n")?
+        dene.test_support.symlink("target.txt", dene.paths.join(modified.clone(), "x"))
+        let report = dene.diff_engine.compute_diff(base.clone(), modified.clone(), [])
+        assert report.modified.contains("x")
+        let failures = dene.diff_engine.apply_diff(modified, base.clone(), report)
+        assert failures.len() == 0u64
+        assert dene.test_support.is_symlink(dene.paths.join(base, "x"))
+    }
+}
+
+test "apply_reports_missing_source_and_parentless_dst" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-applyerr") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        let report = dene.diff_engine.DiffReport { added: ["nope.txt"], modified: [], deleted: [], added_dirs: [], deleted_dirs: [], incomplete: false }
+        let failures = dene.diff_engine.apply_diff(modified.clone(), base.clone(), report)
+        assert failures.len() == 1u64
+        assert failures[0].1.contains("cannot read")
+        let report2 = dene.diff_engine.DiffReport { added: [""], modified: [], deleted: [], added_dirs: [], deleted_dirs: [], incomplete: false }
+        let failures2 = dene.diff_engine.apply_diff(modified, "", report2)
+        assert failures2.len() == 1u64
+        assert failures2[0].1.contains("no parent")
+    }
+}
+
+test "rename_into_place_failure_removes_tmp" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-renamefail") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, _) = df_setup(p)?
+        let tmp = dene.paths.join(base.clone(), "tmpfile")
+        let dst_dir = dene.paths.join(base.clone(), "occupied")
+        df_write(base.clone(), "tmpfile", "x")?
+        dene.test_support.mkdir_path(dene.paths.join(dst_dir.clone(), "inner"))?
+        let res: Result<(), dene.error.Error> = try { .Ok(dene.diff_engine.rename_into_place(tmp.clone(), dst_dir)?) } catch { e => .Err(e) }
+        match res {
+            .Err(e) => assert dene.error.Error.text(e).contains("cannot write"),
+            .Ok(_) => assert false,
+        }
+        assert !dene.test_support.path_exists(tmp)
+    }
+}
+
+test "apply_reports_blocked_delete_and_dir_operations" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-blockedops") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        let ro = dene.paths.join(base.clone(), "ro")
+        df_write(ro.clone(), "f.txt", "x")?
+        dene.test_support.chmod_path(ro.clone(), 0o555u32)
+        let report = dene.diff_engine.DiffReport { added: [], modified: [], deleted: ["ro/f.txt"], added_dirs: [], deleted_dirs: [], incomplete: false }
+        let failures = dene.diff_engine.apply_diff(modified.clone(), base.clone(), report)
+        dene.test_support.chmod_path(ro, 0o755u32)
+        assert failures.len() == 1u64
+        assert failures[0].1.contains("cannot delete")
+        df_write(base.clone(), "blocker", "i am a file")?
+        dene.test_support.mkdir_path(dene.paths.join(base.clone(), "nonempty"))?
+        df_write(dene.paths.join(base.clone(), "nonempty"), "keep", "x")?
+        let report2 = dene.diff_engine.DiffReport { added: [], modified: [], deleted: [], added_dirs: ["blocker/sub"], deleted_dirs: ["nonempty"], incomplete: false }
+        let failures2 = dene.diff_engine.apply_diff(modified, base.clone(), report2)
+        assert failures2.len() == 2u64
+        let has_remove: bool = false
+        let has_create: bool = false
+        for pair in failures2.clone() {
+            if pair.1.contains("cannot remove directory") { has_remove = true }
+            if pair.1.contains("cannot create directory") { has_create = true }
+        }
+        assert has_remove && has_create
+    }
+}
+
+test "symlink_tmp_collision_is_reported" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-tmpcollide") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        dene.test_support.mkdir_path(dene.paths.join(modified.clone(), "sub"))?
+        df_write(modified.clone(), "real.txt", "x")?
+        dene.test_support.symlink("../real.txt", dene.paths.join(modified.clone(), "sub/x.txt"))
+        dene.test_support.mkdir_path(dene.paths.join(base.clone(), "sub"))?
+        let pid: u32 = std.sys.Process.pid()
+        let tmp_name = ".dene-tmp-${pid}-x.txt"
+        dene.test_support.mkdir_path(dene.paths.join(dene.paths.join(base.clone(), "sub"), tmp_name))?
+        let report = dene.diff_engine.DiffReport { added: ["sub/x.txt"], modified: [], deleted: [], added_dirs: [], deleted_dirs: [], incomplete: false }
+        let failures = dene.diff_engine.apply_diff(modified, base, report)
+        assert failures.len() == 1u64
+        assert failures[0].1.contains("cannot read symlink")
+    }
+}
+
+test "dir_replace_failure_is_reported_and_tmp_cleaned" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-dirreplace") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        df_write(dene.paths.join(base.clone(), "thing"), "inner", "x")?
+        dene.test_support.chmod_path(dene.paths.join(base.clone(), "thing"), 0o555u32)
+        df_write(modified.clone(), "thing", "now a file\n")?
+        let report = dene.diff_engine.DiffReport { added: ["thing"], modified: [], deleted: [], added_dirs: [], deleted_dirs: [], incomplete: false }
+        let failures = dene.diff_engine.apply_diff(modified, base.clone(), report)
+        dene.test_support.chmod_path(dene.paths.join(base.clone(), "thing"), 0o755u32)
+        assert failures.len() == 1u64
+        assert failures[0].1.contains("cannot replace directory")
+        assert dene.test_support.path_exists(dene.paths.join(base, "thing"))
+    }
+}
+
+test "unreadable_file_hashes_as_changed" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-hashnone") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let (base, modified) = df_setup(p)?
+        df_write(base.clone(), "a.txt", "same-content\n")?
+        df_write(modified.clone(), "a.txt", "same-content\n")?
+        let mt = std.sys.Clock.wall().ns + 10_000_000_000i64
+        dene.test_support.set_mtime(dene.paths.join(modified.clone(), "a.txt"), mt)
+        dene.test_support.chmod_path(dene.paths.join(modified.clone(), "a.txt"), 0u32)
+        let report = dene.diff_engine.compute_diff(base, modified.clone(), [])
+        dene.test_support.chmod_path(dene.paths.join(modified, "a.txt"), 0o644u32)
+        assert report.modified == ["a.txt"]
+    }
+}
+
+test "line_stats_binary_and_oversized_are_none" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-linestats") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        dene.test_support.write_path_bytes(dene.paths.join(base.clone(), "bin.dat"), [0xffu8, 0xfeu8, 0x00u8])?
+        dene.test_support.write_path_bytes(dene.paths.join(modified.clone(), "bin.dat"), [0xffu8, 0xfeu8, 0x01u8])?
+        assert dene.diff_engine.line_stats_sources(dene.diff_engine.FileRef.Path { path: dene.paths.join(base.clone(), "bin.dat") }, dene.diff_engine.FileRef.Path { path: dene.paths.join(modified.clone(), "bin.dat") }) == .None
+        let big: Vec<u8> = []
+        for _ in 0..1_048_577u64 { big.push(97u8) }
+        dene.test_support.write_path_bytes(dene.paths.join(modified.clone(), "big.txt"), big)?
+        assert dene.diff_engine.line_stats_sources(dene.diff_engine.FileRef.Path { path: dene.paths.join(base.clone(), "big.txt") }, dene.diff_engine.FileRef.Path { path: dene.paths.join(modified, "big.txt") }) == .None
+    }
+}
+
+test "unified_diff_renders_deleted_files" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-udel") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        df_write(base.clone(), "gone.txt", "removed line\n")?
+        let report = dene.diff_engine.compute_diff(base.clone(), modified.clone(), [])
+        assert report.deleted == ["gone.txt"]
+        let ud = dene.diff_engine.unified_diff(base, modified, report)
+        assert ud.contains("-removed line")
+    }
+}
+
+test "hash_of_directory_is_none" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-hashdir") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, _) = df_setup(p)?
+        assert !dene.diff_engine.files_equal(base.clone(), base)
+    }
+}
+
+test "manual_deleted_dir_report_removes_tree" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-deldir") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        df_write(dene.paths.join(base.clone(), "tree/sub"), "f.txt", "x")?
+        let report = dene.diff_engine.DiffReport { added: [], modified: [], deleted: ["tree"], added_dirs: [], deleted_dirs: [], incomplete: false }
+        let failures = dene.diff_engine.apply_diff(modified, base.clone(), report)
+        assert failures.len() == 0u64
+        assert !dene.test_support.path_exists(dene.paths.join(base, "tree"))
+    }
+}
+
+test "fifo_add_delete_and_type_change_roundtrip" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-fifo") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        dene.sys.mkfifo(dene.paths.join(base.clone(), "pipe"), 0o644u32)?
+        dene.sys.mkfifo(dene.paths.join(base.clone(), "swap"), 0o644u32)?
+        dene.sys.mkfifo(dene.paths.join(modified.clone(), "newpipe"), 0o644u32)?
+        df_write(modified.clone(), "swap", "now a file")?
+        let report = dene.diff_engine.compute_diff(base.clone(), modified.clone(), [])
+        assert report.added == ["newpipe"]
+        assert report.deleted == ["pipe"]
+        assert report.modified == ["swap"]
+        let failures = dene.diff_engine.apply_diff(modified, base.clone(), report)
+        assert failures.len() == 0u64
+        assert !dene.test_support.path_exists(dene.paths.join(base.clone(), "pipe"))
+        assert dene.test_support.is_fifo(dene.paths.join(base.clone(), "newpipe"))
+        assert dene.test_support.read_path(dene.paths.join(base, "swap")) == .Some("now a file")
+    }
+}
+
+test "socket_entries_are_skipped" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-sock") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        let a_res: Result<std.os.Fd, std.os.Errno> = try { .Ok(std.os.unix_listen(dene.paths.join(base.clone(), "s"), 1i32)?) } catch { e => .Err(e) }
+        let a: std.os.Fd = match a_res { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let b_res: Result<std.os.Fd, std.os.Errno> = try { .Ok(std.os.unix_listen(dene.paths.join(modified.clone(), "s"), 1i32)?) } catch { e => .Err(e) }
+        match b_res {
+            .Ok(b) => { std.os.close_quiet(move a); std.os.close_quiet(move b) },
+            .Err(_) => { std.os.close_quiet(move a); assert false; return },
+        }
+        let report = dene.diff_engine.compute_diff(base, modified, [])
+        assert dene.diff_engine.DiffReport.is_empty(report)
+    }
+}
+
+test "unified_diff_renders_changes" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-udiff") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        df_write(base.clone(), "a.txt", "hello\n")?
+        df_write(modified.clone(), "a.txt", "changed\n")?
+        let report = dene.diff_engine.compute_diff(base.clone(), modified.clone(), [])
+        let ud = dene.diff_engine.unified_diff(base, modified, report)
+        assert ud.contains("-hello")
+        assert ud.contains("+changed")
+    }
+}
+
+test "collect_missing_root_is_empty" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-missing") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let missing = dene.paths.join(p.dir.clone(), "missing-root")
+        let c = dene.diff_engine.collect(missing, [])
+        assert c.files.len() == 0u64 && c.dirs.len() == 0u64
+        assert c.incomplete
+    }
+}
+
+test "compute_diff_incomplete_on_unreadable_dir" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-incomplete") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let (base, modified) = df_setup(p)?
+        dene.test_support.mkdir_path(dene.paths.join(base.clone(), "sub"))?
+        dene.test_support.mkdir_path(dene.paths.join(modified.clone(), "sub"))?
+        df_write(dene.paths.join(base.clone(), "sub"), "keep.txt", "important\n")?
+        df_write(dene.paths.join(modified.clone(), "sub"), "keep.txt", "important\n")?
+        df_write(base.clone(), "top.txt", "top\n")?
+        df_write(modified.clone(), "top.txt", "top\n")?
+        dene.test_support.chmod_path(dene.paths.join(modified.clone(), "sub"), 0u32)
+        let report = dene.diff_engine.compute_diff(base, modified.clone(), [])
+        dene.test_support.chmod_path(dene.paths.join(modified, "sub"), 0o755u32)
+        assert report.incomplete
+    }
+}
+
+test "apply_diff_refuses_incomplete_report" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-incomplete-apply") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        df_write(base.clone(), "a.txt", "new\n")?
+        df_write(modified.clone(), "a.txt", "old\n")?
+        let report = dene.diff_engine.DiffReport { added: [], modified: ["a.txt"], deleted: [], added_dirs: [], deleted_dirs: [], incomplete: true }
+        let failures = dene.diff_engine.apply_diff(base, modified.clone(), report)
+        assert failures.len() == 1u64
+        assert failures[0].1.contains("unreadable")
+        assert dene.test_support.read_path(dene.paths.join(modified, "a.txt")) == .Some("old\n")
+    }
+}
+
+test "entry_or_flag_covers_strict_and_lenient_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-entryflag") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let missing = dene.paths.join(p.dir.clone(), "missing-collect")
+        let got = dene.diff_engine.collect(missing.clone(), [])
+        assert got.incomplete
+        let strict_res: Result<dene.diff_engine.Collected, dene.error.Error> = try { .Ok(dene.diff_engine.collect_strict(missing, [])?) } catch { e => .Err(e) }
+        assert strict_res is .Err
+        let ok_scan = dene.diff_engine.collect(p.dir.clone(), [])
+        assert !ok_scan.incomplete
+    }
+}
+
+test "files_equal_cases" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-eq") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let a = dene.paths.join(p.dir.clone(), "a.bin")
+        let b = dene.paths.join(p.dir.clone(), "b.bin")
+        let data: Vec<u8> = []
+        for _ in 0..200_000u64 { data.push(120u8) }
+        dene.test_support.write_path_bytes(a.clone(), data.clone())?
+        dene.test_support.write_path_bytes(b.clone(), data.clone())?
+        assert dene.diff_engine.files_equal(a.clone(), b.clone())
+        let mut_data: Vec<u8> = data.clone()
+        mut_data[199_999u64] = 121u8
+        let _ = mut_data
+        let changed: Vec<u8> = []
+        for i in 0..200_000u64 { changed.push(if i == 199_999u64 { 121u8 } else { 120u8 }) }
+        dene.test_support.write_path_bytes(b.clone(), changed)?
+        assert !dene.diff_engine.files_equal(a.clone(), b.clone())
+        let short: Vec<u8> = []
+        for _ in 0..100_000u64 { short.push(120u8) }
+        dene.test_support.write_path_bytes(b.clone(), short)?
+        assert !dene.diff_engine.files_equal(a.clone(), b.clone())
+        assert !dene.diff_engine.files_equal(a.clone(), dene.paths.join(p.dir.clone(), "missing"))
+        assert !dene.diff_engine.files_equal(p.dir.clone(), a.clone())
+        dene.test_support.write_path_bytes(a.clone(), [])?
+        dene.test_support.write_path_bytes(b.clone(), [])?
+        assert dene.diff_engine.files_equal(a, b)
+    }
+}
+
+test "diff_collected_parallel_hash_candidates_keep_order" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-parhash") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        let now = std.sys.Clock.wall().ns + 60_000_000_000i64
+        for i in 0..300u64 {
+            let name = "f${pad3(i)}.txt"
+            let orig = "value-${pad3(i)}\n"
+            df_write(base, name.clone(), orig.clone())?
+            let content = if i % 2u64 == 0u64 { "Value-${pad3(i)}\n" } else { orig.clone() }
+            df_write(modified, name.clone(), content)?
+            dene.test_support.set_mtime(dene.paths.join(modified, name.clone()), now)
+        }
+        let report = dene.diff_engine.compute_diff(base, modified, [])
+        let expected: Vec<str> = []
+        for i in 0..150u64 { expected.push("f${pad3(i * 2u64)}.txt") }
+        assert report.modified == expected
+    }
+}
+
+fn pad3(i: u64) -> str {
+    if i < 10u64 { "00${i}" }
+    else if i < 100u64 { "0${i}" }
+    else { "${i}" }
+}
+
+test "file_mode_extracts_only_files" {
+    let f = dene.diff_engine.EntryKind.File { len: 1u64, mtime: 0i64, mtime_set: false, mode: 0o640u32, ctime: 0i64, ctime_set: false, ino: 0u64, dev: 0u64 }
+    assert dene.diff_engine.file_mode(f) == .Some(0o640u32)
+    assert dene.diff_engine.file_mode(.Symlink { target: "x" }) == .None
+    assert dene.diff_engine.file_mode(.Fifo { mode: 0o644u32 }) == .None
+}
+
+test "apply_failure_order_matches_report_order" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-failorder") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        df_write(modified.clone(), "good.txt", "good\n")?
+        let report = dene.diff_engine.DiffReport { added: ["block1/a.txt", "good.txt", "block2/b.txt"], modified: [], deleted: [], added_dirs: [], deleted_dirs: [], incomplete: false }
+        let failures = dene.diff_engine.apply_diff(modified, base.clone(), report)
+        assert failures.len() == 2u64
+        assert failures[0].0 == "block1/a.txt"
+        assert failures[1].0 == "block2/b.txt"
+        assert dene.test_support.read_path(dene.paths.join(base, "good.txt")) == .Some("good\n")
+    }
+}
+
+test "apply_many_files_parallel_contents_and_modes" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-applymany") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let (base, modified) = df_setup(p)?
+        let added: Vec<str> = []
+        for i in 0..300u64 {
+            let rel = "d${pad3(i)}/f.txt"
+            let full = dene.paths.join(modified, rel.clone())
+            dene.test_support.write_path_bytes(full.clone(), std.bytes.of_str("data-${i}"))?
+            dene.test_support.chmod_path(full, 0o640u32)
+            added.push(rel)
+        }
+        let report = dene.diff_engine.DiffReport { added: added.clone(), modified: [], deleted: [], added_dirs: [], deleted_dirs: [], incomplete: false }
+        let failures = dene.diff_engine.apply_diff(modified, base.clone(), report)
+        assert failures.len() == 0u64
+        for i in [0u64, 7u64, 299u64] {
+            let path = dene.paths.join(base, "d${pad3(i)}/f.txt")
+            assert dene.test_support.read_path(path.clone()) == .Some("data-${i}")
+            match dene.test_support.file_mode(path) { .Some(m) => assert (m & 0o777u32) == 0o640u32, .None => assert false }
+        }
+    }
+}
+
+test "place_ready_parentless_dst_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-parentless") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let _ = p
+        let r1: Result<(), dene.error.Error> = try { .Ok(dene.diff_engine.place_entry_from("src", "", "")?) } catch { e => .Err(e) }
+        match r1 { .Err(e) => assert dene.error.Error.text(e).contains("no parent"), .Ok(_) => assert false }
+        let r2: Result<(), dene.error.Error> = try { .Ok(dene.diff_engine.place_special_entry("", "", "create symlink", .Symlink { target: "x" })?) } catch { e => .Err(e) }
+        match r2 { .Err(e) => assert dene.error.Error.text(e).contains("no parent"), .Ok(_) => assert false }
+        let r3: Result<(), dene.error.Error> = try { .Ok(dene.diff_engine.place_bytes_at("", "", std.bytes.of_str("x").view_of(), 0o644u32)?) } catch { e => .Err(e) }
+        match r3 { .Err(e) => assert dene.error.Error.text(e).contains("no parent"), .Ok(_) => assert false }
+    }
+}
+
+test "file_refs_compare_packed_and_loose_sources" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-fref") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = p.dir.clone()
+        let file = dene.paths.join(root.clone(), "a.txt")
+        dene.test_support.write_path_bytes(file.clone(), std.bytes.of_str("abc"))?
+        dene.test_support.write_path_bytes(dene.paths.join(root.clone(), "short.txt"), std.bytes.of_str("ab"))?
+        dene.test_support.write_path_bytes(dene.paths.join(root.clone(), "long.txt"), std.bytes.of_str("abcd"))?
+        let builder = dene.checkpoint.pack.PackBuilder.new(root.clone())
+        let loc_a = builder.append(std.bytes.of_str("abc").view_of())?
+        let loc_b = builder.append(std.bytes.of_str("abd").view_of())?
+        builder.finish()?
+        let pack = dene.checkpoint.pack.pack_path(root.clone(), loc_a.0)
+        let a = dene.diff_engine.FileRef.Packed { path: pack.clone(), offset: loc_a.1, len: 3u64 }
+        let b = dene.diff_engine.FileRef.Packed { path: pack.clone(), offset: loc_b.1, len: 3u64 }
+        let path = dene.diff_engine.FileRef.Path { path: file.clone() }
+        assert dene.diff_engine.files_refs_equal(a.clone(), path.clone())
+        assert dene.diff_engine.files_refs_equal(path.clone(), a.clone())
+        assert !dene.diff_engine.files_refs_equal(b.clone(), path.clone())
+        assert !dene.diff_engine.files_refs_equal(a.clone(), .Path { path: dene.paths.join(root.clone(), "missing") })
+        assert !dene.diff_engine.files_refs_equal(a.clone(), .Path { path: dene.paths.join(root.clone(), "short.txt") })
+        assert !dene.diff_engine.files_refs_equal(.Packed { path: dene.paths.join(root.clone(), "missing.pack"), offset: 0u64, len: 3u64 }, path.clone())
+        assert !dene.diff_engine.files_refs_equal(a.clone(), .Path { path: dene.paths.join(root.clone(), "long.txt") })
+        assert dene.diff_engine.files_refs_equal(a.clone(), a.clone())
+        assert !dene.diff_engine.files_refs_equal(a.clone(), b)
+        let wrong_len = dene.diff_engine.FileRef.Packed { path: pack.clone(), offset: loc_a.1, len: 2u64 }
+        assert !dene.diff_engine.files_refs_equal(a.clone(), wrong_len)
+        let missing = dene.diff_engine.FileRef.Packed { path: dene.paths.join(root, "missing.pack"), offset: 0u64, len: 3u64 }
+        assert !dene.diff_engine.files_refs_equal(a.clone(), missing.clone())
+        assert !dene.diff_engine.files_refs_equal(missing.clone(), a)
+        assert !dene.diff_engine.files_refs_equal(missing.clone(), missing)
+    }
+}
+
+test "place_bytes_at_roundtrips_and_reports_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-pbytes") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = p.dir.clone()
+        dene.diff_engine.place_bytes_at(root.clone(), "f.txt", std.bytes.of_str("hello").view_of(), 0o640u32)?
+        match dene.test_support.read_path_bytes(dene.paths.join(root.clone(), "f.txt")) {
+            .Some(bytes) => assert std.bytes.eq(bytes.view_of(), std.bytes.of_str("hello").view_of()),
+            .None => assert false,
+        }
+        match dene.test_support.file_mode(dene.paths.join(root.clone(), "f.txt")) {
+            .Some(m) => assert (m & 0o777u32) == 0o640u32,
+            .None => assert false,
+        }
+        if !dene.test_support.running_as_root() {
+            let ro = dene.paths.join(root.clone(), "ro")
+            dene.test_support.mkdir_path(ro.clone())?
+            dene.test_support.chmod_path(ro.clone(), 0o555u32)
+            let res: Result<(), dene.error.Error> = try { .Ok(dene.diff_engine.place_bytes_at(ro.clone(), "x", std.bytes.of_str("x").view_of(), 0o644u32)?) } catch { e => .Err(e) }
+            dene.test_support.chmod_path(ro.clone(), 0o755u32)
+            match res { .Err(e) => assert dene.error.Error.text(e).contains("cannot write"), .Ok(_) => assert false }
+            assert dene.test_support.list(dene.test_support.Proj { dir: root, tmpdir: p.tmpdir.clone() }, "ro").len() == 0u64
+        }
+    }
+}
+
+test "commit_tmp_reports_non_dir_rename_failure" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("diff-committmp") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = p.dir.clone()
+        let tmp = dene.paths.join(root.clone(), "missing-tmp")
+        let dst = dene.paths.join(root.clone(), "file")
+        dene.test_support.write_path(dst.clone(), "keep")?
+        let res: Result<(), dene.error.Error> = try { .Ok(dene.diff_engine.commit_tmp(tmp, dst.clone())?) } catch { e => .Err(e) }
+        match res { .Err(e) => assert dene.error.Error.text(e).contains("cannot write"), .Ok(_) => assert false }
+        assert dene.test_support.read_path(dst) == .Some("keep")
+    }
+}
+
+test "symlink_and_fifo_entries_error_on_non_unix" {
+    // Platform-gated test: the Blood port targets Unix hosts only.
+    if std.os.macos() || std.os.linux() { return }
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("diff-nonunix")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let _ = p
+        let r1: Result<(), dene.error.Error> = try { .Ok(dene.diff_engine.place_special_entry("base", "l", "create symlink", .Symlink { target: "t" })?) } catch { e => .Err(e) }
+        let r2: Result<(), dene.error.Error> = try { .Ok(dene.diff_engine.place_special_entry("base", "f", "create fifo", .Fifo { mode: 0o666u32 })?) } catch { e => .Err(e) }
+        assert r1 is .Err && r2 is .Err
+    }
+}

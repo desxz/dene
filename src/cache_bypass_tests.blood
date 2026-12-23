@@ -1,0 +1,67 @@
+test "glob_match_middle_segment_must_exist" {
+    assert dene.cache_bypass.glob_match("a*b*c", "axbyc")
+    assert !dene.cache_bypass.glob_match("a*b*c", "ac")
+    assert !dene.cache_bypass.glob_match("a*b*c", "axby")
+    assert !dene.cache_bypass.glob_match("a*b*c", "xaxbyc")
+}
+
+test "bare_name_matches_at_any_depth" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("glob-bare")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let ex = dene.cache_bypass.excludes_for(dene.paths.join(p.dir.clone(), "nonexistent"))
+        let m = dene.cache_bypass.ExcludeMatcher.new(ex.view_of())
+        assert dene.cache_bypass.ExcludeMatcher.is_excluded(m.clone(), "target")
+        assert dene.cache_bypass.ExcludeMatcher.is_excluded(m.clone(), "crates/a/target/debug")
+        assert dene.cache_bypass.ExcludeMatcher.is_excluded(m.clone(), "a/node_modules/x/index.js")
+        assert !dene.cache_bypass.ExcludeMatcher.is_excluded(m.clone(), "src/target.rs")
+        assert !dene.cache_bypass.ExcludeMatcher.is_excluded(m, "src/main.rs")
+    }
+}
+
+test "snapignore_supports_star_globs" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("glob-ignore")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), ".deneignore", "*.log\nbuild-*\n./local\n")?
+        let ex = dene.cache_bypass.excludes_for(p.dir.clone())
+        let m = dene.cache_bypass.ExcludeMatcher.new(ex.view_of())
+        assert dene.cache_bypass.ExcludeMatcher.is_excluded(m.clone(), "logs/app.log")
+        assert dene.cache_bypass.ExcludeMatcher.is_excluded(m.clone(), "build-debug/out.bin")
+        assert dene.cache_bypass.ExcludeMatcher.is_excluded(m.clone(), "local/x")
+        assert !dene.cache_bypass.ExcludeMatcher.is_excluded(m, "src/app.rs")
+    }
+}
+
+test "anchored_pattern_matches_root_only" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("glob-anchor")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), ".snapignore", "/rootonly\n")?
+        let ex = dene.cache_bypass.excludes_for(p.dir.clone())
+        let m = dene.cache_bypass.ExcludeMatcher.new(ex.view_of())
+        assert dene.cache_bypass.ExcludeMatcher.is_excluded(m.clone(), "rootonly/x")
+        assert !dene.cache_bypass.ExcludeMatcher.is_excluded(m, "sub/rootonly/x")
+    }
+}
+
+test "snapignore_paths_match_as_prefixes" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("glob-prefix")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), ".snapignore", "# comment\nbuild/\nspecial/deep\n\n")?
+        let ex = dene.cache_bypass.excludes_for(p.dir.clone())
+        let m = dene.cache_bypass.ExcludeMatcher.new(ex.view_of())
+        assert dene.cache_bypass.ExcludeMatcher.is_excluded(m.clone(), "build/out.bin")
+        assert dene.cache_bypass.ExcludeMatcher.is_excluded(m.clone(), "special/deep/x")
+        assert !dene.cache_bypass.ExcludeMatcher.is_excluded(m, "builder/x")
+    }
+}

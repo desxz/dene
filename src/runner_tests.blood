@@ -1,0 +1,163 @@
+test "no_network_wraps_the_launcher" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("runner-nonework")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let _ = p
+        let cmd = dene.runner.build_command(["echo"], ".", [], true)
+        assert cmd.program == (if std.os.macos() { "sandbox-exec" } else if std.os.linux() { "unshare" } else { "echo" })
+        let plain = dene.runner.build_command(["echo"], ".", [], false)
+        assert plain.program == "echo"
+    }
+}
+
+test "register_child_kills_when_already_interrupted" {
+    provide { dene.test_support.TestBase, dene.vars.Fixed([]), std.sys.Stdio.Capture } {
+        dene.state.State.set_interrupted()
+        let cmd: std.sys.Command = std.sys.command("sleep")
+        std.sys.arg(mut cmd, "30")
+        let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let pid: u32 = std.sys.IoChild.pid(child)
+        dene.runner.register_child(pid)
+        let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+        let exited: bool = false
+        loop {
+            let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try { .Ok(std.sys.IoChild.try_wait(mut child)?) } catch { e => .Err(e) }
+            match waited {
+                .Ok(.Some(_)) => { exited = true; break },
+                .Ok(.None) => (),
+                .Err(_) => break,
+            }
+            if std.sys.Clock.now() >= deadline { break }
+            std.sys.Clock.sleep(std.time.millis(10i64))
+        }
+        dene.runner.unregister_child(pid)
+        let closed: Result<std.sys.Output, std.sys.IoError> = try { .Ok(std.sys.IoChild.close(move child)?) } catch { e => .Err(e) }
+        let _ = closed
+        assert exited
+    }
+}
+
+test "cancel_children_kills_late_registered_child" {
+    provide { dene.test_support.TestBase, dene.vars.Fixed([]), std.sys.Stdio.Capture } {
+        dene.runner.cancel_children()
+        let cmd: std.sys.Command = std.sys.command("sleep")
+        std.sys.arg(mut cmd, "30")
+        let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let pid: u32 = std.sys.IoChild.pid(child)
+        dene.runner.register_child(pid)
+        let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+        let exited: bool = false
+        loop {
+            let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try { .Ok(std.sys.IoChild.try_wait(mut child)?) } catch { e => .Err(e) }
+            match waited {
+                .Ok(.Some(_)) => { exited = true; break },
+                .Ok(.None) => (),
+                .Err(_) => break,
+            }
+            if std.sys.Clock.now() >= deadline { break }
+            std.sys.Clock.sleep(std.time.millis(10i64))
+        }
+        dene.runner.unregister_child(pid)
+        let closed: Result<std.sys.Output, std.sys.IoError> = try { .Ok(std.sys.IoChild.close(move child)?) } catch { e => .Err(e) }
+        let _ = closed
+        assert exited
+    }
+}
+
+test "command_env_matrix" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("runner-cmdenv")
+    }
+    let p = fix.p.clone()
+    let filtered: Vec<(str, str)> = []
+    for pair in fix.vars {
+        if pair.0 != "CARGO_TARGET_DIR" { filtered.push((pair.0.clone(), pair.1.clone())) }
+    }
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move filtered), std.sys.Stdio.Capture } {
+        dene.test_support.mkdir(p.clone(), "plain")?
+        dene.test_support.mkdir(p.clone(), "rustproj")?
+        dene.test_support.write(p.clone(), "rustproj/Cargo.toml", "[package]\n")?
+        let sandbox = dene.paths.join(p.dir.clone(), "sandbox")
+        let plain = dene.paths.join(p.dir.clone(), "plain")
+        assert dene.runner.command_env(plain, sandbox.clone(), true).len() == 0u64
+        let bypassed = dene.runner.command_env(dene.paths.join(p.dir.clone(), "rustproj"), sandbox.clone(), true)
+        assert bypassed.len() == 1u64
+        assert bypassed[0].1 == dene.paths.join(dene.paths.join(p.dir.clone(), "rustproj"), "target")
+        let isolated = dene.runner.command_env(dene.paths.join(p.dir.clone(), "rustproj"), sandbox.clone(), false)
+        assert isolated[0].1 == dene.paths.join(sandbox.clone(), "target")
+        let base: Vec<(str, str)> = dene.vars.Vars.all()
+        let updated: Vec<(str, str)> = []
+        let replaced: bool = false
+        for pair in base {
+            if pair.0 == "CARGO_TARGET_DIR" {
+                updated.push(("CARGO_TARGET_DIR", "/already/set"))
+                replaced = true
+            } else {
+                updated.push((pair.0.clone(), pair.1.clone()))
+            }
+        }
+        if !replaced { updated.push(("CARGO_TARGET_DIR", "/already/set")) }
+        provide { dene.vars.Fixed(move updated) } {
+            assert dene.runner.command_env(dene.paths.join(p.dir.clone(), "rustproj"), sandbox, true).len() == 0u64
+        }
+    }
+}
+
+test "small_output_is_kept_whole" {
+    assert dene.runner.cap_text("hello\n") == "hello\n"
+}
+
+test "huge_output_keeps_the_tail_and_warns" {
+    let input: str = ""
+    for _ in 0..65_536u64 { input.push("x") }
+    input.push("THE-END")
+    let text = dene.runner.cap_text(input)
+    assert text.starts_with("[... output truncated")
+    assert text.ends_with("THE-END")
+    assert text.len() == "[... output truncated, showing last 64 KiB ...]\n".len() + 65_536u64
+}
+
+test "avg_duration_of_empty_is_zero" {
+    assert dene.runner.hammer.avg_duration_ms([]) == 0u64
+}
+
+test "avg_duration_means_the_runs" {
+    let rs: Vec<dene.runner.hammer.RunResult> = [
+        dene.runner.hammer.RunResult { run: 1u64, exit_code: 0, duration_ms: 10u64, stdout: "", stderr: "" },
+        dene.runner.hammer.RunResult { run: 2u64, exit_code: 0, duration_ms: 20u64, stdout: "", stderr: "" },
+        dene.runner.hammer.RunResult { run: 3u64, exit_code: 0, duration_ms: 31u64, stdout: "", stderr: "" },
+    ]
+    assert dene.runner.hammer.avg_duration_ms(rs) == 20u64
+}
+
+test "change_list_covers_binary_and_empty" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ui-changes")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let base = dene.paths.join(p.dir.clone(), "base")
+        let modified = dene.paths.join(p.dir.clone(), "mod")
+        dene.test_support.mkdir_path(base.clone())?
+        dene.test_support.mkdir_path(modified.clone())?
+        dene.test_support.write_bytes(dene.test_support.Proj { dir: base.clone(), tmpdir: p.tmpdir.clone() }, "bin.dat", [0xffu8, 0xfeu8])?
+        dene.test_support.write_bytes(dene.test_support.Proj { dir: modified.clone(), tmpdir: p.tmpdir.clone() }, "bin.dat", [0xffu8, 0xfdu8])?
+        let report: dene.diff_engine.DiffReport = dene.diff_engine.DiffReport {
+            added: [], modified: ["bin.dat"], deleted: [], added_dirs: [], deleted_dirs: [], incomplete: false,
+        }
+        dene.ui.print_change_list(report, base.clone(), modified.clone())
+        dene.ui.print_change_list(dene.diff_engine.DiffReport.empty(), base.clone(), modified.clone())
+        let stats: Option<(u64, u64)> = dene.diff_engine.line_stats_sources(
+            .Path { path: dene.paths.join(base, "bin.dat") },
+            .Path { path: dene.paths.join(modified, "bin.dat") },
+        )
+        assert dene.ui.change_line("M", "bin.dat", stats).contains("(binary)")
+    }
+}
+
+test "styled_wraps_only_when_enabled" {
+    assert dene.ui.styled("32", "ok", true) == "\x1b[32mok\x1b[0m"
+    assert dene.ui.styled("32", "ok", false) == "ok"
+}

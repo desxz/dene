@@ -1,0 +1,244 @@
+/// `dene run`: execute one command inside an isolated snapshot,
+/// report the diff, optional JSON envelope, apply/prompt flow, and
+/// pre-run delta checkpoint retention.
+namespace dene.runner.single
+
+pub fn secs_to_nanos(secs: Option<u64>) -> Option<u64> {
+    match secs {
+        .None => .None,
+        .Some(s) => .Some(std.u64.saturating_mul(s, 1_000_000_000u64)),
+    }
+}
+
+pub fn duration_text(ms: u64) -> str {
+    let whole: u64 = ms / 1000u64
+    let frac: u64 = (ms % 1000u64) / 10u64
+    let frac_str: str = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    "${whole}.${frac_str}"
+}
+
+fn diff_report(mut handle: dene.backend.SnapshotHandle, source: str, excludes: [str]) -> dene.diff_engine.DiffReport needs { dene.Host } {
+    let idx: Option<dene.diff_engine.Collected> = dene.backend.SnapshotHandle.take_base_index(mut handle)
+    let hp: str = handle.path.clone()
+    match idx {
+        .Some(index) => dene.diff_engine.compute_diff_indexed(index, source, hp, excludes),
+        .None => dene.diff_engine.compute_diff(source, hp, excludes),
+    }
+}
+
+fn maybe_retain(
+    source: str,
+    report: dene.diff_engine.DiffReport,
+    no_retain: bool,
+    quiet: bool,
+) -> Option<str> needs { dene.Host } {
+    dene.checkpoint.retention.try_retain_delta(source, report, quiet, no_retain)
+}
+
+fn print_json(
+    report: dene.diff_engine.DiffReport,
+    code: i32,
+    elapsed_ms: u64,
+    sandbox_path: str,
+    keep_sandbox: bool,
+    applied: bool,
+    failures: Vec<str>,
+    error_opt: Option<str>,
+    checkpoint: Option<str>,
+) needs { dene.Host } {
+    let root: std.json.Value = dene.runner.envelope_map("run", code == 0i32 && failures.len() == 0u64, code)
+    root = dene.json.set(root, "duration_ms", std.json.Value.from_u64(elapsed_ms))
+    root = dene.json.set(root, "applied", .Bool { value: applied })
+    root = dene.json.set(root, "apply_failures", dene.json.list_strings(failures))
+    root = dene.json.set(root, "sandbox", if keep_sandbox {
+        .Str { value: sandbox_path.clone() }
+    } else {
+        .Null
+    })
+    root = dene.runner.merge_report(root, report)
+    match error_opt {
+        .Some(msg) => root = dene.json.set(root, "error", .Str { value: msg.clone() }),
+        .None => (),
+    }
+    let cp: std.json.Value = match checkpoint {
+        .Some(label) => {
+            let obj: std.json.Value = dene.json.object_new()
+            obj = dene.json.set(obj, "label", .Str { value: label.clone() })
+            dene.json.set(obj, "kind", .Str { value: "run" })
+        },
+        .None => .Null,
+    }
+    root = dene.json.set(root, "checkpoint", cp)
+    dene.ui.print_line(dene.json.encode(root))
+}
+
+fn finish_apply(
+    sandbox_path: str,
+    source: str,
+    report: dene.diff_engine.DiffReport,
+    no_retain: bool,
+) -> i32 needs { dene.Host } {
+    let checkpoint: Option<str> = maybe_retain(source.clone(), report, no_retain, false)
+    let failures: Vec<str> = dene.runner.apply_and_report(sandbox_path, source, report)
+    if failures.len() == 0u64 {
+        dene.ui.print_line("${dene.ui.green("✔")} Applied to workspace.")
+        match checkpoint {
+            .Some(label) => dene.ui.print_line("  Pre-run checkpoint ${label} kept — dene undo restores it"),
+            .None => (),
+        }
+        0
+    } else {
+        dene.ui.print_line("${dene.ui.red("✖")} Command succeeded, but ${failures.len()} change(s) could not be applied. Workspace left partially updated.")
+        1
+    }
+}
+
+pub fn run(args: dene.cli.RunArgs) -> i32 needs { dene.Host } {
+    let raw_source: str = dene.runner.current_workspace()
+    let source: str = dene.backend.canonicalize_or_self(raw_source)
+    let bypass: bool = !args.no_cache_bypass
+    let excludes: Vec<str> = dene.cache_bypass.snapshot_excludes(source.clone(), bypass)
+    let diff_excludes: Vec<str> = dene.cache_bypass.diff_excludes(source.clone(), bypass)
+    let created: Result<dene.backend.SnapshotHandle, dene.error.Error> = try {
+        .Ok(dene.backend.create_snapshot(source.clone(), dene.backend.unique_sandbox_path(), excludes)?)
+    } catch {
+        e => .Err(e),
+    }
+    let handle: dene.backend.SnapshotHandle = match created {
+        .Ok(h) => h,
+        .Err(e) => {
+            return dene.runner.report_error("run", args.json, 1, "cannot create sandbox: ${dene.error.Error.text(e)}")
+        },
+    }
+    defer { dene.backend.SnapshotHandle.destroy_if_owned(handle.clone()) }
+    if args.keep_sandbox {
+        dene.backend.SnapshotHandle.keep_sandbox(mut handle)
+        if !args.json {
+            dene.ui.print_line("Sandbox kept at: ${handle.path}")
+            if std.os.linux() && dene.backend.SnapshotHandle.is_overlay(handle.clone()) {
+                dene.ui.print_line("Overlay mount left active; unmount with: fusermount3 -u ${handle.path}")
+            }
+        }
+    }
+    let sandbox_path: str = handle.path.clone()
+    let env: Vec<(str, str)> = dene.runner.command_env(source.clone(), sandbox_path.clone(), bypass)
+    let started: u64 = std.sys.Clock.now()
+    let timeout_ns: Option<u64> = secs_to_nanos(args.timeout)
+    let run_res: Result<std.sys.Exit, dene.error.Error> = try {
+        .Ok(dene.runner.run_inherit(args.command.clone(), sandbox_path.clone(), env, timeout_ns, args.no_network)?)
+    } catch {
+        e => .Err(e),
+    }
+    let status: std.sys.Exit = match run_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            let code: i32 = if dene.error.Error.is_not_found(e.clone()) { 127i32 } else { 1i32 }
+            let message: str = "cannot execute '${args.command[0]}': ${dene.error.Error.text(e)}"
+            if args.json {
+                let report: dene.diff_engine.DiffReport = diff_report(mut handle, source, diff_excludes)
+                let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1_000_000u64
+                print_json(report, code, elapsed_ms, sandbox_path, args.keep_sandbox, false, [], .Some(message), .None)
+                return code
+            }
+            return dene.runner.report_error("run", false, code, message)
+        },
+    }
+    let code: i32 = dene.runner.exit_code(status)
+    let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1_000_000u64
+    let quiet: bool = match dene.vars.Vars.var("DENE_QUIET") {
+        .Some(_) => !args.json,
+        .None => false,
+    }
+    let intact: Result<(), dene.error.Error> = try {
+        .Ok(dene.backend.SnapshotHandle.verify_intact(handle.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match intact {
+        .Err(e) => {
+            return dene.runner.report_error("run", args.json, 1, "sandbox integrity check failed: ${dene.error.Error.text(e)}")
+        },
+        .Ok(_) => (),
+    }
+    let report: dene.diff_engine.DiffReport = if code != 0i32 && !args.json {
+        dene.diff_engine.DiffReport.empty()
+    } else {
+        diff_report(mut handle, source.clone(), diff_excludes)
+    }
+    if report.incomplete && !args.json {
+        dene.ui.eprintln_quiet("dene: warning: some sandbox entries could not be read; refusing to apply")
+    }
+    if code != 0i32 {
+        if args.json {
+            print_json(
+                report, code, elapsed_ms, sandbox_path, args.keep_sandbox,
+                false, [], .None, .None,
+            )
+        } else if quiet {
+            dene.ui.eprintln_quiet("dene: command failed (exit code ${code}); workspace untouched")
+        } else {
+            dene.ui.print_line("${dene.ui.red("✖")} Command failed (exit code ${code}) after ${duration_text(elapsed_ms)}s. Workspace untouched.")
+        }
+        return code
+    }
+    let apply_requested: bool = args.apply && !args.discard
+    if args.json {
+        let failures: Vec<str> = []
+        let checkpoint: Option<str> = .None
+        if apply_requested {
+            let cp: Option<str> = maybe_retain(source.clone(), report.clone(), args.no_retain, quiet)
+            let fails: Vec<str> = dene.runner.apply_and_report(sandbox_path.clone(), source.clone(), report)
+            failures = fails
+            checkpoint = cp
+        }
+        let complete: bool = failures.len() == 0u64
+        print_json(
+            report, 0i32, elapsed_ms, sandbox_path, args.keep_sandbox,
+            apply_requested && complete, failures, .None, checkpoint,
+        )
+        return if complete { 0i32 } else { 1i32 }
+    }
+    if quiet {
+        if args.apply && !args.discard {
+            let _ = maybe_retain(source.clone(), report.clone(), args.no_retain, quiet)
+            let failures: Vec<str> = dene.runner.apply_and_report(sandbox_path, source, report)
+            return if failures.len() == 0u64 { 0i32 } else { 1i32 }
+        }
+        return 0i32
+    }
+    dene.ui.print_line("${dene.ui.green("✔")} Command succeeded (${duration_text(elapsed_ms)}s). Changes in isolated snapshot:")
+    dene.ui.print_change_list(report, source.clone(), sandbox_path.clone())
+    if args.discard {
+        dene.ui.print_line("Changes discarded (--discard).")
+        return 0i32
+    }
+    if args.apply {
+        return finish_apply(sandbox_path, source, report, args.no_retain)
+    }
+    loop {
+        match dene.ui.prompt_line("Apply changes to workspace? [y/N/d]: ") {
+            .None => {
+                dene.ui.print_line("Changes discarded.")
+                return 0i32
+            },
+            .Some(answer) => {
+                let low: str = std.text.ascii_lower_str(answer)
+                if low == "y" || low == "yes" {
+                    return finish_apply(sandbox_path, source, report, args.no_retain)
+                } else if low == "d" || low == "diff" {
+                    let ud: str = dene.diff_engine.unified_diff(source, sandbox_path, report)
+                    if ud.is_empty() {
+                        dene.ui.print_line("(no textual diff — changes are binary or empty)")
+                    } else {
+                        dene.ui.print_raw(ud)
+                    }
+                } else if low.is_empty() || low == "n" || low == "no" {
+                    dene.ui.print_line("Changes discarded.")
+                    return 0i32
+                } else {
+                    dene.ui.print_line("Please answer y (apply), n (discard), or d (diff).")
+                }
+            },
+        }
+    }
+}

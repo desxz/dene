@@ -1,0 +1,19 @@
+test "map_chunks_handles_empty_single_and_many" {
+    let empty: Vec<u32> = []
+    let got_len: Vec<u64> = dene.parallel.map_chunks(empty.view_of(), 4u64, { part => part.len() })
+    assert got_len.len() == 0u64
+    let one: [u32; 1] = [7u32]
+    let got = dene.parallel.map_chunks(one, 8u64, { part => part[0] * 2u32 })
+    assert got.len() == 1u64 && got[0] == 14u32
+    let many: Vec<u32> = []
+    for i in 0..100u64 { many.push(i.to_u32()) }
+    let sums: Vec<u64> = dene.parallel.map_chunks(many.view_of(), 4u64, { part => {
+        let s: u64 = 0u64
+        for x in part { s += x.to_u64() }
+        s
+    } })
+    assert sums.len() == 4u64
+    let total: u64 = 0u64
+    for s in sums { total += s }
+    assert total == 4950u64
+}

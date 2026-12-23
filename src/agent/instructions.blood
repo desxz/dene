@@ -1,0 +1,95 @@
+namespace dene.agent.instructions
+
+const LEGACY_START: str = "<!-- dene:agent -->"
+const LEGACY_END: str = "<!-- /dene:agent -->"
+
+pub fn agent_slug(agent: dene.agent.Agent) -> str {
+    match agent {
+        .Claude => "claude",
+        .Codex => "codex",
+        .Copilot => "copilot",
+        .Cursor => "cursor",
+        .OpenCode => "opencode",
+    }
+}
+
+pub fn marker_start(agent: dene.agent.Agent) -> str {
+    "<!-- dene:agent:${agent_slug(agent)} -->"
+}
+
+fn marker_end(agent: dene.agent.Agent) -> str {
+    "<!-- /dene:agent:${agent_slug(agent)} -->"
+}
+
+// Byte-for-byte stable installed snippet template.
+const SNIPPET_TEMPLATE: str = "<!-- dene:agent:{slug} -->\n## dene: run mutating commands in a snapshot\n\nWrap commands that modify files (codegen, migrations, formatters,\nbuilds that write into the tree) so failures never touch the real\nworkspace:\n\n  dene run --apply -- <command>\n\n- Success applies the diff atomically; failure leaves the tree\n  untouched and preserves the command's exit code.\n- Flaky tests: `dene hammer -n 30 -j 8 -- <test command>` runs\n  pristine parallel snapshots; exit 1 + FLAKY DETECTED means flaky.\n- Local CI: `dene ci <workflow.yml>` checkpoints every step and\n  offers rollback/retry on failure.\n- Machine-readable reports: add `--json` (single-line JSON,\n  schema_version 1) instead of parsing human output.\n- Every `dene run` that applies changes keeps a pre-run checkpoint; `dene undo` restores it.\n- Every `dene run` that applies changes keeps a pre-run checkpoint; `dene undo` restores it.\n- Git commands are never wrapped by dene hooks: .git is excluded\n  from snapshot diffs, so a wrapped commit would be lost.\n<!-- /dene:agent:{slug} -->\n"
+
+pub const CURSOR_FRONTMATTER: str = "---\ndescription: Run file-mutating commands inside a dene snapshot\nalwaysApply: true\n---\n\n"
+
+pub fn contains_snippet(agent: dene.agent.Agent, content: str) -> bool {
+    content.contains(marker_start(agent)) || content.contains(LEGACY_START.clone())
+}
+
+pub fn append_snippet(content: str, agent: dene.agent.Agent) -> str {
+    if contains_snippet(agent, content.clone()) {
+        return content.clone()
+    }
+    let out: str = content.clone()
+    if out.len() > 0u64 && !out.ends_with("\n") {
+        out.push("\n")
+    }
+    if out.len() > 0u64 {
+        out.push("\n")
+    }
+    out.push(std.text.replace(SNIPPET_TEMPLATE.clone(), "{slug}", agent_slug(agent)))
+    out
+}
+
+fn remove_block(content: str, start_marker: str, end_marker: str) -> Option<str> {
+    let start_res: Result<u64, std.NotFound> = try {
+        .Ok(std.text.find(content.clone(), start_marker.clone())?)
+    } catch {
+        std.NotFound { .. } => .Err(std.NotFound {}),
+    }
+    let start: u64 = match start_res {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let tail: str = content[start..].clone()
+    let end_rel_res: Result<u64, std.NotFound> = try {
+        .Ok(std.text.find(tail.clone(), end_marker.clone())?)
+    } catch {
+        std.NotFound { .. } => .Err(std.NotFound {}),
+    }
+    let end_rel: u64 = match end_rel_res {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let end: u64 = start + end_rel + end_marker.len()
+    let out: str = content[0..start].clone()
+    out.push(content[end..].clone())
+    let trimmed: str = std.text.trim_end(out.clone())
+    if trimmed.len() == 0u64 {
+        .Some("")
+    } else {
+        let line: str = trimmed.clone()
+        line.push("\n")
+        .Some(line)
+    }
+}
+
+pub fn remove_snippet(content: str, agent: dene.agent.Agent) -> str {
+    match remove_block(content.clone(), marker_start(agent), marker_end(agent)) {
+        .Some(out) => return out,
+        .None => (),
+    }
+    match remove_block(content.clone(), LEGACY_START.clone(), LEGACY_END.clone()) {
+        .Some(out) => out,
+        .None => content,
+    }
+}
+
+pub fn is_effectively_empty(agent: dene.agent.Agent, content: str) -> bool {
+    let trimmed: str = std.text.trim(content)
+    trimmed.len() == 0u64 || (agent is .Cursor && trimmed == std.text.trim(CURSOR_FRONTMATTER.clone()))
+}

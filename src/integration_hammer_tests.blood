@@ -1,0 +1,314 @@
+fn hm_parse(s: str) -> std.json.Value {
+    let parsed: Result<std.json.Value, dene.error.Error> = try { .Ok(dene.json.parse(s)?) } catch { e => .Err(e) }
+    match parsed { .Ok(v) => v, .Err(_) => { assert false; std.json.Value.Null } }
+}
+
+fn hm_jget(v: std.json.Value, key: str) -> std.json.Value {
+    match dene.json.get(v, key.clone()) { .Some(x) => x, .None => std.json.Value.Null }
+}
+
+fn hm_captured() -> str needs { std.sys.Stdio.CaptureControl } {
+    let stdout_bytes: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+    let stderr_bytes: Vec<u8> = std.sys.Stdio.Capture.stderr_bytes()
+    let out: str = std.text.from_utf8_lossy(stdout_bytes.view_of())
+    out.push(std.text.from_utf8_lossy(stderr_bytes.view_of()))
+    out
+}
+
+test "all_pass_is_deterministic" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammerpass")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p.clone(), ["hammer", "-n", "5", "-j", "2", "--", "true"], "")
+        assert out.code == 0i32
+        assert dene.test_support.combined(out.clone()).contains("Deterministic: 5/5 runs passed")
+    }
+}
+
+test "all_fail_is_deterministic_failure" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammerfail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p.clone(), ["hammer", "-n", "3", "-j", "1", "--", "false"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("Deterministic failure: 0/3")
+    }
+}
+
+test "flaky_detected_via_shared_counter" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammerflaky")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        dene.test_support.write(p.clone(), "target/.keep", "")?
+        let script = "while ! mkdir target/.lock 2>/dev/null; do sleep 0.01; done; printf 'x\\n' >> target/count; n=$(wc -l < target/count | tr -d ' '); rmdir target/.lock; if [ $((n % 2)) -eq 1 ]; then echo odd-run-failed >&2; exit 1; fi"
+        let out = dene.test_support.dene(p.clone(), ["hammer", "-n", "20", "-j", "4", "--", "sh", "-c", script], "")
+        assert out.code == 1i32
+        let text = dene.test_support.combined(out.clone())
+        assert text.contains("FLAKY DETECTED")
+        assert text.contains("passed")
+        assert text.contains("failed")
+        assert text.contains("odd-run-failed")
+    }
+}
+
+test "runs_do_not_leak_files_between_workers" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammeriso")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let script = "if [ -f marker ]; then exit 1; fi; printf x > marker"
+        let out = dene.test_support.dene(p.clone(), ["hammer", "-n", "10", "-j", "4", "--", "sh", "-c", script], "")
+        assert out.code == 0i32
+        assert !dene.test_support.exists(p.clone(), "marker")
+    }
+}
+
+test "hammer_json_report" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammerjson")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p.clone(), ["hammer", "-n", "4", "-j", "2", "--json", "--", "true"], "")
+        assert out.code == 0i32
+        let v = hm_parse(out.stdout.clone())
+        assert dene.json.get_u64(v.clone(), "runs") == .Some(4u64)
+        assert dene.json.get_u64(v.clone(), "passed") == .Some(4u64)
+        assert dene.json.get_u64(v.clone(), "failed") == .Some(0u64)
+        assert dene.json.get_bool(v.clone(), "flaky") == .Some(false)
+        assert dene.json.get_str(v.clone(), "command") == .Some("hammer")
+        assert dene.json.get_u64(v.clone(), "schema_version") == .Some(1u64)
+        assert dene.json.get_bool(v.clone(), "success") == .Some(true)
+        assert dene.json.get_u64(v, "exit_code") == .Some(0u64)
+    }
+}
+
+test "hammer_json_failure_shape" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammer-json-fail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p.clone(), ["hammer", "-n", "2", "-j", "1", "--json", "--", "false"], "")
+        assert out.code == 1i32
+        let v = hm_parse(out.stdout.clone())
+        assert dene.json.get_bool(v.clone(), "success") == .Some(false)
+        assert dene.json.get_u64(v.clone(), "exit_code") == .Some(1u64)
+        assert dene.json.get_bool(v, "deterministic_failure") == .Some(true)
+    }
+}
+
+test "no_cache_bypass_isolates_target" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammer-nocache")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        dene.test_support.write(p.clone(), "target/.keep", "")?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["hammer", "-n", "3", "-j", "2", "--no-cache-bypass", "--", "sh", "-c", "printf 'out\\n' > target/out.txt"],
+            "",
+        )
+        assert out.code == 0i32
+        assert !dene.test_support.exists(p.clone(), "target/out.txt")
+    }
+}
+
+test "timeout_kills_hanging_runs" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammer-timeout")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let start: u64 = std.sys.Clock.now()
+        let out = dene.test_support.dene(p.clone(), ["hammer", "-n", "2", "-j", "2", "--timeout", "1", "--", "sleep", "5"], "")
+        assert (std.sys.Clock.now() - start) < 6_000_000_000u64
+        assert out.code == 1i32
+        let text = dene.test_support.combined(out.clone())
+        assert text.contains("Deterministic failure: 0/2")
+        assert text.contains("timed out")
+    }
+}
+
+test "hammer_json_usage_error_is_json" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammer-json-usage")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out = dene.test_support.dene(p, ["hammer", "-n", "0", "--json", "--", "true"], "")
+        assert out.code == 2i32
+        let v = hm_parse(out.stdout.clone())
+        assert dene.json.get_str(v.clone(), "command") == .Some("hammer")
+        assert dene.json.get_bool(v.clone(), "success") == .Some(false)
+        assert dene.json.get_u64(v.clone(), "exit_code") == .Some(2u64)
+        match dene.json.get_str(v, "error") {
+            .Some(e) => assert e.contains("--runs"),
+            .None => assert false,
+        }
+    }
+}
+
+test "ctrl_c_stops_hammer_and_cleans_up" {
+    // Adapted in-process: mark State interrupted before dispatch so workers
+    // stop immediately, then verify exit 130, the Interrupted line, and cleanup.
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammer-ctrlc")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        dene.state.State.reset_for_test(p.dir.clone())
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        dene.state.State.set_interrupted()
+        let args = dene.cli.HammerArgs { runs: 50u64, jobs: .Some(2u64), command: ["sleep", "2"] }
+        let code: i32 = dene.runner.hammer.run(args)
+        assert code == 130i32
+        assert hm_captured().contains("Interrupted")
+        let leftovers: Vec<str> = dene.test_support.workspace_entries(p.tmpdir.clone())
+        assert leftovers.len() == 0u64
+    }
+}
+
+test "usage_error_without_json_is_plain_stderr_exit_2" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammer-usage-plain")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out = dene.test_support.dene(p, ["hammer", "-n", "0", "--", "true"], "")
+        assert out.code == 2i32
+        assert out.stderr.contains("--runs must be at least 1")
+    }
+}
+
+test "default_jobs_without_flag" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammer-default-jobs")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p.clone(), ["hammer", "-n", "2", "--", "true"], "")
+        assert out.code == 0i32
+        assert dene.test_support.combined(out.clone()).contains("Deterministic: 2/2")
+    }
+}
+
+test "spawn_failure_is_deterministic_failure" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammer-spawnfail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out = dene.test_support.dene(
+            p,
+            ["hammer", "-n", "2", "-j", "1", "--", "definitely-not-a-real-binary-snapxyz"],
+            "",
+        )
+        assert out.code == 1i32
+        let text = dene.test_support.combined(out.clone())
+        assert text.contains("Deterministic failure: 0/2")
+        assert text.contains("spawn failed")
+    }
+}
+
+test "fail_fast_stops_early" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammer-failfast")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out = dene.test_support.dene(p, ["hammer", "-n", "10", "-j", "1", "--fail-fast", "--", "false"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("stopped early")
+    }
+}
+
+test "failure_output_without_trailing_newline" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammer-nonewline")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out = dene.test_support.dene(
+            p,
+            ["hammer", "-n", "1", "-j", "1", "--", "sh", "-c", "printf out; printf err >&2; exit 1"],
+            "",
+        )
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("outerr")
+    }
+}
+
+test "worker_snapshot_failure_is_reported" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammer-workerfail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let script = "rm -rf \"$$TMPDIR\"/dene_workspaces/dene-*; sleep 0.2"
+        let out = dene.test_support.dene(p.clone(), ["hammer", "-n", "3", "-j", "1", "--", "sh", "-c", script], "")
+        assert out.code == 1i32
+        let text = dene.test_support.combined(out.clone())
+        assert text.contains("snapshot integrity check failed")
+    }
+}
+
+test "base_snapshot_failure_is_json_error" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammer-snapfail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        dene.test_support.write(p.clone(), "locked/f.txt", "x\n")?
+        dene.test_support.lock_dir(p.clone(), "locked")
+        let out = dene.test_support.dene(p.clone(), ["hammer", "-n", "2", "--json", "--", "true"], "")
+        dene.test_support.unlock_dir(p.clone(), "locked")
+        assert out.code == 1i32
+        let v = hm_parse(out.stdout.clone())
+        match dene.json.get_str(v, "error") {
+            .Some(e) => assert e.contains("cannot create base snapshot"),
+            .None => assert false,
+        }
+    }
+}
+
+test "fail_fast_interrupts_sleeping_peers" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hammer-ff")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        dene.test_support.write(p.clone(), "target/.keep", "")?
+        let script = "n=$(cat target/count 2>/dev/null || echo 0); n=$((n+1)); echo $$n > target/count; if [ $$n -eq 1 ]; then exit 3; fi; exec sleep 30"
+        let start: u64 = std.sys.Clock.now()
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["hammer", "-n", "4", "-j", "2", "--fail-fast", "--", "sh", "-c", script],
+            "",
+        )
+        assert out.code == 1i32
+        assert (std.sys.Clock.now() - start) < 15_000_000_000u64
+    }
+}

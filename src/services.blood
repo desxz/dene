@@ -1,0 +1,10 @@
+namespace dene
+
+pub bundle Host = {
+    std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, dene.state.State, dene.vars.Vars, std.tasks.Tasks, dene.natives.RawSys, dene.natives.Sig, std.os.Libc,
+}
+
+pub layer HostBase = {
+    std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess,
+    std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc,
+}

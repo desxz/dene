@@ -1,0 +1,46 @@
+/// One error type across dene: host I/O keeps its kind for NotFound branches,
+/// and higher-level failures keep their message.
+namespace dene.error
+
+pub enum Error {
+    Io { kind: std.sys.IoKind, path: str },
+    Msg { text: str },
+}
+
+pub fn Error.msg(text: str) -> Error {
+    Error.Msg { text: text.clone() }
+}
+
+pub fn Error.io_code(code: i32, path: str) -> Error {
+    let ie: std.sys.IoError = std.sys.io_of(code, path)
+    match ie {
+        std.sys.IoError { kind, path: p } => Error.Io { kind, path: p.clone() },
+    }
+}
+
+pub fn Error.from_io(e: std.sys.IoError) -> Error {
+    match e {
+        std.sys.IoError { kind, path } => Error.Io { kind, path: path.clone() },
+    }
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        Error.Io { kind, path: _ } => kind.message(),
+        Error.Msg { text } => text.clone(),
+    }
+}
+
+pub fn Error.is_not_found(e: Error) -> bool {
+    match e {
+        Error.Io { kind, path: _ } => kind is .NotFound,
+        Error.Msg { .. } => false,
+    }
+}
+
+pub fn Error.is_exists(e: Error) -> bool {
+    match e {
+        Error.Io { kind, path: _ } => kind is .Exists,
+        Error.Msg { .. } => false,
+    }
+}

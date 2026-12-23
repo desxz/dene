@@ -1,0 +1,113 @@
+/// Cursor integration: `preToolUse` hook merged into `.cursor/hooks.json`
+/// (project) or `~/.cursor/hooks.json` (global), with top-level version 1.
+namespace dene.agent.cursor
+
+pub fn hooks_path(ctx: dene.agent.Ctx) -> Result<str, str> {
+    if ctx.global {
+        let home: str = match ctx.home {
+            .Some(v) => v,
+            .None => return .Err("HOME is not set; cannot resolve ~/.cursor"),
+        }
+        .Ok(dene.paths.join(home, ".cursor/hooks.json"))
+    } else {
+        .Ok(dene.paths.join(ctx.cwd, ".cursor/hooks.json"))
+    }
+}
+
+fn is_ours(entry: std.json.Value) -> bool {
+    match dene.json.get_str(entry, "command") {
+        .Some(c) => c.ends_with(" hook cursor"),
+        .None => false,
+    }
+}
+
+fn entry(command: str) -> std.json.Value {
+    let e: std.json.Value = dene.json.object_new()
+    e = dene.json.set(e, "command", .Str { value: command.clone() })
+    e = dene.json.set(e, "matcher", .Str { value: "Shell" })
+    dene.json.set(e, "timeout", std.json.Value.from_u64(10u64))
+}
+
+pub fn install_hook(path: str, command: str, guard_root: Option<str>) -> i32 needs { dene.Host } {
+    match guard_root {
+        .Some(root) => if dene.agent.files.symlinked_below(path.clone(), root) {
+            return dene.runner.report_error("init", false, 1, "refusing to register a hook through a symlinked ${path}")
+        },
+        .None => (),
+    }
+    let (existing, _existed): (str, bool) = match dene.agent.files.read_existing(path.clone()) {
+        .Ok(v) => v,
+        .Err(m) => return dene.runner.report_error("init", false, 1, m),
+    }
+    let entry_cmd: str = "${dene.agent.files.shell_word(command)} hook cursor"
+    let merged: str = match dene.agent.files.merge_group_entry(
+        existing.clone(), "preToolUse", entry(entry_cmd),
+        { e => is_ours(e.clone()) }, "hooks.json",
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return dene.runner.report_error("init", false, 1, m),
+    }
+    let root: std.json.Value = match dene.agent.files.parse_root(merged, "hooks.json") {
+        .Ok(v) => v,
+        .Err(_) => return 1i32,
+    }
+    let with_ver: std.json.Value = if dene.json.has(root.clone(), "version") {
+        root
+    } else {
+        dene.json.set(root, "version", std.json.Value.from_u64(1u64))
+    }
+    let merged2: str = dene.json.pretty(with_ver)
+    merged2.push("\n")
+    if merged2 == existing {
+        dene.ui.print_line("dene: Cursor hook already registered in ${path}")
+        return 0i32
+    }
+    match dene.agent.files.write_json_file(path.clone(), existing, merged2) {
+        .Ok(_) => {
+            dene.ui.print_line("${dene.ui.green("✔")} dene: Cursor hook registered in ${path}")
+            0i32
+        },
+        .Err(m) => dene.runner.report_error("init", false, 1, m),
+    }
+}
+
+pub fn remove_hook(path: str, guard_root: Option<str>) -> i32 needs { dene.Host } {
+    match guard_root {
+        .Some(root) => if dene.agent.files.symlinked_below(path.clone(), root) {
+            dene.ui.print_line("dene: ${path} resolves through a symlink; leaving the Cursor hook registration in place")
+            return 0i32
+        },
+        .None => (),
+    }
+    let (existing, existed): (str, bool) = match dene.agent.files.read_existing(path.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return 0i32,
+    }
+    if !existed { return 0i32 }
+    let cleaned: str = match dene.agent.files.remove_group_entry(
+        existing.clone(), "preToolUse", { e => is_ours(e.clone()) }, "hooks.json",
+    ) {
+        .Ok(v) => v,
+        .Err(_) => return 0i32,
+    }
+    if cleaned == existing { return 0i32 }
+    match dene.agent.files.write_json_file(path.clone(), existing, cleaned) {
+        .Ok(_) => {
+            dene.ui.print_line("${dene.ui.green("✔")} dene: Cursor hook removed from ${path}")
+            0i32
+        },
+        .Err(m) => dene.runner.report_error("init", false, 1, m),
+    }
+}
+
+pub fn hook_present(path: str) -> bool needs { dene.Host } {
+    let content: str = match dene.agent.files.read_text_opt(path) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let root: std.json.Value = match dene.agent.files.parse_root(content, "hooks.json") {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    dene.agent.files.group_has(root, "preToolUse", { e => is_ours(e.clone()) })
+}

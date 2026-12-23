@@ -1,0 +1,927 @@
+fn run_jparse(s: str) -> std.json.Value {
+    let parsed: Result<std.json.Value, dene.error.Error> = try { .Ok(dene.json.parse(s)?) } catch { e => .Err(e) }
+    match parsed { .Ok(v) => v, .Err(_) => { assert false; std.json.Value.Null } }
+}
+
+fn run_jget(v: std.json.Value, key: str) -> std.json.Value {
+    match dene.json.get(v, key.clone()) { .Some(x) => x, .None => std.json.Value.Null }
+}
+
+fn run_modify_script() -> str {
+    "printf 'changed\\n' > src.txt; printf 'new\\n' > added.txt"
+}
+
+fn run_sibling(p: dene.test_support.Proj, name: str) -> dene.test_support.Proj {
+    let base: str = match dene.paths.parent(p.dir.clone()) {
+        .Some(v) => v,
+        .None => p.dir.clone(),
+    }
+    dene.test_support.Proj { dir: dene.paths.join(base, name.clone()), tmpdir: p.tmpdir.clone() }
+}
+
+fn run_json_list_contains(v: std.json.Value, needle: str) -> bool {
+    let n: u64 = dene.json.list_len(v.clone())
+    let found: bool = false
+    for i in 0..n {
+        let item = dene.json.list_get(v, i) ?? std.json.Value.Null
+        match item.as_str() {
+            .Some(s) => if s == needle { found = true },
+            .None => (),
+        }
+    }
+    found
+}
+
+fn run_json_list_has_prefix(v: std.json.Value, prefix: str) -> bool {
+    let n: u64 = dene.json.list_len(v.clone())
+    let found: bool = false
+    for i in 0..n {
+        let item = dene.json.list_get(v, i) ?? std.json.Value.Null
+        match item.as_str() {
+            .Some(s) => if s.starts_with(prefix) { found = true },
+            .None => (),
+        }
+    }
+    found
+}
+
+fn run_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match res { .Ok(st) => st.kind is .Dir, .Err(_) => false }
+}
+
+fn run_trim_path_token(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end {
+        let b: u8 = s.byte(start)
+        let keep: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '/' || b == '_' || b == '-' || b == '.'
+        if keep { break }
+        start += 1u64
+    }
+    while end > start {
+        let b: u8 = s.byte(end - 1u64)
+        let keep: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '/' || b == '_' || b == '-' || b == '.'
+        if keep { break }
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+fn run_escaping_fixture(p: dene.test_support.Proj) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let outside: str = dene.paths.join(p.tmpdir.clone(), "outside")
+    dene.test_support.mkdir_path(outside.clone())?
+    dene.test_support.write_path(dene.paths.join(outside.clone(), "secret.txt"), "secret\n")?
+    dene.test_support.symlink(outside.clone(), dene.paths.join(p.dir.clone(), "ext-link"))
+    outside
+}
+
+fn run_is_zombie(pid: i32) -> bool needs { std.sys.Fs } {
+    match dene.test_support.read_path("/proc/${pid}/stat".clone()) {
+        .Some(stat) => {
+            let idx_res: Result<u64, std.NotFound> = try {
+                .Ok(std.text.rfind(stat.clone(), ")")?)
+            } catch {
+                e => .Err(e),
+            }
+            match idx_res {
+                .Err(_) => false,
+                .Ok(idx) => {
+                    let rest: str = std.text.trim_start(stat[idx + 1u64..].clone())
+                    rest.len() > 0u64 && rest.byte(0u64) == 'Z'
+                },
+            }
+        },
+        .None => false,
+    }
+}
+
+test "apply_flag_applies_changes" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("apply")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p.clone(), ["run", "--apply", "--", "sh", "-c", run_modify_script()], "")
+        assert out.code == 0i32
+        assert dene.test_support.read(p.clone(), "src.txt") == .Some("changed\n")
+        assert dene.test_support.read(p.clone(), "added.txt") == .Some("new\n")
+        let text = dene.test_support.combined(out.clone())
+        assert text.contains("Command succeeded")
+        assert text.contains("src.txt")
+        assert text.contains("added.txt")
+        let ws: str = dene.paths.join(p.tmpdir.clone(), "dene_workspaces")
+        if dene.test_support.path_exists(ws.clone()) {
+            match dene.test_support.file_mode(ws) {
+                .Some(mode) => assert (mode & 0o777u32) == 0o700u32,
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "failed_command_discards_and_preserves_exit_code" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("fail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--", "sh", "-c", "printf 'bad\\n' > src.txt; printf 'x\\n' > added.txt; exit 3"],
+            "",
+        )
+        assert out.code == 3i32
+        assert dene.test_support.read(p.clone(), "src.txt") == .Some("hello\n")
+        assert !dene.test_support.exists(p.clone(), "added.txt")
+        assert dene.test_support.combined(out.clone()).contains("Workspace untouched")
+    }
+}
+
+test "readonly_dir_snapshot_and_failed_apply_exit_nonzero" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("readonly")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "ro/.keep", "")?
+        let ro: str = dene.paths.join(p.dir.clone(), "ro")
+        dene.test_support.chmod_path(ro.clone(), 0o555u32)
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--apply", "--", "sh", "-c", "chmod 755 ro && printf 'x\\n' > ro/new.txt"],
+            "",
+        )
+        dene.test_support.chmod_path(ro, 0o755u32)
+        assert out.code == 1i32
+        let text = dene.test_support.combined(out.clone())
+        assert text.contains("Failed to apply")
+        assert !dene.test_support.exists(p.clone(), "ro/new.txt")
+    }
+}
+
+test "discard_flag_never_applies" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("discard")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p.clone(), ["run", "--discard", "--", "sh", "-c", run_modify_script()], "")
+        assert out.code == 0i32
+        assert dene.test_support.read(p.clone(), "src.txt") == .Some("hello\n")
+        assert !dene.test_support.exists(p.clone(), "added.txt")
+    }
+}
+
+test "interactive_yes_applies_no_discards" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("yes")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p.clone(), ["run", "--", "sh", "-c", run_modify_script()], "y\n")
+        assert out.code == 0i32
+        assert dene.test_support.read(p.clone(), "src.txt") == .Some("changed\n")
+        let p2 = run_sibling(p.clone(), "no")
+        dene.test_support.write(p2.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p2.clone(), ["run", "--", "sh", "-c", run_modify_script()], "\n")
+        assert out.code == 0i32
+        assert dene.test_support.read(p2.clone(), "src.txt") == .Some("hello\n")
+        assert !dene.test_support.exists(p2.clone(), "added.txt")
+    }
+}
+
+test "prompt_answer_survives_child_reading_stdin_line" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("prompt-after-child-read")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--", "sh", "-c", "read x; printf 'changed\\n' > src.txt"],
+            "child-line\ny\n",
+        )
+        assert out.code == 0i32
+        assert dene.test_support.read(p.clone(), "src.txt") == .Some("changed\n")
+    }
+}
+
+test "interactive_diff_shows_unified_diff_then_applies" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("diff")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p.clone(), ["run", "--", "sh", "-c", run_modify_script()], "d\ny\n")
+        assert out.code == 0i32
+        let text = dene.test_support.combined(out.clone())
+        assert text.contains("-hello")
+        assert text.contains("+changed")
+        assert dene.test_support.read(p.clone(), "src.txt") == .Some("changed\n")
+    }
+}
+
+test "json_output_is_machine_readable" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("json")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p.clone(), ["run", "--json", "--", "sh", "-c", run_modify_script()], "")
+        assert out.code == 0i32
+        let v = run_jparse(out.stdout.clone())
+        assert dene.json.get_bool(v.clone(), "success") == .Some(true)
+        assert dene.json.get_u64(v.clone(), "exit_code") == .Some(0u64)
+        assert dene.json.get_str(v.clone(), "command") == .Some("run")
+        assert dene.json.get_u64(v.clone(), "schema_version") == .Some(1u64)
+        assert dene.json.get_bool(v.clone(), "applied") == .Some(false)
+        assert run_json_list_contains(run_jget(v.clone(), "modified"), "src.txt")
+        assert run_json_list_contains(run_jget(v, "added"), "added.txt")
+        assert dene.test_support.read(p.clone(), "src.txt") == .Some("hello\n")
+    }
+}
+
+test "deletions_apply_on_apply" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("del")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "gone.txt", "x\n")?
+        dene.test_support.write(p.clone(), "keep.txt", "y\n")?
+        let out = dene.test_support.dene(p.clone(), ["run", "--apply", "--", "rm", "gone.txt"], "")
+        assert out.code == 0i32
+        assert !dene.test_support.exists(p.clone(), "gone.txt")
+        assert dene.test_support.exists(p.clone(), "keep.txt")
+    }
+}
+
+test "executable_bit_preserved_on_apply" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("exec")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "script.sh", "echo hi\n")?
+        let out = dene.test_support.dene(p.clone(), ["run", "--apply", "--", "sh", "-c", "chmod +x script.sh"], "")
+        assert out.code == 0i32
+        let path: str = dene.paths.join(p.dir.clone(), "script.sh")
+        match dene.test_support.file_mode(path) {
+            .Some(mode) => assert (mode & 0o111u32) != 0u32,
+            .None => assert false,
+        }
+    }
+}
+
+test "cache_bypass_target_shared_and_excluded_from_diff" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("cache")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        dene.test_support.write(p.clone(), "target/keep.txt", "k\n")?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--json", "--", "sh", "-c", "printf 'out\\n' > target/out.txt; printf 'y\\n' > src.txt"],
+            "",
+        )
+        assert out.code == 0i32
+        let v = run_jparse(out.stdout.clone())
+        assert !run_json_list_has_prefix(run_jget(v.clone(), "added"), "target/")
+        assert !run_json_list_has_prefix(run_jget(v.clone(), "modified"), "target/")
+        assert !run_json_list_has_prefix(run_jget(v, "deleted"), "target/")
+        assert dene.test_support.exists(p.clone(), "target/out.txt")
+        assert dene.test_support.read(p.clone(), "src.txt") == .Some("hello\n")
+    }
+}
+
+test "no_cache_bypass_fully_isolates_target" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("nocache")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        dene.test_support.write(p.clone(), "target/keep.txt", "k\n")?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--json", "--no-cache-bypass", "--", "sh", "-c", "printf 'out\\n' > target/out.txt"],
+            "",
+        )
+        assert out.code == 0i32
+        let v = run_jparse(out.stdout.clone())
+        assert run_json_list_contains(run_jget(v, "added"), "target/out.txt")
+        assert !dene.test_support.exists(p.clone(), "target/out.txt")
+    }
+}
+
+test "keep_sandbox_leaves_dir_and_prints_path" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("keep")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--discard", "--keep-sandbox", "--", "sh", "-c", run_modify_script()],
+            "",
+        )
+        assert out.code == 0i32
+        let text = dene.test_support.combined(out.clone())
+        let ws_root: str = dene.paths.join(p.tmpdir.clone(), "dene_workspaces")
+        let kept: str = ""
+        for word in text.split_whitespace() {
+            let trimmed = run_trim_path_token(word.clone())
+            if trimmed.len() == 0u64 { continue }
+            match dene.paths.parent(trimmed.clone()) {
+                .Some(parent) => if parent == ws_root {
+                    kept = trimmed.clone()
+                    break
+                },
+                .None => (),
+            }
+        }
+        assert kept.len() > 0u64
+        assert dene.test_support.path_exists(kept.clone())
+        dene.test_support.remove_path(kept.clone())
+    }
+}
+
+test "empty_dirs_created_and_removed_on_apply" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("emptydir")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p.clone(), ["run", "--apply", "--", "sh", "-c", "mkdir -p newempty/sub"], "")
+        assert out.code == 0i32
+        assert run_is_dir(dene.paths.join(p.dir.clone(), "newempty/sub"))
+        assert dene.test_support.combined(out.clone()).contains("newempty/")
+        let out = dene.test_support.dene(p.clone(), ["run", "--apply", "--", "rm", "-rf", "newempty"], "")
+        assert out.code == 0i32
+        assert !dene.test_support.path_exists(dene.paths.join(p.dir.clone(), "newempty"))
+    }
+}
+
+test "json_spawn_error_is_json_with_exit_127" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("jsonspawn")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--json", "--", "definitely-not-a-real-binary-snapxyz"],
+            "",
+        )
+        assert out.code == 127i32
+        let v = run_jparse(out.stdout.clone())
+        assert dene.json.get_bool(v.clone(), "success") == .Some(false)
+        assert dene.json.get_u64(v.clone(), "exit_code") == .Some(127u64)
+        match dene.json.get_str(v, "error") {
+            .Some(e) => assert e.len() > 0u64,
+            .None => assert false,
+        }
+    }
+}
+
+test "timeout_kills_long_command_and_discards" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("timeout")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let start: u64 = std.sys.Clock.now()
+        let out = dene.test_support.dene(p.clone(), ["run", "--timeout", "1", "--", "sleep", "5"], "")
+        assert (std.sys.Clock.now() - start) < 4_000_000_000u64
+        assert out.code == 143i32
+        assert dene.test_support.combined(out.clone()).contains("Workspace untouched")
+        assert dene.test_support.read(p.clone(), "src.txt") == .Some("hello\n")
+    }
+}
+
+test "symlink_retarget_preserved_on_apply" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("symlink")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "a.txt", "a\n")?
+        dene.test_support.write(p.clone(), "b.txt", "b\n")?
+        dene.test_support.symlink("a.txt", dene.paths.join(p.dir.clone(), "link"))
+        let out = dene.test_support.dene(p.clone(), ["run", "--apply", "--", "sh", "-c", "ln -sf b.txt link"], "")
+        assert out.code == 0i32
+        assert dene.test_support.read_link_path(dene.paths.join(p.dir.clone(), "link")) == .Some("b.txt")
+    }
+}
+
+test "command_without_double_dash_and_single_string_shell_form" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("nodash")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p.clone(), ["run", "--apply", "touch", "made.txt"], "")
+        assert out.code == 0i32
+        assert dene.test_support.exists(p.clone(), "made.txt")
+        let out = dene.test_support.dene(p.clone(), ["run", "--apply", "--", "printf 'x\\n' > shell.txt"], "")
+        assert out.code == 0i32
+        assert dene.test_support.read(p.clone(), "shell.txt") == .Some("x\n")
+    }
+}
+
+test "ctrl_c_cleans_up_sandbox" {
+    // Adapted in-process: mark State interrupted before dispatching single.run
+    // so the child is signalled, the run fails, and the sandbox is cleaned up.
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ctrlc")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        dene.state.State.reset_for_test(p.dir.clone())
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        dene.state.State.set_interrupted()
+        let args = dene.cli.RunArgs { command: ["sleep", "30"] }
+        let code: i32 = dene.runner.single.run(args)
+        assert code != 0i32
+        let leftovers: Vec<str> = dene.test_support.workspace_entries(p.tmpdir.clone())
+        assert leftovers.len() == 0u64
+        assert dene.test_support.read(p.clone(), "src.txt") == .Some("hello\n")
+    }
+}
+
+test "json_failure_report_includes_discarded_diff" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("jsonfail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--json", "--", "sh", "-c", "printf 'bad\\n' > src.txt; exit 3"],
+            "",
+        )
+        assert out.code == 3i32
+        let v = run_jparse(out.stdout.clone())
+        assert dene.json.get_bool(v.clone(), "success") == .Some(false)
+        assert dene.json.get_bool(v.clone(), "applied") == .Some(false)
+        assert run_json_list_contains(run_jget(v, "modified"), "src.txt")
+    }
+}
+
+test "json_apply_success_applies" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("jsonapply")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--json", "--apply", "--", "sh", "-c", run_modify_script()],
+            "",
+        )
+        assert out.code == 0i32
+        let v = run_jparse(out.stdout.clone())
+        assert dene.json.get_bool(v, "applied") == .Some(true)
+        assert dene.test_support.read(p.clone(), "src.txt") == .Some("changed\n")
+    }
+}
+
+test "json_keep_sandbox_reports_path" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("jsonkeep")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p.clone(), ["run", "--json", "--keep-sandbox", "--discard", "--", "true"], "")
+        assert out.code == 0i32
+        let v = run_jparse(out.stdout.clone())
+        match dene.json.get_str(v, "sandbox") {
+            .Some(path) => {
+                assert dene.test_support.path_exists(path.clone())
+                dene.test_support.remove_path(path)
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "json_spawn_permission_error_exits_1" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("jsonspawnperm")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out = dene.test_support.dene(p, ["run", "--json", "--", "."], "")
+        assert out.code == 1i32
+        let v = run_jparse(out.stdout.clone())
+        assert dene.json.get_u64(v.clone(), "exit_code") == .Some(1u64)
+        match dene.json.get_str(v, "error") {
+            .Some(e) => assert e.contains("cannot execute"),
+            .None => assert false,
+        }
+    }
+}
+
+test "prompt_eof_discards_and_invalid_reprompts" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("prompteof")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p.clone(), ["run", "--", "sh", "-c", run_modify_script()], "")
+        assert out.code == 0i32
+        assert dene.test_support.combined(out.clone()).contains("Changes discarded.")
+        assert dene.test_support.read(p.clone(), "src.txt") == .Some("hello\n")
+        let p2 = run_sibling(p.clone(), "promptinvalid")
+        dene.test_support.write(p2.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p2.clone(), ["run", "--", "sh", "-c", run_modify_script()], "x\ny\n")
+        assert out.code == 0i32
+        assert dene.test_support.combined(out.clone()).contains("Please answer")
+        assert dene.test_support.read(p2.clone(), "src.txt") == .Some("changed\n")
+    }
+}
+
+test "binary_summary_and_diff_prompt" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("bindiff")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write_bytes(p.clone(), "bin.dat", [0xffu8, 0x00u8])?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--", "sh", "-c", "printf '\\377\\001' > bin.dat"],
+            "d\nn\n",
+        )
+        assert out.code == 0i32
+        let text = dene.test_support.combined(out.clone())
+        assert text.contains("(binary)")
+        assert text.contains("(no textual diff")
+    }
+}
+
+test "no_changes_summary" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("nochanges")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p.clone(), ["run", "--discard", "--", "true"], "")
+        assert out.code == 0i32
+        assert dene.test_support.combined(out.clone()).contains("(no changes)")
+    }
+}
+
+test "fifo_in_workspace_is_skipped" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("fifo-ws")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        dene.sys.mkfifo(dene.paths.join(p.dir.clone(), "pipe"), 0o644u32)?
+        let out = dene.test_support.dene(p.clone(), ["run", "--discard", "--", "true"], "")
+        assert out.code == 0i32
+        assert dene.test_support.combined(out.clone()).contains("(no changes)")
+    }
+}
+
+test "snapshot_failure_is_json_error" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("snapfail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        dene.test_support.write(p.clone(), "locked/f.txt", "x\n")?
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        dene.test_support.lock_dir(p.clone(), "locked")
+        let out = dene.test_support.dene(p.clone(), ["run", "--json", "--", "true"], "")
+        dene.test_support.unlock_dir(p.clone(), "locked")
+        assert out.code == 1i32
+        let v = run_jparse(out.stdout.clone())
+        assert dene.json.get_bool(v.clone(), "success") == .Some(false)
+        match dene.json.get_str(v, "error") {
+            .Some(e) => assert e.contains("cannot create sandbox"),
+            .None => assert false,
+        }
+    }
+}
+
+test "spawn_permission_error_nonjson" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("spawnperm")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out = dene.test_support.dene(p, ["run", "--", "."], "")
+        assert out.code == 1i32
+        assert out.stderr.contains("cannot execute '.'")
+    }
+}
+
+test "timeout_not_triggered_fast_command_succeeds" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("timeout-ok")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out = dene.test_support.dene(p, ["run", "--timeout", "5", "--discard", "--", "true"], "")
+        assert out.code == 0i32
+    }
+}
+
+test "prompt_without_trailing_newline_still_applies" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("prompteofpartial")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(p.clone(), ["run", "--", "sh", "-c", run_modify_script()], "y")
+        assert out.code == 0i32
+        assert dene.test_support.read(p.clone(), "src.txt") == .Some("changed\n")
+    }
+}
+
+test "escaping_symlink_is_neutralized" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("symlink-escape")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let outside = run_escaping_fixture(p.clone())?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--apply", "--", "sh", "-c", "printf 'pwned\\n' > ext-link/pwned.txt"],
+            "",
+        )
+        assert out.code != 0i32
+        assert out.stderr.contains("escapes the workspace")
+        assert !dene.test_support.path_exists(dene.paths.join(outside, "pwned.txt"))
+    }
+}
+
+test "escaping_symlink_survives_noop_apply" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("symlink-noop")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let _outside = run_escaping_fixture(p.clone())?
+        let link: str = dene.paths.join(p.dir.clone(), "ext-link")
+        let before = dene.test_support.read_link_path(link.clone())
+        let out = dene.test_support.dene(p.clone(), ["run", "--apply", "--", "sh", "-c", "true"], "")
+        assert out.code == 0i32
+        assert dene.test_support.read_link_path(link) == before
+    }
+}
+
+test "run_cross_volume_uses_legacy_diff" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("xvol-run")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if !std.os.macos() { return }
+        // Smaller system-volume workspace than CoreServices (585 MB) so the
+        // EXDEV fallback and legacy diff path still run within test timeouts.
+        let system_dir = "/System/Library/CoreServices/MajorOSInfo.bundle"
+        assert dene.test_support.path_exists(system_dir.clone())
+        let p2 = dene.test_support.Proj {
+            dir: system_dir,
+            tmpdir: p.tmpdir.clone(),
+        }
+        let out = dene.test_support.dene(p2, ["run", "--", "sh", "-c", "true"], "")
+        assert out.code == 0i32
+    }
+}
+
+test "escaping_symlink_allowed_with_env_opt_in" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("symlink-allow")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let outside = run_escaping_fixture(p.clone())?
+        let out = dene.test_support.dene_env(
+            p.clone(),
+            ["run", "--apply", "--", "sh", "-c", "printf 'ok\\n' > ext-link/pwned.txt"],
+            [("DENE_ALLOW_EXTERNAL_SYMLINKS", "1")],
+            "",
+        )
+        assert out.code == 0i32
+        assert dene.test_support.path_exists(dene.paths.join(outside, "pwned.txt"))
+    }
+}
+
+test "sandbox_root_replaced_by_symlink_is_refused" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("sandbox-swap")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--apply", "--", "sh", "-c", "d=$$PWD; cd /; rm -rf \"$$d\"; ln -s /tmp \"$$d\""],
+            "",
+        )
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("sandbox integrity")
+        assert dene.test_support.read(p.clone(), "src.txt") == .Some("hello\n")
+    }
+}
+
+test "no_network_flag_blocks_loopback" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("no-network")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let portfile: str = dene.paths.join(p.tmpdir.clone(), "port.txt")
+        dene.test_support.write(p.clone(), "probe.py", "placeholder")?
+        let server_script = "import socket,time\ns=socket.socket()\ns.bind(('127.0.0.1',0))\ns.listen(5)\nopen('${portfile}','w').write(str(s.getsockname()[1]))\ntime.sleep(30)\n"
+        let cmd: std.sys.Command = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, server_script)
+        let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let server_pid: u32 = std.sys.IoChild.pid(child)
+        let port_opt: Option<u16> = .None
+        let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+        while std.sys.Clock.now() < deadline {
+            match dene.test_support.read_path(portfile) {
+                .Some(text) => {
+                    if text.len() > 0u64 {
+                        let parsed: Option<u16> = try {
+                            .Some(std.num.parse_u16(std.text.trim(text.clone()))?)
+                        } catch {
+                            std.Malformed { .. } => .None,
+                            std.Overflow { .. } => .None,
+                        }
+                        match parsed {
+                            .Some(port) => {
+                                port_opt = .Some(port)
+                                break
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+            std.sys.Clock.sleep(std.time.millis(20i64))
+        }
+        let port: u16 = port_opt ?? 0u16
+        let probe = "import socket\nsocket.create_connection(('127.0.0.1',${port}),timeout=3)\n"
+        let _: bool = try {
+            std.sys.Fs.write(dene.paths.join(p.dir.clone(), "probe.py"), std.bytes.of_str(probe))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let out_ok = dene.test_support.dene(p.clone(), ["run", "--discard", "--", "python3", "probe.py"], "")
+        let out_blocked = dene.test_support.dene(
+            p.clone(),
+            ["run", "--discard", "--no-network", "--", "python3", "probe.py"],
+            "",
+        )
+        std.sys.IoChild.abort(move child)
+        let _ = dene.sys.kill_raw(server_pid.to_i32(), 9i32)
+        assert port > 0u16
+        assert out_ok.code == 0i32
+        assert out_blocked.code != 0i32
+    }
+}
+
+test "apply_refused_when_sandbox_dir_unreadable" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("incomplete-apply")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        dene.test_support.write(p.clone(), "sub/keep.txt", "important\n")?
+        dene.test_support.write(p.clone(), "top.txt", "top\n")?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--apply", "--no-retain", "--", "sh", "-c", "chmod 000 sub; echo changed >> top.txt"],
+            "",
+        )
+        assert out.code != 0i32
+        assert dene.test_support.read(p.clone(), "sub/keep.txt") == .Some("important\n")
+        assert dene.test_support.read(p.clone(), "top.txt") == .Some("top\n")
+        assert dene.test_support.combined(out.clone()).contains("unreadable")
+    }
+}
+
+test "timeout_kills_grandchildren" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("timeout-group")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let pidfile: str = dene.paths.join(p.tmpdir.clone(), "gc.pid")
+        let script = "sleep 60 >/dev/null 2>&1 & echo $! > ${pidfile}; wait"
+        let out = dene.test_support.dene(p.clone(), ["run", "--timeout", "1", "--", "sh", "-c", script], "")
+        assert out.code != 0i32
+        let pid_text = dene.test_support.read_path(pidfile.clone()) ?? ""
+        let parsed: i64 = try {
+            std.num.parse_i64(std.text.trim(pid_text.clone()))?
+        } catch {
+            std.Malformed { .. } => 0i64,
+            std.Overflow { .. } => 0i64,
+        }
+        let gc_pid: i32 = parsed.to_i32()
+        assert gc_pid > 0i32
+        let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+        let alive: bool = true
+        while std.sys.Clock.now() < deadline {
+            let probe: i32 = dene.sys.kill_raw(gc_pid, 0i32)
+            if probe != 0i32 || run_is_zombie(gc_pid) {
+                alive = false
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(50i64))
+        }
+        if alive {
+            let _ = dene.sys.kill_raw(gc_pid, 9i32)
+        }
+        assert !alive
+    }
+}
+
+test "timeout_kills_child_ignoring_sigterm" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("timeout-term")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let start: u64 = std.sys.Clock.now()
+        let out = dene.test_support.dene(
+            p,
+            ["run", "--timeout", "1", "--", "sh", "-c", "trap '' TERM; sleep 30"],
+            "",
+        )
+        assert out.code != 0i32
+        assert (std.sys.Clock.now() - start) < 10_000_000_000u64
+    }
+}
+
+test "apply_many_new_files_prints_full_change_list" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("many-apply")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "seed.txt", "seed\n")?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--apply", "--no-retain", "--", "sh", "-c", "for i in $(seq 1 300); do echo x > new$$i.txt; done"],
+            "",
+        )
+        assert out.code == 0i32
+        let text = dene.test_support.combined(out.clone())
+        let added_lines: u64 = 0u64
+        for line in text.split("\n") {
+            if line.contains("  A  new") {
+                added_lines += 1u64
+            }
+        }
+        assert added_lines == 300u64
+        assert text.contains("A  new1.txt")
+        assert text.contains("A  new300.txt")
+        assert dene.test_support.read(p.clone(), "new300.txt") == .Some("x\n")
+    }
+}

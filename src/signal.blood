@@ -1,0 +1,22 @@
+/// POSIX signal capture shim (small C helper): installs handlers for
+/// SIGINT/SIGTERM/SIGHUP, records an interrupt flag, and can switch to
+/// immediate clean exit for line-oriented MCP mode.
+namespace dene.signal
+
+
+pub fn install() needs { dene.natives.Sig } {
+    let _rc: i32 = provide { dene.natives.Sig } { dene.natives.Sig.install() }
+    ()
+}
+
+pub fn set_mode(mode: i32) needs { dene.natives.Sig } {
+    let _ = provide { dene.natives.Sig } { dene.natives.Sig.set_mode(mode) }
+}
+
+pub fn pending() -> bool needs { dene.natives.Sig } {
+    provide { dene.natives.Sig } { dene.natives.Sig.pending() } != 0i32
+}
+
+pub fn clear() needs { dene.natives.Sig } {
+    let _ = provide { dene.natives.Sig } { dene.natives.Sig.clear() }
+}

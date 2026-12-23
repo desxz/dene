@@ -1,0 +1,133 @@
+namespace dene.ui
+
+pub fn styled(code: str, text: str, enabled: bool) -> str {
+    if enabled {
+        "\x1b[${code}m${text}\x1b[0m"
+    } else {
+        text.clone()
+    }
+}
+
+pub fn color(code: str, text: str) -> str needs { std.sys.Stdio } {
+    styled(code, text, std.sys.Stdio.is_tty(1))
+}
+
+pub fn green(text: str) -> str needs { std.sys.Stdio } {
+    color("32", text)
+}
+
+pub fn red(text: str) -> str needs { std.sys.Stdio } {
+    color("31", text)
+}
+
+pub fn yellow(text: str) -> str needs { std.sys.Stdio } {
+    color("33", text)
+}
+
+pub fn write_stdout_quiet(s: str) needs { std.sys.Stdio } {
+    let _: bool = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ()
+}
+
+pub fn print_line(s: str) needs { std.sys.Stdio } {
+    let b: str = s.clone()
+    b.push("\n")
+    write_stdout_quiet(b)
+}
+
+pub fn print_raw(s: str) needs { std.sys.Stdio } {
+    write_stdout_quiet(s)
+}
+
+pub fn write_stderr_quiet(s: str) needs { std.sys.Stdio } {
+    let _: bool = try {
+        std.sys.Stdio.write_err_bytes(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ()
+}
+
+pub fn eprintln_quiet(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+/// Print a prompt to stderr, flush (unbuffered), and read one line from stdin
+/// byte-by-byte so child processes can still read queued input from the same pipe.
+pub fn prompt_line(prompt: str) -> Option<str> needs { dene.Host } {
+    write_stderr_quiet(prompt)
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got: u64 = try {
+            std.sys.Stdio.read_in_max(mut chunk, 1u64)?
+        } catch {
+            std.sys.IoError { .. } => {
+                if line.len() == 0u64 { return .None }
+                break
+            },
+        }
+        if got == 0u64 {
+            if line.len() == 0u64 { return .None }
+            break
+        }
+        let bytes: [u8] = chunk.view_of()
+        let b: u8 = bytes[0]
+        if b == '\n' {
+            break
+        }
+        line.push_byte(b)
+    }
+    let text: str = std.text.from_utf8_lossy(line.view_of()).trim()
+    .Some(text)
+}
+
+pub fn change_line(status: str, rel: str, stats: Option<(u64, u64)>) -> str {
+    let suffix: str = match (status, stats) {
+        (_, .None) => " (binary)",
+        ("A", .Some((a, _))) => " (+${a})",
+        ("D", .Some((_, r))) => " (-${r})",
+        (_, .Some((a, r))) => " (+${a}, -${r})",
+    }
+    "  ${status}  ${rel}${suffix}"
+}
+
+pub fn print_change_list(report: dene.diff_engine.DiffReport, base: str, modified: str) needs { dene.Host } {
+    if dene.diff_engine.DiffReport.is_empty(report.clone()) {
+        print_line("  (no changes)")
+        return
+    }
+    for rel in report.modified {
+        let stats: Option<(u64, u64)> = dene.diff_engine.line_stats_sources(
+            .Path { path: dene.paths.join(base, rel.clone()) },
+            .Path { path: dene.paths.join(modified, rel.clone()) },
+        )
+        print_line(change_line("M", rel, stats))
+    }
+    for rel in report.added {
+        let stats: Option<(u64, u64)> = dene.diff_engine.line_stats_sources(
+            .Path { path: dene.paths.join(base, rel.clone()) },
+            .Path { path: dene.paths.join(modified, rel.clone()) },
+        )
+        print_line(change_line("A", rel, stats))
+    }
+    for rel in report.deleted {
+        let stats: Option<(u64, u64)> = dene.diff_engine.line_stats_sources(
+            .Path { path: dene.paths.join(base, rel.clone()) },
+            .Path { path: dene.paths.join(modified, rel.clone()) },
+        )
+        print_line(change_line("D", rel, stats))
+    }
+    for rel in report.added_dirs {
+        print_line("  A  ${rel}/")
+    }
+    for rel in report.deleted_dirs {
+        print_line("  D  ${rel}/")
+    }
+}

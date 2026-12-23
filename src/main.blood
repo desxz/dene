@@ -1,0 +1,46 @@
+namespace dene
+
+fn print_help() needs { std.sys.Stdio } {
+    let text: str = "dene: run commands, tests and CI in isolated snapshots\n\nCommands:\n  run        Run one command in an isolated snapshot\n  hammer     Run a test command N times in parallel pristine snapshots\n  ci         Run a GitHub Actions workflow's run steps\n  init       Install dene into an AI coding agent\n  hook       Agent hook entry point\n  checkpoint Named whole-workspace snapshots\n  undo       Restore the latest or named checkpoint\n  mcp        Serve MCP stdio tools\n"
+    dene.ui.print_raw(text)
+}
+
+pub fn main() -> u8 {
+    let envvars: Vec<(str, str)> = provide { std.sys.SystemEnv } { std.sys.Env.vars() }
+    provide { dene.HostBase, dene.state.Live, dene.natives.RawSys, dene.natives.Sig, std.sys.SystemEnv, dene.vars.Fixed(move envvars) } {
+        dene.signal.install()
+        dene.signal.set_mode(0i32)
+        let raw_args: Vec<str> = std.os.args()
+        let parsed: Result<dene.cli.Command, dene.cli.Usage> = try {
+            .Ok(dene.cli.parse(raw_args.view_of())?)
+        } catch {
+            e => .Err(e),
+        }
+        let cmd: dene.cli.Command = match parsed {
+            .Ok(v) => v,
+            .Err(e) => {
+                dene.ui.eprintln_quiet("error: ${e.message}")
+                return 2u8
+            },
+        }
+        let code: i32 = match cmd {
+            .Run(a) => dene.runner.single.run(a),
+            .Hammer(a) => dene.runner.hammer.run(a),
+            .Ci(a) => dene.runner.ci_yaml.run(a),
+            .Init(a) => dene.agent.run(a),
+            .Hook(a) => dene.agent.hook.run(a),
+            .Checkpoint(a) => dene.checkpoint.run(a),
+            .Undo(a) => dene.checkpoint.run_undo(a),
+            .Mcp => dene.mcp.run(),
+            .Help => {
+                print_help()
+                0i32
+            },
+            .Version => {
+                dene.ui.print_line("dene 0.1.0")
+                0i32
+            },
+        }
+        std.num.clamp<i32>(code, 0i32, 255i32).to_u8()
+    }
+}

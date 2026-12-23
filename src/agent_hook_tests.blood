@@ -1,0 +1,218 @@
+fn hook_decision(command: str) -> bool {
+    dene.agent.hook.should_wrap(command)
+}
+
+fn hook_jparse_lit(s: str) -> std.json.Value {
+    let parsed: Result<std.json.Value, dene.error.Error> = try { .Ok(dene.json.parse(s)?) } catch { e => .Err(e) }
+    match parsed { .Ok(v) => v, .Err(_) => { assert false; std.json.Value.Null } }
+}
+
+fn hook_jget(v: std.json.Value, key: str) -> std.json.Value {
+    match dene.json.get(v, key.clone()) { .Some(x) => x, .None => .Null }
+}
+
+fn hook_jstr(v: std.json.Value, key: str) -> Option<str> {
+    dene.json.get_str(v, key.clone())
+}
+
+test "wraps_mutating_and_build_commands" {
+    assert hook_decision("cargo test")
+    assert hook_decision("npm run build")
+    assert hook_decision("pytest tests/auth")
+    assert hook_decision("make all")
+    assert hook_decision("rm -rf target")
+    assert hook_decision("FOO=1 cargo build")
+    assert hook_decision("/usr/bin/make install")
+    assert hook_decision("cd sub && cargo test")
+    assert hook_decision("sed -i 's/a/b/' f.txt")
+    assert hook_decision("sed -i.bak 's/a/b/' f.txt")
+    assert hook_decision("perl -pi -e 's/a/b/' f.txt")
+    assert hook_decision("gofmt -w main.go")
+    assert hook_decision("python3 scripts/gen.py")
+    assert hook_decision("ls && cargo test")
+    assert hook_decision("env FOO=1 cargo test")
+    assert hook_decision("timeout 30 cargo test")
+    assert hook_decision("time make")
+    assert hook_decision("nohup cargo build")
+    assert hook_decision("stdbuf -oL cargo build")
+    assert hook_decision("npx tsc --noEmit")
+    assert hook_decision("uv run pytest")
+    assert hook_decision("./gradlew build")
+    assert hook_decision("xcodebuild build")
+    assert !hook_decision("env | grep FOO")
+    assert hook_decision("printf 'x\\n' > out.txt")
+    assert hook_decision("echo hi >> log.txt")
+    assert hook_decision("make 2>build.log")
+    assert !hook_decision("echo hi 2>&1")
+    assert !hook_decision("echo hi >&2")
+    assert hook_decision("find . -name '*.log' -delete")
+    assert hook_decision("find . -exec rm {} +")
+    assert hook_decision("curl -o out.bin https://example.com/x")
+    assert hook_decision("curl -sO https://example.com/x")
+    assert hook_decision("curl --output=x https://example.com")
+    assert hook_decision("echo hi>attached.txt")
+    assert hook_decision("cat f.txt>out.txt")
+    assert hook_decision("echo $(rm scratch.txt)")
+    assert hook_decision("cat <<EOF\n$(rm scratch.txt)\nEOF")
+}
+
+test "passes_readonly_flag_aware_and_unknown" {
+    assert !hook_decision("ls -la")
+    assert !hook_decision("cat Cargo.toml")
+    assert !hook_decision("git status")
+    assert !hook_decision("git commit -am x")
+    assert !hook_decision("make && git commit -am x")
+    assert !hook_decision("")
+    assert !hook_decision("gofmt main.go")
+    assert !hook_decision("gofmt -l .")
+    assert !hook_decision("dene run -- cargo test")
+    assert !hook_decision("echo hi | grep h")
+    assert !hook_decision("find . -name '*.rs'")
+    assert !hook_decision("find . -type f -print")
+    assert !hook_decision("curl https://example.com")
+    assert !hook_decision("curl -s https://example.com | head -1")
+    assert !hook_decision("sed -n '1p' f.txt")
+    assert !hook_decision("ls $(date)")
+    assert !hook_decision("echo `hostname`")
+    assert !hook_decision("echo $(env FOO=1 date)")
+    assert !hook_decision("echo $()")
+    assert !hook_decision("cat <<EOF\nx\nEOF")
+    assert !hook_decision("diff <(ls) <(ls)")
+    assert !hook_decision("some-unknown-tool --flag")
+    assert !hook_decision("terraform plan")
+    assert !hook_decision("open report.html")
+    assert !hook_decision("diff a.txt b.txt")
+    assert !hook_decision("read answer")
+    assert !hook_decision("[ -f Cargo.toml ]")
+    assert !hook_decision("DENE_NO_HOOK=1 cargo test")
+}
+
+test "turn_label_shape" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hook-turn-label")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let _ = p
+        let label = dene.agent.hook.turn_label("sess/1")
+        assert label.starts_with("turn-sess-1-")
+        let tail_res: Result<u64, std.NotFound> = try { .Ok(std.text.rfind(label.clone(), "-")?) } catch { e => .Err(e) }
+        let tail = match tail_res { .Ok(v) => label[v + 1u64..].clone(), .Err(_) => "" }
+        let nanos: Option<u64> = try { .Some(std.num.parse_u64(tail.clone())?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        assert nanos is .Some
+        assert (nanos ?? 0u64) > 0u64
+        assert dene.agent.hook.turn_label("").starts_with("turn--")
+        assert dene.agent.hook.turn_prefix("a b").starts_with("turn-a-b")
+    }
+}
+
+test "session_label_sanitizes_and_truncates" {
+    assert dene.agent.hook.session_label("abc-123_X") == "session-abc-123_X"
+    assert dene.agent.hook.session_label("a/b c") == "session-a-b-c"
+    assert dene.agent.hook.session_label("") == "session"
+    let long = dene.agent.hook.session_label("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+    assert long.len() == 56u64
+}
+
+test "rewritten_command_quotes_dene_path_with_spaces" {
+    let r = dene.agent.hook.rewritten_command("cargo test", "/my dir/dene")
+    assert r == .Some("DENE_QUIET=1 '/my dir/dene' run --apply -- sh -c 'cargo test'")
+    assert dene.agent.hook.rewritten_command("cargo test", "dene") == .Some("DENE_QUIET=1 dene run --apply -- sh -c 'cargo test'")
+}
+
+test "transform_rewrites_bash_and_preserves_fields" {
+    let input = hook_jparse_lit("{\"session_id\": \"s1\", \"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"cargo test\", \"description\": \"run tests\", \"timeout\": 120000}}")
+    let out = match dene.agent.hook.hook_transform(input, "/usr/local/bin/dene", "ask") { .Some(v) => v, .None => { assert false; std.json.Value.Null } }
+    let specific = hook_jget(out, "hookSpecificOutput")
+    let updated = hook_jget(specific.clone(), "updatedInput")
+    assert hook_jstr(updated.clone(), "description") == .Some("run tests")
+    assert dene.json.get_u64(updated.clone(), "timeout") == .Some(120000u64)
+    assert hook_jstr(updated, "command") == .Some("DENE_QUIET=1 /usr/local/bin/dene run --apply -- sh -c 'cargo test'")
+    assert hook_jstr(specific, "permissionDecision") == .Some("ask")
+}
+
+test "transform_quotes_single_quotes_in_command" {
+    let input = hook_jparse_lit("{\"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"cargo test -- --grep 'auth'\"}}")
+    let out = match dene.agent.hook.hook_transform(input, "dene", "ask") { .Some(v) => v, .None => { assert false; std.json.Value.Null } }
+    let specific = hook_jget(out, "hookSpecificOutput")
+    let updated = hook_jget(specific, "updatedInput")
+    assert hook_jstr(updated, "command") == .Some("DENE_QUIET=1 dene run --apply -- sh -c 'cargo test -- --grep '\\''auth'\\'''")
+}
+
+test "copilot_and_cursor_transforms" {
+    let pascal = hook_jparse_lit("{\"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"cargo test\"}}")
+    let out = match dene.agent.hook.copilot_transform(pascal, "dene") { .Some(v) => v, .None => { assert false; std.json.Value.Null } }
+    let specific = hook_jget(out, "hookSpecificOutput")
+    let updated = hook_jget(specific, "updatedInput")
+    assert hook_jstr(updated, "command") == .Some("DENE_QUIET=1 dene run --apply -- sh -c 'cargo test'")
+    let pascal_str = hook_jparse_lit("{\"tool_name\": \"Bash\", \"tool_input\": \"{\\\"command\\\": \\\"cargo test\\\"}\"}")
+    assert dene.agent.hook.copilot_transform(pascal_str, "dene") is .Some
+    let camel = hook_jparse_lit("{\"toolName\": \"bash\", \"toolArgs\": {\"command\": \"cargo test\", \"description\": \"d\"}}")
+    let out = match dene.agent.hook.copilot_transform(camel, "dene") { .Some(v) => v, .None => { assert false; std.json.Value.Null } }
+    let margs = hook_jget(out.clone(), "modifiedArgs")
+    assert hook_jstr(margs.clone(), "description") == .Some("d")
+    assert (hook_jstr(margs, "command") ?? "").contains("run --apply")
+    assert dene.json.get(out, "permissionDecision") is .None
+    let camel_str = hook_jparse_lit("{\"toolName\": \"run_in_terminal\", \"toolArgs\": \"{\\\"command\\\": \\\"cargo test\\\"}\"}")
+    assert dene.agent.hook.copilot_transform(camel_str, "dene") is .Some
+    assert dene.agent.hook.copilot_transform(hook_jparse_lit("{\"tool_name\": \"Read\", \"tool_input\": {\"command\": \"cargo test\"}}"), "dene") is .None
+    assert dene.agent.hook.copilot_transform(hook_jparse_lit("{\"toolName\": \"view\", \"toolArgs\": {\"command\": \"cargo test\"}}"), "dene") is .None
+    assert dene.agent.hook.copilot_transform(hook_jparse_lit("{\"toolName\": \"bash\", \"toolArgs\": \"not json\"}"), "dene") is .None
+    assert dene.agent.hook.copilot_transform(hook_jparse_lit("{}"), "dene") is .None
+    let cur = hook_jparse_lit("{\"tool_name\": \"Shell\", \"tool_input\": {\"command\": \"cargo test\", \"working_directory\": \"/w\"}}")
+    let out = match dene.agent.hook.cursor_transform(cur, "dene") { .Some(v) => v, .None => { assert false; std.json.Value.Null } }
+    assert hook_jstr(out.clone(), "permission") == .Some("allow")
+    let ui = hook_jget(out, "updated_input")
+    assert hook_jstr(ui, "working_directory") == .Some("/w")
+    assert dene.agent.hook.cursor_transform(hook_jparse_lit("{\"tool_name\": \"Read\", \"tool_input\": {\"command\": \"cargo test\"}}"), "dene") is .None
+    assert dene.agent.hook.cursor_transform(hook_jparse_lit("{\"tool_name\": \"Shell\", \"tool_input\": {}}"), "dene") is .None
+}
+
+test "transform_passes_non_bash_and_malformed" {
+    assert dene.agent.hook.hook_transform(hook_jparse_lit("{\"tool_name\": \"Read\", \"tool_input\": {\"file_path\": \"x\"}}"), "dene", "ask") is .None
+    assert dene.agent.hook.hook_transform(hook_jparse_lit("{\"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"ls\"}}"), "dene", "ask") is .None
+    assert dene.agent.hook.hook_transform(hook_jparse_lit("{\"tool_name\": \"Bash\", \"tool_input\": {}}"), "dene", "ask") is .None
+    assert dene.agent.hook.hook_transform(hook_jparse_lit("{\"tool_name\": \"Bash\", \"tool_input\": {\"command\": 42}}"), "dene", "ask") is .None
+    assert dene.agent.hook.hook_transform(hook_jparse_lit("{}"), "dene", "ask") is .None
+}
+
+test "wrappers_do_not_hide_inplace_or_substitution_verbs" {
+    assert hook_decision("env FOO=1 sed -i s/a/b/ f")
+    assert hook_decision("time sed -i s/a/b/ f")
+    assert hook_decision("stdbuf -oL sed -i s/a/b/ f")
+    assert hook_decision("timeout 5 sed -i s/a/b/ f")
+    assert hook_decision("nohup perl -pi -e s/a/b/ f")
+    assert hook_decision("echo $(timeout 5 rm x)")
+    assert hook_decision("echo $(stdbuf -oL rm x)")
+    assert hook_decision("echo $(env rm x)")
+    assert !hook_decision("env FOO=1 ls")
+    assert !hook_decision("timeout 5 ls")
+    assert !hook_decision("stdbuf -oL cat f")
+    assert !hook_decision("echo $(timeout 5 ls)")
+    assert !hook_decision("sed -n 1p f")
+}
+
+test "redirect_detection_is_quote_aware" {
+    assert !dene.agent.hook.has_file_redirect("echo \"a > b\"")
+    assert !dene.agent.hook.has_file_redirect("echo '>'")
+    assert !dene.agent.hook.has_file_redirect("echo hi >&2")
+    assert !dene.agent.hook.has_file_redirect("echo hi 2>&1")
+    assert !dene.agent.hook.has_file_redirect("cat <<EOF\nx\nEOF")
+    assert !dene.agent.hook.has_file_redirect("echo \"unterminated > f")
+    assert !dene.agent.hook.has_file_redirect("echo \"a \\\"> b\"")
+    assert dene.agent.hook.has_file_redirect("echo a > f")
+    assert dene.agent.hook.has_file_redirect("echo a>f")
+    assert dene.agent.hook.has_file_redirect("echo a >> f")
+    assert dene.agent.hook.has_file_redirect("echo a &> f")
+    assert dene.agent.hook.has_file_redirect("cat f <> g")
+    assert dene.agent.hook.has_file_redirect("2>build.log")
+    assert dene.agent.hook.has_file_redirect("echo a\\ > f")
+    assert !dene.agent.hook.has_file_redirect("echo \\> f")
+    assert dene.agent.hook.has_file_redirect("tee >(cat) > out")
+    assert !hook_decision("echo \"a > b\"")
+    assert !hook_decision("awk '{print \">\"}' f")
+    assert hook_decision("echo \"quoted\" > f")
+}

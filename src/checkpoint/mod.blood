@@ -1,0 +1,714 @@
+namespace dene.checkpoint
+
+pub struct Meta {
+    pub label: str,
+    pub workspace: str,
+    pub created: u64,
+    pub origin: str,
+    pub kind: str,
+    pub added: Vec<str>,
+    pub added_dirs: Vec<str>,
+    pub deleted_dirs: Vec<str>,
+}
+
+pub fn encode_meta_json(meta: Meta) -> str {
+    let root: std.json.Value = dene.json.object_new()
+    root = dene.json.set(root.clone(), "label", .Str { value: meta.label.clone() })
+    root = dene.json.set(root.clone(), "workspace", .Str { value: meta.workspace.clone() })
+    root = dene.json.set(root.clone(), "created", std.json.Value.from_u64(meta.created))
+    root = dene.json.set(root.clone(), "origin", .Str { value: meta.origin.clone() })
+    root = dene.json.set(root.clone(), "kind", .Str { value: meta.kind.clone() })
+    root = dene.json.set(root.clone(), "added", string_list(meta.added))
+    root = dene.json.set(root.clone(), "added_dirs", string_list(meta.added_dirs))
+    root = dene.json.set(root.clone(), "deleted_dirs", string_list(meta.deleted_dirs))
+    dene.json.encode(root)
+}
+
+fn string_list(items: Vec<str>) -> std.json.Value {
+    let vals: Vec<std.json.Value> = []
+    for s in items {
+        vals.push(.Str { value: s.clone() })
+    }
+    dene.json.list_from(vals)
+}
+
+fn meta_string_list(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match dene.json.get(v.clone(), key) {
+        .None => (),
+        .Some(arr) => match arr {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item: std.json.Value = items.get(i).clone()
+                    match item.as_str() {
+                        .Some(s) => out.push(s),
+                        .None => (),
+                    }
+                }
+            },
+            _ => (),
+        },
+    }
+    out
+}
+
+pub fn decode_meta_json(text: str) -> Option<Meta> {
+    let parsed: Result<std.json.Value, dene.error.Error> = try {
+        .Ok(dene.json.parse(text)?)
+    } catch {
+        e => .Err(e),
+    }
+    let root: std.json.Value = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if !dene.json.is_object(root.clone()) {
+        return .None
+    }
+    let label: str = match dene.json.get_str(root.clone(), "label") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let workspace: str = match dene.json.get_str(root.clone(), "workspace") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let created: u64 = match dene.json.get_u64(root.clone(), "created") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let origin: str = match dene.json.get_str(root.clone(), "origin") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let kind: str = match dene.json.get_str(root.clone(), "kind") {
+        .Some(v) => v,
+        .None => "",
+    }
+    .Some(Meta {
+        label,
+        workspace,
+        created,
+        origin,
+        kind,
+        added: meta_string_list(root.clone(), "added"),
+        added_dirs: meta_string_list(root.clone(), "added_dirs"),
+        deleted_dirs: meta_string_list(root, "deleted_dirs"),
+    })
+}
+
+pub fn workspace_key(workspace: str) -> str needs { dene.Host } {
+    dene.backend.canonicalize_or_self(workspace)
+}
+
+pub fn now_secs() -> u64 needs { dene.Host } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 {
+        0u64
+    } else {
+        (ns / 1_000_000_000i64).to_u64()
+    }
+}
+
+pub fn now_nanos() -> u64 needs { dene.Host } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { ns.to_u64() }
+}
+
+fn is_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+fn strip_zeros(s: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < s.len() && s.byte(i) == '0' { i += 1u64 }
+    s[i..].clone()
+}
+
+fn digits_cmp(a: str, b: str) -> std.Ordering {
+    let x: str = strip_zeros(a)
+    let y: str = strip_zeros(b)
+    if x.len() < y.len() { return .Less }
+    if x.len() > y.len() { return .Greater }
+    if x == y {
+        .Equal
+    } else if x < y {
+        .Less
+    } else {
+        .Greater
+    }
+}
+
+/// Numeric value of the nanos segment, or 0 for malformed ids (u64 cap).
+pub fn id_nanos(id: str) -> u64 {
+    let parts: Vec<str> = []
+    for part in id.split("-") { parts.push(part.clone()) }
+    if parts.len() < 3u64 {
+        return 0u64
+    }
+    let digits: str = parts[2].clone()
+    if !is_digits(digits.clone()) { return 0u64 }
+    try {
+        std.num.parse_u64(digits)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+pub fn id_counter(id: str) -> u64 {
+    let parts: Vec<str> = []
+    for part in id.split("-") { parts.push(part.clone()) }
+    if parts.len() < 4u64 {
+        return 0u64
+    }
+    let digits: str = parts[3].clone()
+    if !is_digits(digits.clone()) { return 0u64 }
+    try {
+        std.num.parse_u64(digits)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+fn id_nanos_str(id: str) -> str {
+    let parts: Vec<str> = []
+    for part in id.split("-") { parts.push(part.clone()) }
+    if parts.len() >= 3u64 && is_digits(parts[2].clone()) {
+        parts[2].clone()
+    } else {
+        "0"
+    }
+}
+
+fn id_counter_str(id: str) -> str {
+    let parts: Vec<str> = []
+    for part in id.split("-") { parts.push(part.clone()) }
+    if parts.len() >= 4u64 && is_digits(parts[3].clone()) {
+        parts[3].clone()
+    } else {
+        "0"
+    }
+}
+
+/// Ordering key: created second, then id nanos, then per-process counter.
+pub fn sort_cmp(id_a: str, meta_a: Meta, id_b: str, meta_b: Meta) -> std.Ordering {
+    if meta_a.created < meta_b.created { return .Less }
+    if meta_a.created > meta_b.created { return .Greater }
+    let nanos_cmp: std.Ordering = digits_cmp(id_nanos_str(id_a.clone()), id_nanos_str(id_b.clone()))
+    if nanos_cmp is .Less { return .Less }
+    if nanos_cmp is .Greater { return .Greater }
+    digits_cmp(id_counter_str(id_a), id_counter_str(id_b))
+}
+
+pub fn pair_cmp(a: (str, Meta), b: (str, Meta)) -> std.Ordering {
+    sort_cmp(a.0.clone(), a.1.clone(), b.0.clone(), b.1.clone())
+}
+
+pub fn meta_less(id_a: str, meta_a: Meta, id_b: str, meta_b: Meta) -> bool {
+    sort_cmp(id_a, meta_a, id_b, meta_b) is .Less
+}
+
+pub fn valid_checkpoint_id(id: str) -> bool {
+    let parts: Vec<str> = []
+    for part in id.split("-") { parts.push(part.clone()) }
+    if parts.len() != 4u64 { return false }
+    if parts[0] != "dene" { return false }
+    is_digits(parts[1].clone()) && is_digits(parts[2].clone()) && is_digits(parts[3].clone())
+}
+
+pub fn new_id() -> str needs { dene.Host } {
+    let counter: u64 = dene.state.State.next_counter()
+    let nanos: u64 = now_nanos()
+    let pid: u32 = std.sys.Process.pid()
+    "dene-${pid}-${nanos}-${counter}"
+}
+
+pub fn read_metas(root: str) -> Vec<(str, Meta)> needs { dene.Host } {
+    let out: Vec<(str, Meta)> = []
+    let listed: Result<Vec<std.sys.DirEntry>, dene.error.Error> = try {
+        .Ok(dene.fs.list(root.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let entries: Vec<std.sys.DirEntry> = match listed {
+        .Ok(v) => v,
+        .Err(_) => return out,
+    }
+    for entry in entries {
+        let path: str = dene.paths.join(root, entry.name.clone())
+        let ext: Option<str> = dene.paths.extension(path.clone())
+        let is_json: bool = match ext {
+            .Some(e) => e == "json",
+            .None => false,
+        }
+        if !is_json { continue }
+        let id: str = match dene.paths.file_stem(path.clone()) {
+            .Some(s) => s,
+            .None => "",
+        }
+        if !valid_checkpoint_id(id.clone()) { continue }
+        let text: Result<str, dene.error.Error> = try {
+            .Ok(dene.fs.read_text(path.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        let content: str = match text {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let meta_opt: Option<Meta> = decode_meta_json(content)
+        match meta_opt {
+            .None => (),
+            .Some(meta) => {
+                if meta.kind != "full" && meta.kind != "delta" { continue }
+                out.push((id, meta))
+            },
+        }
+    }
+    out
+}
+
+pub fn find_meta_in(metas: Vec<(str, Meta)>, key: str, label: str) -> Option<(str, Meta)> {
+    let best: Option<(str, Meta)> = .None
+    for pair in metas {
+        let (id, meta) = pair
+        if meta.workspace != key || meta.label != label { continue }
+        match best.clone() {
+            .None => best = .Some((id.clone(), meta.clone())),
+            .Some((bid, bmeta)) => {
+                if sort_cmp(id.clone(), meta.clone(), bid.clone(), bmeta.clone()) is .Greater {
+                    best = .Some((id.clone(), meta.clone()))
+                }
+            },
+        }
+    }
+    best
+}
+
+pub fn find_meta(root: str, key: str, label: str) -> Option<(str, Meta)> needs { dene.Host } {
+    find_meta_in(read_metas(root), key, label)
+}
+
+pub fn latest_at(root: str, key: str) -> Option<(str, Meta)> needs { dene.Host } {
+    let best: Option<(str, Meta)> = .None
+    for pair in read_metas(root) {
+        let (id, meta) = pair
+        if meta.workspace != key { continue }
+        match best.clone() {
+            .None => best = .Some((id.clone(), meta.clone())),
+            .Some((bid, bmeta)) => {
+                if sort_cmp(id.clone(), meta.clone(), bid.clone(), bmeta.clone()) is .Greater {
+                    best = .Some((id.clone(), meta.clone()))
+                }
+            },
+        }
+    }
+    best
+}
+
+fn resolved_ref_or_workspace(
+    root: str,
+    workspace: str,
+    files: std.Map<str, dene.checkpoint.manifest.ResolvedEntry>,
+    rel: str,
+) -> dene.diff_engine.FileRef {
+    match files.lookup_str(rel.clone()) {
+        .Some(entry) => dene.checkpoint.manifest.resolved_file_ref(root, workspace, rel, entry),
+        .None => .Path { path: dene.paths.join(workspace, rel) },
+    }
+}
+
+fn print_change_list_resolved(
+    report: dene.diff_engine.DiffReport,
+    files: std.Map<str, dene.checkpoint.manifest.ResolvedEntry>,
+    root: str,
+    workspace: str,
+    base_is_resolved: bool,
+) needs { dene.Host } {
+    if dene.diff_engine.DiffReport.is_empty(report.clone()) {
+        dene.ui.print_line("  (no changes)")
+        return
+    }
+    for rel in report.modified {
+        let base_ref: dene.diff_engine.FileRef = if base_is_resolved {
+            resolved_ref_or_workspace(root, workspace, files, rel.clone())
+        } else {
+            .Path { path: dene.paths.join(workspace, rel.clone()) }
+        }
+        let mod_ref: dene.diff_engine.FileRef = if base_is_resolved {
+            .Path { path: dene.paths.join(workspace, rel.clone()) }
+        } else {
+            resolved_ref_or_workspace(root, workspace, files, rel.clone())
+        }
+        let stats: Option<(u64, u64)> = dene.diff_engine.line_stats_sources(base_ref, mod_ref)
+        dene.ui.print_line(dene.ui.change_line("M", rel, stats))
+    }
+    for rel in report.added {
+        let base_ref: dene.diff_engine.FileRef = if base_is_resolved {
+            resolved_ref_or_workspace(root, workspace, files, rel.clone())
+        } else {
+            .Path { path: dene.paths.join(workspace, rel.clone()) }
+        }
+        let mod_ref: dene.diff_engine.FileRef = if base_is_resolved {
+            .Path { path: dene.paths.join(workspace, rel.clone()) }
+        } else {
+            resolved_ref_or_workspace(root, workspace, files, rel.clone())
+        }
+        let stats: Option<(u64, u64)> = dene.diff_engine.line_stats_sources(base_ref, mod_ref)
+        dene.ui.print_line(dene.ui.change_line("A", rel, stats))
+    }
+    for rel in report.deleted {
+        let base_ref: dene.diff_engine.FileRef = if base_is_resolved {
+            resolved_ref_or_workspace(root, workspace, files, rel.clone())
+        } else {
+            .Path { path: dene.paths.join(workspace, rel.clone()) }
+        }
+        let mod_ref: dene.diff_engine.FileRef = if base_is_resolved {
+            .Path { path: dene.paths.join(workspace, rel.clone()) }
+        } else {
+            resolved_ref_or_workspace(root, workspace, files, rel.clone())
+        }
+        let stats: Option<(u64, u64)> = dene.diff_engine.line_stats_sources(base_ref, mod_ref)
+        dene.ui.print_line(dene.ui.change_line("D", rel, stats))
+    }
+    for rel in report.added_dirs {
+        dene.ui.print_line("  A  ${rel}/")
+    }
+    for rel in report.deleted_dirs {
+        dene.ui.print_line("  D  ${rel}/")
+    }
+}
+
+pub struct StatusInfo {
+    pub report: dene.diff_engine.DiffReport,
+    pub files: std.Map<str, dene.checkpoint.manifest.ResolvedEntry>,
+}
+
+pub fn status_details(root: str, workspace: str, label: str) -> StatusInfo needs { dene.Host } fails { dene.error.Error } {
+    let key: str = workspace_key(workspace.clone())
+    let found: Option<(str, Meta)> = find_meta(root.clone(), key.clone(), label.clone())
+    let pair: (str, Meta) = match found {
+        .Some(v) => v,
+        .None => fail dene.error.Error.msg("no checkpoint named ${label} for this workspace"),
+    }
+    let (id, meta) = pair
+    if meta.kind == "delta" {
+        let pre: std.Map<str, dene.checkpoint.manifest.ResolvedEntry> = dene.checkpoint.manifest.delta_map(root.clone(), id.clone())?
+        let report: dene.diff_engine.DiffReport = dene.checkpoint.manifest.status_delta(meta, pre.clone(), root, workspace)?
+        return StatusInfo { report, files: pre }
+    }
+    let resolved: dene.checkpoint.manifest.ResolvedState = dene.checkpoint.manifest.resolved_for(root.clone(), key, id.clone())?
+    let excludes: [str] = dene.cache_bypass.diff_excludes(workspace.clone(), true)
+    let ws: dene.diff_engine.Collected = dene.diff_engine.collect(workspace.clone(), excludes)
+    let trust: bool = dene.diff_engine.mtime_trusted(workspace.clone())
+    let base: dene.diff_engine.Collected = dene.diff_engine.Collected {
+        files: dene.checkpoint.manifest.resolved_entry_map(resolved.files.clone()),
+        dirs: resolved.dirs.clone(),
+        incomplete: false,
+    }
+    let files = resolved.files
+    let report: dene.diff_engine.DiffReport = dene.diff_engine.diff_collected(
+        base, ws.clone(),
+        { rel => resolved_ref_or_workspace(root.clone(), workspace.clone(), files.clone(), rel) },
+        { rel => .Path { path: dene.paths.join(workspace.clone(), rel) } },
+        trust, true,
+    )
+    report.incomplete = ws.incomplete
+    StatusInfo { report, files }
+}
+
+pub fn status_at(root: str, workspace: str, label: str) -> dene.diff_engine.DiffReport needs { dene.Host } fails { dene.error.Error } {
+    let info: StatusInfo = status_details(root, workspace, label)?
+    info.report
+}
+
+pub fn create_for(workspace: str, label: str) -> Meta needs { dene.Host } fails { dene.error.Error } {
+    let root: str = dene.checkpoint.store.ensure_store()?
+    dene.checkpoint.manifest.create_at(root, workspace, label, "")?
+}
+
+pub fn create_default(workspace: str, label: Option<str>) -> Meta needs { dene.Host } fails { dene.error.Error } {
+    match label {
+        .Some(l) => create_for(workspace, l)?,
+        .None => {
+            let generated: str = "checkpoint-${now_secs()}"
+            create_for(workspace, generated)?
+        },
+    }
+}
+
+pub fn create_turn_checkpoint(workspace: str, label: str, prefix: str) -> bool needs { dene.Host } {
+    let root_res: Result<str, dene.error.Error> = try {
+        .Ok(dene.checkpoint.store.ensure_store()?)
+    } catch {
+        e => .Err(e),
+    }
+    let root: str = match root_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let created_res: Result<Meta, dene.error.Error> = try {
+        .Ok(dene.checkpoint.manifest.create_at(root.clone(), workspace.clone(), label.clone(), "turn")?)
+    } catch {
+        e => .Err(e),
+    }
+    let created: bool = match created_res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if created {
+        let policy: dene.checkpoint.retention.RetentionPolicy = dene.checkpoint.retention.retention_policy()
+        let key: str = workspace_key(workspace.clone())
+        dene.checkpoint.retention.prune_and_gc(root.clone(), key, prefix, policy.keep_turn, "turn")
+        dene.checkpoint.store.evict_to_budget(root, policy.budget_bytes)
+    }
+    created
+}
+
+pub fn list_for(root: str, workspace: str) -> Vec<Meta> needs { dene.Host } {
+    let key: str = workspace_key(workspace)
+    let pairs: Vec<(str, Meta)> = []
+    for pair in read_metas(root) {
+        let (id, meta) = pair
+        if meta.workspace == key {
+            pairs.push((id.clone(), meta.clone()))
+        }
+    }
+    pairs.sort_by { a, b => pair_cmp(a.clone(), b.clone()) }
+    let out: Vec<Meta> = []
+    for pair in pairs {
+        out.push(pair.1.clone())
+    }
+    out
+}
+
+pub fn drop_at(root: str, workspace: str, label: str) -> () needs { dene.Host } fails { dene.error.Error } {
+    let key: str = workspace_key(workspace)
+    let pair: (str, Meta) = match find_meta(root.clone(), key.clone(), label.clone()) {
+        .Some(v) => v,
+        .None => fail dene.error.Error.msg("no checkpoint named ${label} for this workspace"),
+    }
+    let (id, meta) = pair
+    if meta.kind == "full" {
+        dene.checkpoint.manifest.drop_full(root.clone(), key, id.clone())?
+    } else {
+        dene.checkpoint.manifest.remove_meta_files(root.clone(), id.clone())
+    }
+    dene.checkpoint.store.gc_blobs(root)
+}
+
+fn restore_plan(root: str, workspace: str, label: str, assume_yes: bool) -> StatusInfo needs { dene.Host } fails { dene.error.Error } {
+    let key: str = workspace_key(workspace.clone())
+    let pair: (str, Meta) = match find_meta(root.clone(), key.clone(), label.clone()) {
+        .Some(v) => v,
+        .None => fail dene.error.Error.msg("no checkpoint named ${label} for this workspace"),
+    }
+    let (id, meta) = pair
+    if !assume_yes {
+        let prompt: str = "Restore checkpoint ${label} over ${workspace}? previously taken state wins; current changes are lost [y/N] "
+        let answer: Option<str> = dene.ui.prompt_line(prompt)
+        let yes: bool = match answer {
+            .Some(v) => v == "y",
+            .None => false,
+        }
+        if !yes {
+            fail dene.error.Error.msg("restore cancelled")
+        }
+    }
+    if meta.kind == "delta" {
+        let pre: std.Map<str, dene.checkpoint.manifest.ResolvedEntry> = dene.checkpoint.manifest.delta_map(root.clone(), id.clone())?
+        let report: dene.diff_engine.DiffReport = dene.checkpoint.manifest.restore_delta(meta, pre, root, workspace)?
+        return StatusInfo { report, files: pre }
+    }
+    let resolved: dene.checkpoint.manifest.ResolvedState = dene.checkpoint.manifest.resolved_for(root.clone(), key, id)?
+    let report: dene.diff_engine.DiffReport = dene.checkpoint.manifest.restore_manifest(resolved.files, resolved.dirs, root, workspace)?
+    StatusInfo { report, files: resolved.files }
+}
+
+pub fn restore_core(root: str, workspace: str, label: str, assume_yes: bool) -> dene.diff_engine.DiffReport needs { dene.Host } fails { dene.error.Error } {
+    let info: StatusInfo = restore_plan(root, workspace, label, assume_yes)?
+    info.report
+}
+
+pub fn restore_at(root: str, workspace: str, label: str, assume_yes: bool) -> () needs { dene.Host } fails { dene.error.Error } {
+    let info: StatusInfo = restore_plan(root.clone(), workspace.clone(), label, assume_yes)?
+    print_change_list_resolved(info.report, info.files, root, workspace, false)
+}
+
+pub fn resolve_label(root: str, workspace: str, label: Option<str>) -> str needs { dene.Host } fails { dene.error.Error } {
+    match label {
+        .Some(l) => l.clone(),
+        .None => {
+            let key: str = workspace_key(workspace.clone())
+            match latest_at(root, key) {
+                .Some((_, meta)) => meta.label,
+                .None => fail dene.error.Error.msg("no checkpoints for this workspace (${workspace})"),
+            }
+        },
+    }
+}
+
+pub fn run_undo(args: dene.cli.UndoArgs) -> i32 needs { dene.Host } {
+    let workspace: str = dene.runner.current_workspace()
+    let root_res: Result<str, dene.error.Error> = try {
+        .Ok(dene.checkpoint.store.ensure_store()?)
+    } catch {
+        e => .Err(e),
+    }
+    let root: str = match root_res {
+        .Ok(v) => v,
+        .Err(e) => return dene.runner.report_error("checkpoint", false, 1, dene.error.Error.text(e)),
+    }
+    let label_res: Result<str, dene.error.Error> = try {
+        .Ok(resolve_label(root.clone(), workspace.clone(), args.label.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let label: str = match label_res {
+        .Ok(v) => v,
+        .Err(e) => return dene.runner.report_error("checkpoint", false, 1, dene.error.Error.text(e)),
+    }
+    let restored: Result<(), dene.error.Error> = try {
+        .Ok(restore_at(root, workspace, label.clone(), args.yes)?)
+    } catch {
+        e => .Err(e),
+    }
+    match restored {
+        .Ok(_) => {
+            dene.ui.print_line("${dene.ui.green("✔")} dene: workspace restored from checkpoint ${label}")
+            0
+        },
+        .Err(e) => dene.runner.report_error("checkpoint", false, 1, dene.error.Error.text(e)),
+    }
+}
+
+pub fn run(args: dene.cli.CheckpointArgs) -> i32 needs { dene.Host } {
+    let workspace: str = dene.runner.current_workspace()
+    match args.command {
+        .Create { label } => {
+            let created_res: Result<Meta, dene.error.Error> = try {
+                .Ok(create_default(workspace.clone(), label.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match created_res {
+                .Ok(meta) => {
+                    dene.ui.print_line("${dene.ui.green("✔")} dene: checkpoint ${meta.label} created for ${workspace}")
+                    0
+                },
+                .Err(e) => dene.runner.report_error("checkpoint", false, 1, dene.error.Error.text(e)),
+            }
+        },
+        .Status { label } => {
+            let root_res: Result<str, dene.error.Error> = try {
+                .Ok(dene.checkpoint.store.ensure_store()?)
+            } catch {
+                e => .Err(e),
+            }
+            let root: str = match root_res {
+                .Ok(v) => v,
+                .Err(e) => return dene.runner.report_error("checkpoint", false, 1, dene.error.Error.text(e)),
+            }
+            let label_res: Result<str, dene.error.Error> = try {
+                .Ok(resolve_label(root.clone(), workspace.clone(), label.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            let resolved_label: str = match label_res {
+                .Ok(v) => v,
+                .Err(e) => return dene.runner.report_error("checkpoint", false, 1, dene.error.Error.text(e)),
+            }
+            let info_res: Result<StatusInfo, dene.error.Error> = try {
+                .Ok(status_details(root.clone(), workspace.clone(), resolved_label.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            let info: StatusInfo = match info_res {
+                .Ok(v) => v,
+                .Err(e) => return dene.runner.report_error("checkpoint", false, 1, dene.error.Error.text(e)),
+            }
+            if info.report.incomplete {
+                std.sys.Stdio.eprintln("dene: warning: some workspace entries could not be read; status may be incomplete")
+            }
+            if dene.diff_engine.DiffReport.is_empty(info.report.clone()) {
+                dene.ui.print_line("dene: no changes since checkpoint ${resolved_label}")
+            } else {
+                print_change_list_resolved(info.report, info.files, root, workspace, true)
+            }
+            0
+        },
+        .List => {
+            let root_res: Result<str, dene.error.Error> = try {
+                .Ok(dene.checkpoint.store.ensure_store()?)
+            } catch {
+                e => .Err(e),
+            }
+            let root: str = match root_res {
+                .Ok(v) => v,
+                .Err(e) => return dene.runner.report_error("checkpoint", false, 1, dene.error.Error.text(e)),
+            }
+            let metas: Vec<Meta> = list_for(root, workspace.clone())
+            if metas.len() == 0u64 {
+                dene.ui.print_line("dene: no checkpoints for ${workspace}")
+            } else {
+                for meta in metas {
+                    dene.ui.print_line("${meta.label}  created_unix=${meta.created}")
+                }
+            }
+            0
+        },
+        .Restore { label, yes } => {
+            let root_res: Result<str, dene.error.Error> = try {
+                .Ok(dene.checkpoint.store.ensure_store()?)
+            } catch {
+                e => .Err(e),
+            }
+            let root: str = match root_res {
+                .Ok(v) => v,
+                .Err(e) => return dene.runner.report_error("checkpoint", false, 1, dene.error.Error.text(e)),
+            }
+            let restored: Result<(), dene.error.Error> = try {
+                .Ok(restore_at(root, workspace.clone(), label.clone(), yes)?)
+            } catch {
+                e => .Err(e),
+            }
+            match restored {
+                .Ok(_) => {
+                    dene.ui.print_line("${dene.ui.green("✔")} dene: workspace restored from checkpoint ${label}")
+                    0
+                },
+                .Err(e) => dene.runner.report_error("checkpoint", false, 1, dene.error.Error.text(e)),
+            }
+        },
+        .Drop { label } => {
+            let root_res: Result<str, dene.error.Error> = try {
+                .Ok(dene.checkpoint.store.ensure_store()?)
+            } catch {
+                e => .Err(e),
+            }
+            let root: str = match root_res {
+                .Ok(v) => v,
+                .Err(e) => return dene.runner.report_error("checkpoint", false, 1, dene.error.Error.text(e)),
+            }
+            let dropped: Result<(), dene.error.Error> = try {
+                .Ok(drop_at(root, workspace.clone(), label.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match dropped {
+                .Ok(_) => {
+                    dene.ui.print_line("${dene.ui.green("✔")} dene: checkpoint ${label} dropped")
+                    0
+                },
+                .Err(e) => dene.runner.report_error("checkpoint", false, 1, dene.error.Error.text(e)),
+            }
+        },
+    }
+}

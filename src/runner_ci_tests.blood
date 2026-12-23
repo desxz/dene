@@ -1,0 +1,242 @@
+fn ci_unwrap_s(r: Result<str, str>) -> str {
+    match r { .Ok(v) => v.clone(), .Err(_) => { assert false; "".clone() } }
+}
+
+fn ci_result_ok(r: Result<str, str>) -> bool {
+    match r { .Ok(_) => true, .Err(_) => false }
+}
+
+fn ev_cond(e: str) -> bool {
+    let matrix: Vec<(str, str)> = [("os", "ubuntu-latest"), ("cross", "true")]
+    let env: Vec<(str, str)> = [("DEPLOY", "yes")]
+    dene.runner.ci_condition.eval_condition(e.clone(), matrix, env, "Linux")
+}
+
+test "parses_jobs_steps_env_and_block_scalars" {
+    let sample = "\nname: CI\non: [push]\nenv:\n  GLOBAL: yes\njobs:\n  build:\n    runs-on: ubuntu-latest\n    env:\n      JOBVAR: jv\n    steps:\n      - uses: actions/checkout@v4\n      - name: Test\n        run: |\n          echo one\n          echo two\n        env:\n          STEPVAR: sv\n      - run: echo single # trailing comment\n  deploy:\n    steps:\n      - run: echo deploy\n"
+    let wf = dene.runner.ci_yaml.parse_workflow(sample)
+    assert wf.env == [("GLOBAL", "yes")]
+    assert wf.jobs.len() == 2u64
+    let build = wf.jobs[0].clone()
+    assert build.name == "build"
+    assert build.env == [("JOBVAR", "jv")]
+    assert build.steps.len() == 3u64
+    assert build.steps[0].uses == .Some("actions/checkout@v4")
+    assert build.steps[1].name == .Some("Test")
+    assert build.steps[1].run == .Some("echo one\necho two")
+    assert build.steps[1].env == [("STEPVAR", "sv")]
+    assert build.steps[2].run == .Some("echo single")
+    assert wf.jobs[1].name == "deploy"
+    assert wf.jobs[1].steps[0].run == .Some("echo deploy")
+}
+
+test "step_title_truncation_is_unicode_safe" {
+    let run_text: str = "echo x"
+    for _ in 0..50u64 { run_text.push("é") }
+    run_text.push(" > out.txt")
+    let step = dene.runner.ci_yaml.Step { name: .None, run: .Some(run_text), uses: .None, env: [], working_directory: .None, shell: .None, condition: .None }
+    let title = dene.runner.ci_yaml.step_title(step)
+    let count: u64 = 0u64
+    for i in 0..title.len() {
+        if (title.byte(i) & 0xc0u8) != 0x80u8 { count += 1u64 }
+    }
+    assert count == 58u64
+    assert title.ends_with("…")
+}
+
+test "matrix_expands_with_exclude_and_include" {
+    let yaml = "\njobs:\n  build:\n    strategy:\n      matrix:\n        os: [ubuntu, macos]\n        node: [18, 20]\n        exclude:\n          - os: macos\n            node: 18\n        include:\n          - os: ubuntu\n            node: 20\n            experimental: true\n          - os: windows\n            node: 22\n    steps:\n      - run: echo $${{ matrix.os }}-$${{matrix.node}}-$${{ matrix.experimental }}\n"
+    let wf = dene.runner.ci_yaml.parse_workflow(yaml)
+    let names: Vec<str> = []
+    for j in wf.jobs.clone() { names.push(j.name.clone()) }
+    assert names == ["build (os=ubuntu, node=18)", "build (os=ubuntu, node=20, experimental=true)", "build (os=macos, node=20)", "build (os=windows, node=22)"]
+    for j in wf.jobs.clone() { assert j.id == "build" }
+    assert wf.jobs[1].steps[0].run == .Some("echo ubuntu-20-true")
+    assert wf.jobs[2].steps[0].run == .Some("echo macos-20-$${{ matrix.experimental }}")
+}
+
+test "matrix_include_extra_keys_apply_to_every_matching_combo" {
+    let yaml = "\njobs:\n  build:\n    strategy:\n      matrix:\n        os: [ubuntu, macos]\n        node: [18, 20]\n        include:\n          - node: 20\n            experimental: true\n    steps:\n      - run: echo hi\n"
+    let wf = dene.runner.ci_yaml.parse_workflow(yaml)
+    let names: Vec<str> = []
+    for j in wf.jobs.clone() { names.push(j.name.clone()) }
+    assert names == ["build (os=ubuntu, node=18)", "build (os=ubuntu, node=20, experimental=true)", "build (os=macos, node=18)", "build (os=macos, node=20, experimental=true)"]
+}
+
+test "matrix_include_without_axis_keys_applies_to_every_combo" {
+    let yaml = "\njobs:\n  build:\n    strategy:\n      matrix:\n        os: [ubuntu, macos]\n        include:\n          - experimental: true\n    steps:\n      - run: echo hi\n"
+    let wf = dene.runner.ci_yaml.parse_workflow(yaml)
+    let names: Vec<str> = []
+    for j in wf.jobs.clone() { names.push(j.name.clone()) }
+    assert names == ["build (os=ubuntu, experimental=true)", "build (os=macos, experimental=true)"]
+}
+
+test "merged_env_keeps_first_order_and_last_value" {
+    let wf: Vec<(str, str)> = [("A", "wf"), ("B", "wf")]
+    let job: Vec<(str, str)> = [("B", "job")]
+    let step: Vec<(str, str)> = [("A", "step")]
+    let merged = dene.runner.ci_yaml.merge_env([wf, job, step])
+    assert merged == [("A", "step"), ("B", "job")]
+}
+
+test "parses_defaults_and_step_working_directory_and_shell" {
+    let yaml = "\ndefaults:\n  run:\n    shell: bash\n    working-directory: root-dir\njobs:\n  build:\n    defaults:\n      run:\n        working-directory: job-dir\n    steps:\n      - run: echo a\n      - run: echo b\n        working-directory: step-dir\n        shell: sh\n"
+    let wf = dene.runner.ci_yaml.parse_workflow(yaml)
+    assert wf.shell == .Some("bash")
+    assert wf.working_directory == .Some("root-dir")
+    let job = wf.jobs[0].clone()
+    assert job.working_directory == .Some("job-dir")
+    assert job.shell == .None
+    let step = job.steps[1].clone()
+    assert step.working_directory == .Some("step-dir")
+    assert step.shell == .Some("sh")
+}
+
+test "substitute_env_handles_both_spacings" {
+    let vars: Vec<(str, str)> = [("FOO", "bar")]
+    assert dene.runner.ci_yaml.substitute_exprs("echo $${{ env.FOO }} $${{env.FOO}}", vars, "env") == "echo bar bar"
+}
+
+test "invalid_yaml_reports_parse_error" {
+    let wf = dene.runner.ci_yaml.parse_workflow("jobs:\n  b: [unclosed\n")
+    assert wf.parse_error is .Some
+    assert wf.jobs.len() == 0u64
+}
+
+fn ci_scalar_of(s: str) -> Option<str> {
+    let doc_res: Result<yaml.Doc, yaml.Error> = try { .Ok(yaml.parse(s)?) } catch { e => .Err(e) }
+    let doc: yaml.Doc = match doc_res { .Ok(v) => v, .Err(_) => return .None }
+    let root_opt: Option<yaml.NodeId> = yaml.Doc.root_id(doc.clone())
+    let root: yaml.NodeId = match root_opt { .Some(v) => v, .None => return .None }
+    dene.runner.ci_yaml.scalar_node(doc, root)
+}
+
+test "scalar_covers_all_value_kinds" {
+    assert ci_scalar_of("null") == .None
+    assert ci_scalar_of("true") == .Some("true")
+    assert ci_scalar_of("42") == .Some("42")
+    assert ci_scalar_of("{}") == .None
+    assert ci_scalar_of("[]") == .None
+}
+
+test "env_of_non_map_is_empty" {
+    let wf = dene.runner.ci_yaml.parse_workflow("env: not-a-map\njobs:\n  b:\n    steps:\n      - run: echo hi\n")
+    assert wf.env.len() == 0u64
+    assert wf.jobs.len() == 1u64
+}
+
+test "matrix_scalar_axis_and_include_only_matrix" {
+    let yaml = "\njobs:\n  one:\n    strategy:\n      matrix:\n        os: ubuntu\n    steps:\n      - run: echo single\n  two:\n    strategy:\n      matrix:\n        include:\n          - os: ubuntu\n          - os: macos\n    steps:\n      - run: echo incl\n  three:\n    strategy:\n      matrix:\n        include:\n          - {}\n    steps:\n      - run: echo empty\n"
+    let wf = dene.runner.ci_yaml.parse_workflow(yaml)
+    let names: Vec<str> = []
+    for j in wf.jobs.clone() { names.push(j.name.clone()) }
+    assert names == ["one (os=ubuntu)", "two (os=ubuntu)", "two (os=macos)", "three"]
+    assert wf.jobs[3].id == "three"
+}
+
+test "matrix_include_overwrites_earlier_extra_value" {
+    let yaml = "\njobs:\n  build:\n    strategy:\n      matrix:\n        node: [20]\n        include:\n          - node: 20\n            experimental: true\n          - node: 20\n            experimental: false\n    steps:\n      - run: echo $${{ matrix.experimental }}\n"
+    let wf = dene.runner.ci_yaml.parse_workflow(yaml)
+    assert wf.jobs.len() == 1u64
+    assert wf.jobs[0].steps[0].run == .Some("echo false")
+}
+
+test "parse_edge_shapes" {
+    let wf = dene.runner.ci_yaml.parse_workflow("- just\n- a\n")
+    assert wf.jobs.len() == 0u64 && wf.parse_error is .None
+    let wf = dene.runner.ci_yaml.parse_workflow("name: nothing\n")
+    assert wf.jobs.len() == 0u64
+    let wf = dene.runner.ci_yaml.parse_workflow("jobs:\n  broken: 42\n  ok:\n    steps:\n      - run: echo hi\n")
+    assert wf.jobs.len() == 1u64
+    assert wf.jobs[0].id == "ok"
+}
+
+test "shell_program_mapping" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-shell-prog")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let _ = p
+        assert dene.runner.ci_yaml.shell_program(.None) == dene.runner.default_shell()
+        assert dene.runner.ci_yaml.shell_program(.Some("sh")) == dene.runner.default_shell()
+        assert dene.runner.ci_yaml.shell_program(.Some("bash")) == "/bin/bash"
+        assert dene.runner.ci_yaml.shell_program(.Some("pwsh")) == dene.runner.default_shell()
+        assert dene.runner.ci_yaml.shell_program(.Some("/nonexistent-shell-xyz")) == dene.runner.default_shell()
+    }
+}
+
+test "step_title_uses_fallback_and_empty_matrix_single_job" {
+    let uses_step = dene.runner.ci_yaml.Step { name: .None, run: .None, uses: .Some("actions/checkout@v4"), env: [], working_directory: .None, shell: .None, condition: .None }
+    assert dene.runner.ci_yaml.step_title(uses_step) == "actions/checkout@v4"
+    let bare = dene.runner.ci_yaml.Step.empty()
+    assert dene.runner.ci_yaml.step_title(bare) == ""
+    let wf = dene.runner.ci_yaml.parse_workflow("jobs:\n  b:\n    strategy:\n      matrix:\n        os: []\n    steps:\n      - run: echo hi\n")
+    assert wf.jobs.len() == 1u64
+    assert wf.jobs[0].name == "b"
+    let wf = dene.runner.ci_yaml.parse_workflow("jobs:\n  b:\n    runs-on: ubuntu-latest\n")
+    assert wf.jobs.len() == 1u64
+    assert wf.jobs[0].steps.len() == 0u64
+}
+
+test "confined_cwd_rejects_escapes" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ci-confined")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.mkdir(p.clone(), "ws/sub")?
+        let ws = dene.paths.join(p.dir.clone(), "ws")
+        let canon_ws = dene.backend.canonicalize_or_self(ws.clone())
+        assert ci_unwrap_s(dene.runner.ci_yaml.confined_cwd(ws.clone(), .None)) == canon_ws
+        assert (ci_unwrap_s(dene.runner.ci_yaml.confined_cwd(ws.clone(), .Some("sub")))).ends_with("sub")
+        assert ci_result_ok(dene.runner.ci_yaml.confined_cwd(ws.clone(), .Some("../outside"))) == false
+        assert ci_result_ok(dene.runner.ci_yaml.confined_cwd(ws.clone(), .Some("sub/../../outside"))) == false
+        assert ci_result_ok(dene.runner.ci_yaml.confined_cwd(ws.clone(), .Some("/etc"))) == false
+        let inside_abs = dene.paths.join(canon_ws.clone(), "sub")
+        assert ci_unwrap_s(dene.runner.ci_yaml.confined_cwd(ws.clone(), .Some(inside_abs.clone()))) == inside_abs
+        assert ci_result_ok(dene.runner.ci_yaml.confined_cwd(ws.clone(), .Some("not-created-yet")))
+        let missing = dene.paths.join(p.dir.clone(), "nope")
+        assert ci_unwrap_s(dene.runner.ci_yaml.confined_cwd(missing.clone(), .None)) == dene.backend.normalize_lexically(missing)
+    }
+}
+
+test "eval_condition_matrix_and_runner" {
+    assert ev_cond("$${{ matrix.cross }}")
+    assert !ev_cond("matrix.missing")
+    assert ev_cond("matrix.os == 'ubuntu-latest'")
+    assert !ev_cond("matrix.os == 'macos-latest'")
+    assert ev_cond("matrix.os != 'macos-latest'")
+    assert ev_cond("runner.os == 'Linux'")
+    assert !ev_cond("runner.os == 'macOS'")
+    assert ev_cond("env.DEPLOY == 'yes'")
+    assert ev_cond("always()")
+    assert ev_cond("success()")
+    assert !ev_cond("failure()")
+    assert !ev_cond("false")
+    assert ev_cond("true")
+    assert ev_cond("!false")
+    assert !ev_cond("!true")
+    assert ev_cond("matrix.cross && runner.os == 'Linux'")
+    assert !ev_cond("matrix.cross && runner.os == 'macOS'")
+    assert ev_cond("runner.os == 'macOS' || matrix.cross")
+    assert !ev_cond("runner.os == 'macOS' || matrix.missing")
+    assert ev_cond("startsWith(github.ref, 'refs/tags/')")
+    assert ev_cond("matrix.cross == true")
+    assert !ev_cond("matrix.missing == 'x'")
+    assert !ev_cond("matrix.missing == false")
+}
+
+test "runner_os_mapping_from_matrix" {
+    assert dene.runner.ci_yaml.runner_os_for_matrix([("os", "macos-latest")]) == .Some("macOS")
+    assert dene.runner.ci_yaml.runner_os_for_matrix([("os", "ubuntu-24.04")]) == .Some("Linux")
+    assert dene.runner.ci_yaml.runner_os_for_matrix([("os", "windows-2022")]) == .Some("Windows")
+    assert dene.runner.ci_yaml.runner_os_for_matrix([("os", "plan9")]) == .None
+    assert dene.runner.ci_yaml.runner_os_for_matrix([]) == .None
+}
+
+test "parses_flow_map_env" {
+    let wf = dene.runner.ci_yaml.parse_workflow("env: {A: 1, B: two}\njobs:\n  j:\n    steps:\n      - run: echo hi\n")
+    assert wf.env == [("A", "1"), ("B", "two")]
+    assert wf.jobs[0].steps[0].run == .Some("echo hi")
+}

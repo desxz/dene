@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Deterministic dene run demo: failure rolls back, success applies.
-# Binary: $DENE_BIN, else <repo>/target/release/dene
-# (build with `cargo build --release` first).
+# Binary: $DENE_BIN, else <repo>/.build/dene
+# (build with `blood build --release -o .build/dene` first).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-DENE="${DENE_BIN:-$REPO_ROOT/target/release/dene}"
+DENE="${DENE_BIN:-$REPO_ROOT/.build/dene}"
 if [ ! -x "$DENE" ]; then
-  echo "dene binary not found at $DENE (build: cargo build --release, or set DENE_BIN)" >&2
+  echo "dene binary not found at $DENE (build: blood build --release -o .build/dene, or set DENE_BIN)" >&2
   exit 2
 fi
 

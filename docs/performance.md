@@ -1,7 +1,9 @@
 # Performance
 
 Numbers come from `scripts/bench.sh` on an Apple-silicon Mac (APFS,
-macOS 26), against `target/release/dene`. The tree has 10,000 files
+macOS 26), against `.build/dene`. **The table below records the pre-migration Rust
+baseline; current Blood medians and the side-by-side comparison are in
+[`benchmark.md`](benchmark.md).** The tree has 10,000 files
 in 100 directories with **unique contents** (a sha256 digest repeated
 three times), so content-addressed capture cannot dedupe anything.
 Each scenario is the median of repeated runs after warm-up; the disk
@@ -10,7 +12,7 @@ after `os.sync()`. Ambient `DENE_*` hook variables are stripped so
 the normal CLI path is measured.
 
 ```bash
-cargo build --release --locked
+blood build --release -o .build/dene
 scripts/bench.sh          # table below
 scripts/bench.sh --check  # fail on a regression past the ceilings
 ```

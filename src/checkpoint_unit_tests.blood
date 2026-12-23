@@ -1,0 +1,2673 @@
+fn ckp_err_text<T>(r: Result<T, dene.error.Error>) -> str {
+    match r {
+        .Err(e) => dene.error.Error.text(e),
+        .Ok(_) => "unexpected-ok",
+    }
+}
+
+fn ckp_pair(pair: Option<(str, dene.checkpoint.Meta)>) -> (str, dene.checkpoint.Meta) {
+    match pair {
+        .Some(v) => (v.0.clone(), v.1.clone()),
+        .None => (
+            "missing",
+            dene.checkpoint.Meta {
+                label: "", workspace: "", created: 0u64,
+                origin: "", kind: "", added: [], added_dirs: [], deleted_dirs: [],
+            },
+        ),
+    }
+}
+
+fn ckp_meta(label: str, ws: str, created: u64, origin: str, kind: str) -> dene.checkpoint.Meta {
+    dene.checkpoint.Meta {
+        label: label.clone(), workspace: ws.clone(), created,
+        origin: origin.clone(), kind: kind.clone(), added: [], added_dirs: [], deleted_dirs: [],
+    }
+}
+
+fn ckp_craft(root: str, ws: str, id: str, label: str, created: u64, origin: str) -> () needs { dene.Host } fails { dene.error.Error } {
+    dene.fs.make_dir_all(dene.paths.join(root.clone(), id.clone()))?
+    let kind: str = if origin == "run" { "delta" } else { "full" }
+    let meta: dene.checkpoint.Meta = ckp_meta(label, dene.checkpoint.workspace_key(ws), created, origin, kind)
+    dene.fs.write_str(dene.paths.join(root.clone(), "${id}.json"), dene.checkpoint.encode_meta_json(meta))?
+    dene.checkpoint.manifest.write_manifest(root, id, dene.checkpoint.manifest.Manifest.empty())?
+}
+
+fn ckp_manifest_entry(path: str, kind: str, hash: str, len: u64, mode: u32, target: str) -> dene.checkpoint.manifest.ManifestEntry {
+    dene.checkpoint.manifest.ManifestEntry {
+        path: path.clone(), kind: kind.clone(), hash: hash.clone(), len,
+        mtime_set: false, mtime_secs: 0u64, mtime_nanos: 0u32, mode: mode,
+        target: target.clone(), ctime_set: false, ctime_secs: 0u64, ctime_nanos: 0u32,
+        ino: 0u64, dev: 0u64, pack: 0u64, offset: 0u64,
+    }
+}
+
+fn ckp_wire_entry(path: str, hash: str, pack: u64, offset: u64) -> dene.checkpoint.manifest.ManifestEntry {
+    dene.checkpoint.manifest.ManifestEntry {
+        path: path.clone(), kind: "l", hash: hash.clone(), len: 7u64,
+        mtime_set: true, mtime_secs: 123u64, mtime_nanos: 456u32, mode: 0o644u32,
+        target: "tgt", ctime_set: false, ctime_secs: 0u64, ctime_nanos: 0u32,
+        ino: 0xffff_ffff_ffff_ffffu64, dev: 9u64, pack, offset,
+    }
+}
+
+fn ckp_mk_entry(path: str, len: u64, pack: u64, offset: u64) -> dene.checkpoint.manifest.ManifestEntry {
+    let e: dene.checkpoint.manifest.ManifestEntry = dene.checkpoint.manifest.entry_to_manifest(
+        path.clone(), .Symlink { target: path.clone() }, "",
+    )
+    e.len = len
+    e.pack = pack
+    e.offset = offset
+    e
+}
+
+fn ckp_manifest_with_blob(path: str, hash: str) -> dene.checkpoint.manifest.Manifest {
+    dene.checkpoint.manifest.Manifest {
+        upserts: [ckp_manifest_entry(path, "f", hash, 2_000_000u64, 0o644u32, "")],
+        deletes: [], dir_upserts: [], dir_deletes: [],
+    }
+}
+
+fn ckp_entry_of(m: std.Map<str, dene.checkpoint.manifest.ResolvedEntry>, rel: str) -> dene.checkpoint.manifest.ResolvedEntry {
+    match m.lookup_str(rel) {
+        .Some(v) => v,
+        .None => dene.checkpoint.manifest.ResolvedEntry {
+            entry: .Fifo { mode: 0u32 }, hash: "", pack: 0u64, offset: 0u64,
+        },
+    }
+}
+
+fn ckp_read(path: str) -> str needs { std.sys.Fs } {
+    dene.test_support.read_path(path) ?? ""
+}
+
+fn ckp_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    match dene.test_support.read_path_bytes(path) {
+        .Some(v) => v,
+        .None => [],
+    }
+}
+
+fn ckp_list_names(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let res: Result<Vec<std.sys.DirEntry>, dene.error.Error> = try {
+        .Ok(dene.fs.list(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(entries) => { for e in entries { out.push(e.name.clone()) } },
+        .Err(_) => (),
+    }
+    out
+}
+
+fn ckp_repeat(s: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+fn ckp_pad2(i: u64) -> str {
+    if i < 10u64 { "0${i}" } else { "${i}" }
+}
+
+fn ckp_pad3(i: u64) -> str {
+    if i < 10u64 { "00${i}" } else if i < 100u64 { "0${i}" } else { "${i}" }
+}
+
+fn ckp_bytes_repeat(b: u8, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n { out.push(b) }
+    out
+}
+
+fn ckp_zeros(n: u64) -> Vec<u8> {
+    ckp_bytes_repeat(0u8, n)
+}
+
+fn ckp_truncate_vec(bytes: Vec<u8>, keep: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(keep)
+    for i in 0..keep { out.push(bytes[i]) }
+    out
+}
+
+fn ckp_concat_bytes(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(a.len() + b.len())
+    for x in a { out.push(x) }
+    for x in b { out.push(x) }
+    out
+}
+
+fn ckp_starts_with(bytes: Vec<u8>, prefix: [u8]) -> bool {
+    if bytes.len() < prefix.len() { return false }
+    std.bytes.eq(bytes[0..prefix.len()], prefix)
+}
+
+fn ckp_is_u64(s: str) -> bool {
+    try {
+        let _v: u64 = std.num.parse_u64(s)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+        std.Overflow { .. } => false,
+    }
+}
+
+fn ckp_env_set(base: Vec<(str, str)>, key: str, value: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let replaced: bool = false
+    for pair in base {
+        let (k, v) = pair
+        if k == key {
+            out.push((k.clone(), value.clone()))
+            replaced = true
+        } else {
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    if !replaced { out.push((key.clone(), value.clone())) }
+    out
+}
+
+fn ckp_hex64(v: u64) -> str {
+    let hex: str = "0123456789abcdef"
+    let out: str = ""
+    let shift: i64 = 60i64
+    while shift >= 0i64 {
+        let idx: u64 = (v >> shift.to_u64()) & 15u64
+        out.push(hex[idx..idx + 1u64])
+        shift -= 4i64
+    }
+    out
+}
+
+fn ckp_xorshift(x: u32) -> u32 {
+    let a: u64 = x.to_u64()
+    let b: u64 = (a ^ ((a << 13u64) & 0xffff_ffffu64)) & 0xffff_ffffu64
+    let c: u64 = (b ^ (b >> 17u64)) & 0xffff_ffffu64
+    let d: u64 = (c ^ ((c << 5u64) & 0xffff_ffffu64)) & 0xffff_ffffu64
+    d.to_u32()
+}
+
+fn ckp_touch_link_mtime(path: str) -> () needs { std.sys.Process } fails { dene.error.Error } {
+    let cmd: std.sys.Command = std.sys.command("touch")
+    std.sys.arg(mut cmd, "-h")
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, "202001010000")
+    std.sys.arg(mut cmd, path)
+    let ok: bool = try {
+        let _out = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+    if !ok {
+        fail dene.error.Error.msg("touch -h failed")
+    }
+    ()
+}
+
+fn ckp_push_var_u64(mut out: Vec<u8>, v: u64) {
+    let cur: u64 = v
+    loop {
+        let b: u8 = (cur & 0x7fu64).to_u8()
+        cur = cur >> 7u32
+        if cur == 0u64 {
+            out.push(b)
+            break
+        }
+        out.push(b | 0x80u8)
+    }
+}
+
+fn ckp_push_wire_entry(mut out: Vec<u8>, prefix_len: u64, suffix: str, pack_index: u64) {
+    ckp_push_var_u64(mut out, prefix_len)
+    ckp_push_var_u64(mut out, suffix.len())
+    for i in 0..suffix.len() { out.push(suffix.byte(i)) }
+    out.push(0u8)
+    ckp_push_var_u64(mut out, 0u64)
+    ckp_push_var_u64(mut out, 0u64)
+    ckp_push_var_u64(mut out, 0u64)
+    ckp_push_var_u64(mut out, 0u64)
+    ckp_push_var_u64(mut out, 0u64)
+    ckp_push_var_u64(mut out, 0u64)
+    ckp_push_var_u64(mut out, 0u64)
+    ckp_push_var_u64(mut out, 0u64)
+    ckp_push_var_u64(mut out, pack_index)
+    ckp_push_var_u64(mut out, 0u64)
+}
+
+test "metas_roundtrip_and_filter_by_workspace" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-metas")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f.txt"), "x")?
+        let meta = dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        assert meta.label == "base"
+        let dup_res: Result<dene.checkpoint.Meta, dene.error.Error> = try {
+            .Ok(dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?)
+        } catch {
+            e => .Err(e),
+        }
+        assert dup_res.is_err()
+        assert dene.checkpoint.list_for(root.clone(), ws.clone()).len() == 1u64
+        assert dene.checkpoint.list_for(root.clone(), dene.paths.join(root.clone(), "elsewhere")).len() == 0u64
+        let other = dene.paths.join(root.clone(), "other")
+        dene.test_support.mkdir_path(other.clone())?
+        dene.test_support.write_path(dene.paths.join(other.clone(), "g.txt"), "y")?
+        let other_res: Result<dene.checkpoint.Meta, dene.error.Error> = try {
+            .Ok(dene.checkpoint.manifest.create_at(root.clone(), other.clone(), "base", "")?)
+        } catch {
+            e => .Err(e),
+        }
+        assert other_res.is_ok()
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f.txt"), "changed")?
+        dene.checkpoint.restore_at(root.clone(), ws.clone(), "base", true)?
+        assert ckp_read(dene.paths.join(ws.clone(), "f.txt")) == "x"
+        assert dene.checkpoint.read_metas(dene.paths.join(root.clone(), "missing-store")).len() == 0u64
+        dene.checkpoint.drop_at(root.clone(), ws.clone(), "base")?
+        assert dene.checkpoint.list_for(root.clone(), ws.clone()).len() == 0u64
+        let drop_res: Result<(), dene.error.Error> = try {
+            .Ok(dene.checkpoint.drop_at(root.clone(), ws.clone(), "base")?)
+        } catch {
+            e => .Err(e),
+        }
+        assert drop_res.is_err()
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "latest_prune_and_status_ordering" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-latest")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        assert dene.checkpoint.now_nanos() > 0u64
+        assert dene.checkpoint.id_nanos("dene-42-123456789-0") == 123456789u64
+        assert dene.checkpoint.id_nanos("junk") == 0u64
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-100-0", "turn-s-100", 1000u64, "turn")?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-300-0", "turn-s-300", 1000u64, "turn")?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-200-0", "turn-s-200", 1000u64, "turn")?
+        ckp_craft(root.clone(), ws.clone(), "dene-2-50-0", "session-s", 900u64, "")?
+        ckp_craft(root.clone(), ws.clone(), "dene-3-9999-0", "mine", 100u64, "")?
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        let pair = ckp_pair(dene.checkpoint.latest_at(root.clone(), key.clone()))
+        let (id, meta) = pair
+        assert id == "dene-1-300-0"
+        assert meta.label == "turn-s-300"
+        assert dene.checkpoint.latest_at(root.clone(), "no-such-workspace").is_none()
+        dene.checkpoint.retention.prune_labeled_at(root.clone(), key.clone(), "turn-s-", 2u64, "turn")
+        let labels: Vec<str> = []
+        for pair2 in dene.checkpoint.read_metas(root.clone()) {
+            labels.push(pair2.1.label.clone())
+        }
+        assert labels.contains("turn-s-300")
+        assert labels.contains("turn-s-200")
+        assert !labels.contains("turn-s-100")
+        assert labels.contains("session-s")
+        assert labels.contains("mine")
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "status_direction_created_after_is_added" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-status")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "keep.txt"), "v1")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "gone.txt"), "bye")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "keep.txt"), "v2")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "new.txt"), "hi")?
+        dene.fs.remove(dene.paths.join(ws.clone(), "gone.txt"))?
+        let report = dene.checkpoint.status_at(root.clone(), ws.clone(), "base")?
+        assert report.added == ["new.txt"]
+        assert report.deleted == ["gone.txt"]
+        assert report.modified == ["keep.txt"]
+        let nope_res: Result<dene.diff_engine.DiffReport, dene.error.Error> = try {
+            .Ok(dene.checkpoint.status_at(root.clone(), ws.clone(), "nope")?)
+        } catch {
+            e => .Err(e),
+        }
+        assert nope_res.is_err()
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "prune_never_touches_manual_or_cross_session_turn_labels" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-scope")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-10-0", "turn-s1-keep", 10u64, "")?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-20-0", "turn-s1-abc", 20u64, "turn")?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-30-0", "turn-s1-b-30", 30u64, "turn")?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-40-0", "turn-s1-40", 40u64, "turn")?
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        dene.checkpoint.retention.prune_labeled_at(root.clone(), key, "turn-s1-", 0u64, "turn")
+        let labels: Vec<str> = []
+        for pair in dene.checkpoint.read_metas(root.clone()) { labels.push(pair.1.label.clone()) }
+        assert labels.contains("turn-s1-keep")
+        assert labels.contains("turn-s1-abc")
+        assert labels.contains("turn-s1-b-30")
+        assert !labels.contains("turn-s1-40")
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "find_meta_picks_newest_duplicate_and_reads_old_sidecars" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-dup")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-100-0", "base", 1000u64, "")?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-300-0", "base", 1000u64, "")?
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        let pair = ckp_pair(dene.checkpoint.find_meta(root.clone(), key.clone(), "base"))
+        assert pair.0 == "dene-1-300-0"
+        dene.test_support.mkdir_path(dene.paths.join(root.clone(), "dene-5-1-0"))?
+        let obj = dene.json.object_new()
+        obj = dene.json.set(obj.clone(), "label", .Str { value: "old" })
+        obj = dene.json.set(obj.clone(), "workspace", .Str { value: key.clone() })
+        obj = dene.json.set(obj.clone(), "created", std.json.Value.from_u64(1u64))
+        dene.test_support.write_path(dene.paths.join(root.clone(), "dene-5-1-0.json"), dene.json.encode(obj))?
+        let metas = dene.checkpoint.read_metas(root.clone())
+        let has_old: bool = false
+        for pair2 in metas { if pair2.1.label == "old" { has_old = true } }
+        assert !has_old
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "prune_caps_run_checkpoints_at_newest" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-runprune")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        for i in 1..=25u64 {
+            ckp_craft(root, ws, "dene-1-${i}-0".clone(), "run-${i}".clone(), i, "")?
+        }
+        ckp_craft(root.clone(), ws.clone(), "dene-1-999-0", "mine", 1u64, "")?
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        dene.checkpoint.retention.prune_labeled_at(root.clone(), key, "run-", 20u64, "")
+        let labels: Vec<str> = []
+        for pair in dene.checkpoint.read_metas(root.clone()) { labels.push(pair.1.label.clone()) }
+        assert labels.len() == 21u64
+        assert labels.contains("run-25")
+        assert labels.contains("run-6")
+        assert !labels.contains("run-5")
+        assert labels.contains("mine")
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "find_meta_tie_breaks_on_id_counter" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-tie")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-100-0", "base", 1000u64, "")?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-100-7", "base", 1000u64, "")?
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        let pair = ckp_pair(dene.checkpoint.latest_at(root.clone(), key))
+        assert pair.0 == "dene-1-100-7"
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "read_metas_skips_malformed_ids" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-badid")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-100-0", "good", 1000u64, "")?
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        for name in ["..json", "junk.json", "dene-x-y-z.json"] {
+            let obj = dene.json.object_new()
+            obj = dene.json.set(obj.clone(), "label", .Str { value: "planted" })
+            obj = dene.json.set(obj.clone(), "workspace", .Str { value: key.clone() })
+            obj = dene.json.set(obj.clone(), "created", std.json.Value.from_u64(1u64))
+            dene.test_support.write_path(dene.paths.join(root, name), dene.json.encode(obj))?
+        }
+        let labels: Vec<str> = []
+        for pair in dene.checkpoint.read_metas(root.clone()) { labels.push(pair.1.label.clone()) }
+        assert labels == ["good"]
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "prune_sweeps_stale_orphans_only" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-orphan1")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-100-0", "turn-s-100", 1000u64, "turn")?
+        let stale = dene.paths.join(root.clone(), "dene-7-111-0")
+        dene.test_support.mkdir_path(stale.clone())?
+        let old: i64 = std.sys.Clock.wall().ns - 7_200_000_000_000i64
+        dene.test_support.set_mtime(stale.clone(), old)
+        let fresh = dene.paths.join(root.clone(), "dene-7-222-0")
+        dene.test_support.mkdir_path(fresh.clone())?
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        dene.checkpoint.retention.prune_labeled_at(root.clone(), key.clone(), "turn-s-", 20u64, "turn")
+        dene.checkpoint.retention.prune_labeled_at(dene.paths.join(root.clone(), "missing-store"), key, "turn-", 20u64, "turn")
+        assert !dene.test_support.path_exists(stale)
+        assert dene.test_support.path_exists(fresh)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "delta_capture_restore_and_status" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-delta")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "mod.txt"), "v1")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "del.txt"), "gone-soon")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "keep.txt"), "stable")?
+        dene.test_support.mkdir_path(dene.paths.join(ws.clone(), "gone-dir"))?
+        let report: dene.diff_engine.DiffReport = dene.diff_engine.DiffReport {
+            incomplete: false,
+            added: ["new.txt"],
+            modified: ["mod.txt"],
+            deleted: ["del.txt"],
+            added_dirs: ["newdir"],
+            deleted_dirs: ["gone-dir"],
+        }
+        let meta = dene.checkpoint.retention.create_run_delta_at(root.clone(), ws.clone(), report, "run-42", "dene-9-42-0")?
+        assert meta.origin == "run"
+        assert meta.added == ["new.txt"]
+        assert meta.deleted_dirs == ["gone-dir"]
+        let pre = dene.checkpoint.manifest.delta_map(root.clone(), "dene-9-42-0")?
+        assert ckp_read(dene.checkpoint.store.blob_path(root.clone(), ckp_entry_of(pre.clone(), "mod.txt").hash)) == "v1"
+        assert ckp_read(dene.checkpoint.store.blob_path(root.clone(), ckp_entry_of(pre.clone(), "del.txt").hash)) == "gone-soon"
+        assert pre.lookup_str("keep.txt").is_none()
+        assert pre.lookup_str("new.txt").is_none()
+        let clean = dene.checkpoint.status_at(root.clone(), ws.clone(), "run-42")?
+        assert dene.diff_engine.DiffReport.is_empty(clean)
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "mod.txt"), "v2")?
+        dene.fs.remove(dene.paths.join(ws.clone(), "del.txt"))?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "new.txt"), "created")?
+        dene.test_support.mkdir_path(dene.paths.join(ws.clone(), "newdir"))?
+        dene.fs.remove_dir(dene.paths.join(ws.clone(), "gone-dir"))?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "keep.txt"), "user edit after")?
+        let status = dene.checkpoint.status_at(root.clone(), ws.clone(), "run-42")?
+        assert status.added == ["new.txt"]
+        assert status.modified == ["mod.txt"]
+        assert status.deleted == ["del.txt"]
+        assert status.added_dirs == ["newdir"]
+        assert status.deleted_dirs == ["gone-dir"]
+        let nope_res: Result<dene.diff_engine.DiffReport, dene.error.Error> = try {
+            .Ok(dene.checkpoint.status_at(root.clone(), ws.clone(), "nope")?)
+        } catch {
+            e => .Err(e),
+        }
+        assert nope_res.is_err()
+        dene.fs.remove(dene.paths.join(ws.clone(), "new.txt"))?
+        let back = dene.checkpoint.restore_core(root.clone(), ws.clone(), "run-42", true)?
+        assert back.added == ["del.txt"]
+        assert back.deleted.len() == 0u64
+        assert ckp_read(dene.paths.join(ws.clone(), "mod.txt")) == "v1"
+        assert ckp_read(dene.paths.join(ws.clone(), "del.txt")) == "gone-soon"
+        assert !dene.test_support.path_exists(dene.paths.join(ws.clone(), "new.txt"))
+        assert !dene.test_support.path_exists(dene.paths.join(ws.clone(), "newdir"))
+        assert dene.test_support.path_exists(dene.paths.join(ws.clone(), "gone-dir"))
+        assert ckp_read(dene.paths.join(ws.clone(), "keep.txt")) == "user edit after"
+        let _: bool = try { dene.sys.mkfifo(dene.paths.join(ws.clone(), "pipe"), 0o644u32)?; true } catch {
+            dene.error.Error.Io { .. } => false,
+            dene.error.Error.Msg { .. } => false,
+        }
+        let st = dene.checkpoint.status_at(root.clone(), ws.clone(), "run-42")?
+        assert st.added.len() == 0u64 && st.deleted.len() == 0u64
+        dene.fs.remove(dene.paths.join(ws.clone(), "pipe"))?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "new.txt"), "again")?
+        dene.checkpoint.restore_core(root.clone(), ws.clone(), "run-42", true)?
+        assert !dene.test_support.path_exists(dene.paths.join(ws.clone(), "new.txt"))
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "delta_capture_failure_cleans_up" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-deltaerr")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        let report: dene.diff_engine.DiffReport = dene.diff_engine.DiffReport {
+            incomplete: false, modified: ["ghost.txt"], added: [], deleted: [], added_dirs: [], deleted_dirs: [],
+        }
+        let fail_res: Result<dene.checkpoint.Meta, dene.error.Error> = try {
+            .Ok(dene.checkpoint.retention.create_run_delta_at(root.clone(), ws.clone(), report, "run-1", "dene-9-1-0")?)
+        } catch {
+            e => .Err(e),
+        }
+        assert fail_res.is_err()
+        assert !dene.test_support.path_exists(dene.paths.join(root.clone(), "dene-9-1-0.json"))
+        assert !dene.test_support.path_exists(dene.checkpoint.manifest.manifest_path(root.clone(), "dene-9-1-0"))
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "real.txt"), "x")?
+        let report2: dene.diff_engine.DiffReport = dene.diff_engine.DiffReport {
+            incomplete: false, modified: ["real.txt"], added: [], deleted: [], added_dirs: [], deleted_dirs: [],
+        }
+        dene.checkpoint.retention.create_run_delta_at(root.clone(), ws.clone(), report2.clone(), "run-1", "dene-9-2-0")?
+        let dup_res: Result<dene.checkpoint.Meta, dene.error.Error> = try {
+            .Ok(dene.checkpoint.retention.create_run_delta_at(root.clone(), ws.clone(), report2.clone(), "run-1", "dene-9-3-0")?)
+        } catch {
+            e => .Err(e),
+        }
+        assert dup_res.is_err()
+        dene.test_support.mkdir_path(dene.paths.join(root.clone(), "dene-9-4-0.json"))?
+        let blocked_res: Result<dene.checkpoint.Meta, dene.error.Error> = try {
+            .Ok(dene.checkpoint.retention.create_run_delta_at(root.clone(), ws.clone(), report2, "run-4", "dene-9-4-0")?)
+        } catch {
+            e => .Err(e),
+        }
+        assert blocked_res.is_err()
+        assert dene.checkpoint.find_meta(root.clone(), dene.checkpoint.workspace_key(ws.clone()), "run-4").is_none()
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "delta_symlink_lifecycle" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-symlink")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "mod.txt"), "v1")?
+        dene.fs.symlink("mod.txt", dene.paths.join(ws.clone(), "link.txt"))?
+        let report: dene.diff_engine.DiffReport = dene.diff_engine.DiffReport {
+            incomplete: false, modified: ["link.txt"], added: [], deleted: [], added_dirs: [], deleted_dirs: [],
+        }
+        dene.checkpoint.retention.create_run_delta_at(root.clone(), ws.clone(), report, "run-7", "dene-9-7-0")?
+        let pre = dene.checkpoint.manifest.delta_map(root.clone(), "dene-9-7-0")?
+        let retained = ckp_entry_of(pre, "link.txt")
+        let is_ok: bool = match retained.entry {
+            .Symlink { target } => target == "mod.txt",
+            _ => false,
+        }
+        assert is_ok
+        assert dene.diff_engine.DiffReport.is_empty(dene.checkpoint.status_at(root.clone(), ws.clone(), "run-7")?)
+        dene.fs.remove(dene.paths.join(ws.clone(), "link.txt"))?
+        dene.fs.symlink("del.txt", dene.paths.join(ws.clone(), "link.txt"))?
+        let st = dene.checkpoint.status_at(root.clone(), ws.clone(), "run-7")?
+        assert st.modified == ["link.txt"]
+        dene.fs.remove(dene.paths.join(ws.clone(), "link.txt"))?
+        let st2 = dene.checkpoint.status_at(root.clone(), ws.clone(), "run-7")?
+        assert st2.deleted == ["link.txt"]
+        dene.checkpoint.restore_at(root.clone(), ws.clone(), "run-7", true)?
+        assert dene.fs.read_link(dene.paths.join(ws.clone(), "link.txt"))? == "mod.txt"
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "delta_status_broken_symlink_counts_modified" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-broken")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "mod.txt"), "v1")?
+        let report: dene.diff_engine.DiffReport = dene.diff_engine.DiffReport {
+            incomplete: false, modified: ["mod.txt"], added: [], deleted: [], added_dirs: [], deleted_dirs: [],
+        }
+        dene.checkpoint.retention.create_run_delta_at(root.clone(), ws.clone(), report, "run-8", "dene-9-8-0")?
+        dene.fs.remove(dene.paths.join(ws.clone(), "mod.txt"))?
+        dene.fs.symlink("nowhere", dene.paths.join(ws.clone(), "mod.txt"))?
+        let st = dene.checkpoint.status_at(root.clone(), ws.clone(), "run-8")?
+        assert st.modified == ["mod.txt"]
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "restore_delta_error_paths" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-restoreerr")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(dene.paths.join(ws.clone(), "sub"))?
+        dene.test_support.write_path(dene.paths.join(dene.paths.join(ws.clone(), "sub"), "f.txt"), "v1")?
+        let report: dene.diff_engine.DiffReport = dene.diff_engine.DiffReport {
+            incomplete: false, modified: ["sub/f.txt"], added: [], deleted: [], added_dirs: [], deleted_dirs: [],
+        }
+        dene.checkpoint.retention.create_run_delta_at(root.clone(), ws.clone(), report, "run-9", "dene-9-9-0")?
+        dene.fs.remove_tree(dene.paths.join(ws.clone(), "sub"))?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "sub"), "blocker")?
+        let restore_res: Result<dene.diff_engine.DiffReport, dene.error.Error> = try {
+            .Ok(dene.checkpoint.restore_core(root.clone(), ws.clone(), "run-9", true)?)
+        } catch {
+            e => .Err(e),
+        }
+        let err = ckp_err_text(restore_res)
+        assert err.contains("cannot restore")
+        dene.fs.remove(dene.paths.join(ws.clone(), "sub"))?
+        dene.test_support.mkdir_path(dene.paths.join(dene.paths.join(ws.clone(), "sub"), "f.txt"))?
+        dene.checkpoint.restore_core(root.clone(), ws.clone(), "run-9", true)?
+        assert ckp_read(dene.paths.join(dene.paths.join(ws.clone(), "sub"), "f.txt")) == "v1"
+        let report2: dene.diff_engine.DiffReport = dene.diff_engine.DiffReport {
+            incomplete: false, added: [], modified: [], deleted: [], added_dirs: [], deleted_dirs: ["blocked"],
+        }
+        dene.checkpoint.retention.create_run_delta_at(root.clone(), ws.clone(), report2, "run-10", "dene-9-10-0")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "blocked"), "not a dir")?
+        let restore_res2: Result<dene.diff_engine.DiffReport, dene.error.Error> = try {
+            .Ok(dene.checkpoint.restore_core(root.clone(), ws.clone(), "run-10", true)?)
+        } catch {
+            e => .Err(e),
+        }
+        let err2 = ckp_err_text(restore_res2)
+        assert err2.contains("cannot restore blocked")
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "prune_never_touches_run_origin_manual_labels" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-runorigin")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-10-0", "run-10", 10u64, "run")?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-20-0", "run-manual", 20u64, "")?
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        dene.checkpoint.retention.prune_labeled_at(root.clone(), key, "run-", 0u64, "run")
+        let labels: Vec<str> = []
+        for pair in dene.checkpoint.read_metas(root.clone()) { labels.push(pair.1.label.clone()) }
+        assert !labels.contains("run-10")
+        assert labels.contains("run-manual")
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "budget_eviction_keeps_manual_and_drops_oldest_auto" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-budget")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        assert dene.checkpoint.store.blob_bytes(dene.paths.join(root.clone(), "missing-store")) == 0u64
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-100-0", "run-100", 100u64, "run")?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-90-0", "turn-x-90", 90u64, "turn")?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-300-0", "mine", 300u64, "")?
+        let big_hash = "ab${ckp_repeat("0", 62u64)}".clone()
+        let big_blob = dene.checkpoint.store.blob_path(root.clone(), big_hash.clone())
+        let big_parent = dene.paths.parent(big_blob.clone()) ?? "."
+        dene.test_support.mkdir_path(big_parent.clone())?
+        dene.test_support.write_path_bytes(big_blob.clone(), ckp_zeros(2_000_000u64))?
+        dene.test_support.write_path(dene.paths.join(dene.paths.join(root.clone(), "blobs"), "stray.txt"), "not a shard")?
+        let tmp_blob = dene.paths.join(big_parent, ".tmp-9-9-deadbeef")
+        dene.test_support.write_path(tmp_blob.clone(), "in flight")?
+        dene.checkpoint.manifest.write_manifest(root.clone(), "dene-1-100-0", ckp_manifest_with_blob("blob.bin", big_hash.clone()))?
+        dene.checkpoint.manifest.write_manifest(root.clone(), "dene-1-90-0", ckp_manifest_with_blob("blob.bin", big_hash.clone()))?
+        let manual: dene.checkpoint.manifest.Manifest = ckp_manifest_with_blob("blob.bin", big_hash.clone())
+        manual.upserts.push(ckp_manifest_entry("link", "l", "", 0u64, 0u32, "blob.bin"))
+        dene.checkpoint.manifest.write_manifest(root.clone(), "dene-1-300-0", manual)?
+        dene.checkpoint.store.evict_to_budget(root.clone(), 1_000_000u64)
+        assert !dene.test_support.path_exists(dene.paths.join(root.clone(), "dene-1-90-0.json"))
+        assert !dene.test_support.path_exists(dene.paths.join(root.clone(), "dene-1-100-0.json"))
+        assert dene.test_support.path_exists(dene.paths.join(root.clone(), "dene-1-300-0.json"))
+        assert dene.test_support.path_exists(big_blob.clone())
+        assert dene.test_support.path_exists(dene.paths.join(dene.paths.join(root.clone(), "blobs"), "stray.txt"))
+        assert dene.test_support.path_exists(tmp_blob)
+        dene.checkpoint.drop_at(root.clone(), ws.clone(), "mine")?
+        dene.checkpoint.store.gc_blobs(root.clone())
+        assert !dene.test_support.path_exists(big_blob)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "evict_stops_when_rebase_write_fails" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-evictfail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-100-0", "turn-x-100", 100u64, "turn")?
+        ckp_craft(root.clone(), ws.clone(), "dene-1-200-0", "mine", 200u64, "")?
+        let big_hash = "cd${ckp_repeat("1", 62u64)}".clone()
+        let big_blob = dene.checkpoint.store.blob_path(root.clone(), big_hash.clone())
+        let big_parent = dene.paths.parent(big_blob.clone()) ?? "."
+        dene.test_support.mkdir_path(big_parent)?
+        dene.test_support.write_path_bytes(big_blob.clone(), ckp_zeros(2_000_000u64))?
+        dene.checkpoint.manifest.write_manifest(root.clone(), "dene-1-100-0", ckp_manifest_with_blob("blob.bin", big_hash))?
+        let succ_manifest = dene.checkpoint.manifest.manifest_path(root.clone(), "dene-1-200-0")
+        dene.fs.remove(succ_manifest.clone())?
+        dene.test_support.mkdir_path(succ_manifest)?
+        dene.checkpoint.store.evict_to_budget(root.clone(), 1u64)
+        assert dene.test_support.path_exists(dene.paths.join(root.clone(), "dene-1-100-0.json"))
+        assert dene.test_support.path_exists(big_blob)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "retention_policy_env_parsing" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-retpolicy")
+    }
+    let base = fix.vars.clone()
+    provide { dene.test_support.TestBase, std.sys.Stdio.Capture } {
+        let v0 = base.clone()
+        provide { dene.vars.Fixed(move v0) } {
+            let pol = dene.checkpoint.retention.retention_policy()
+            assert pol.keep_run == 20u64
+            assert pol.keep_turn == 20u64
+            assert pol.budget_bytes == 1024u64 * 1024u64 * 1024u64
+        }
+        let v1 = ckp_env_set(base.clone(), "DENE_CHECKPOINT_KEEP_RUN", "3")
+        let v2 = ckp_env_set(v1, "DENE_CHECKPOINT_BUDGET_MB", "7")
+        provide { dene.vars.Fixed(move v2) } {
+            let pol = dene.checkpoint.retention.retention_policy()
+            assert pol.keep_run == 3u64
+            assert pol.budget_bytes == 7u64 * 1024u64 * 1024u64
+        }
+        let v3 = ckp_env_set(base.clone(), "DENE_CHECKPOINT_KEEP_RUN", "garbage")
+        provide { dene.vars.Fixed(move v3) } {
+            assert dene.checkpoint.retention.retention_policy().keep_run == 20u64
+        }
+    }
+}
+
+test "resolved_file_ref_handles_packed_nonfile_and_empty_hash" {
+    let root = "/store"
+    let ws = "/ws"
+    let packed = dene.checkpoint.manifest.ResolvedEntry {
+        entry: .Symlink { target: "target" },
+        hash: "", pack: 9u64, offset: 3u64,
+    }
+    let ref1 = dene.checkpoint.manifest.resolved_file_ref(root.clone(), ws.clone(), "x", packed)
+    let expected1: dene.diff_engine.FileRef = .Packed {
+        path: dene.checkpoint.pack.pack_path(root.clone(), 9u64),
+        offset: 3u64, len: 0u64,
+    }
+    assert ref1 == expected1
+    let empty_hash = dene.checkpoint.manifest.ResolvedEntry {
+        entry: .Symlink { target: "target" },
+        hash: "", pack: 0u64, offset: 0u64,
+    }
+    let ref2 = dene.checkpoint.manifest.resolved_file_ref(root, ws.clone(), "x", empty_hash)
+    let expected2: dene.diff_engine.FileRef = .Path { path: dene.paths.join(ws, "x") }
+    assert ref2 == expected2
+}
+
+test "compose_manifests_overlays_upserts_deletes_dirs_and_locators" {
+    let first = dene.checkpoint.manifest.Manifest {
+        upserts: [ckp_mk_entry("a", 1u64, 7u64, 11u64), ckp_mk_entry("b", 2u64, 0u64, 0u64)],
+        deletes: ["c", "d"],
+        dir_upserts: [("dir1", 0o755u32)],
+        dir_deletes: ["dir2"],
+    }
+    let second = dene.checkpoint.manifest.Manifest {
+        upserts: [ckp_mk_entry("b", 3u64, 8u64, 22u64), ckp_mk_entry("c", 4u64, 9u64, 33u64)],
+        deletes: ["a"],
+        dir_upserts: [("dir2", 0o700u32)],
+        dir_deletes: ["dir1", "dir3"],
+    }
+    let merged = dene.checkpoint.manifest.compose_manifests(first, second)
+    let ups: Vec<str> = []
+    for e in merged.upserts.clone() { ups.push(e.path.clone()) }
+    assert ups == ["b", "c"]
+    assert merged.upserts[0].len == 3u64
+    assert merged.upserts[0].pack == 8u64
+    assert merged.upserts[0].offset == 22u64
+    assert merged.upserts[1].len == 4u64
+    assert merged.upserts[1].pack == 9u64
+    assert merged.upserts[1].offset == 33u64
+    assert merged.deletes == ["a", "d"]
+    assert merged.dir_upserts.len() == 1u64
+    assert merged.dir_upserts[0].0 == "dir2"
+    assert merged.dir_upserts[0].1 == 0o700u32
+    assert merged.dir_deletes == ["dir1", "dir3"]
+}
+
+test "drop_full_composes_successor_without_resolving_prefix_manifests" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-compose")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        for i in 0..50u64 {
+            dene.test_support.write_path(dene.paths.join(ws, "f${ckp_pad2(i)}.txt"), "base-${i}\n".clone())?
+        }
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "c1", "")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f00.txt"), "c2-edit\n")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "added2.txt"), "a2\n")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "c2", "")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f01.txt"), "c3-edit\n")?
+        dene.fs.remove(dene.paths.join(ws.clone(), "added2.txt"))?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f00.txt"), "c3-edit\n")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "c3", "")?
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        let c1_id = ckp_pair(dene.checkpoint.find_meta(root.clone(), key.clone(), "c1")).0
+        let c3_id = ckp_pair(dene.checkpoint.find_meta(root.clone(), key, "c3")).0
+        dene.test_support.write_path(dene.checkpoint.manifest.manifest_path(root.clone(), c1_id), "garbage")?
+        dene.checkpoint.drop_at(root.clone(), ws.clone(), "c2")?
+        let merged = dene.checkpoint.manifest.load_manifest(root.clone(), c3_id)?
+        let ups: Vec<str> = []
+        for e in merged.upserts.clone() { ups.push(e.path.clone()) }
+        assert ups == ["f00.txt", "f01.txt"]
+        assert merged.upserts[0].len == 8u64
+        assert merged.deletes == ["added2.txt"]
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "full_chain_deltas_rebase_and_restore" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-chain")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(dene.paths.join(ws.clone(), "sub"))?
+        dene.test_support.mkdir_path(dene.paths.join(ws.clone(), "emptydir"))?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "a.txt"), "a1")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "keep.txt"), "stable")?
+        dene.test_support.write_path(dene.paths.join(dene.paths.join(ws.clone(), "sub"), "b.txt"), "b1")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "c1", "")?
+        dene.fs.remove(dene.paths.join(ws.clone(), "a.txt"))?
+        dene.test_support.write_path(dene.paths.join(dene.paths.join(ws.clone(), "sub"), "b.txt"), "b1")?
+        dene.test_support.mkdir_path(dene.paths.join(ws.clone(), "newdir"))?
+        dene.test_support.write_path(dene.paths.join(dene.paths.join(ws.clone(), "newdir"), "f.txt"), "n")?
+        dene.fs.remove_dir(dene.paths.join(ws.clone(), "emptydir"))?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "c2", "")?
+        dene.test_support.write_path(dene.paths.join(dene.paths.join(ws.clone(), "sub"), "b.txt"), "b2")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "c3", "")?
+        assert dene.diff_engine.DiffReport.is_empty(dene.checkpoint.status_at(root.clone(), ws.clone(), "c3")?)
+        dene.checkpoint.drop_at(root.clone(), ws.clone(), "c2")?
+        assert dene.diff_engine.DiffReport.is_empty(dene.checkpoint.status_at(root.clone(), ws.clone(), "c3")?)
+        assert ckp_read(dene.paths.join(dene.paths.join(ws.clone(), "sub"), "b.txt")) == "b2"
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "junk.txt"), "j")?
+        dene.test_support.mkdir_path(dene.paths.join(ws.clone(), "extra"))?
+        dene.test_support.write_path(dene.paths.join(dene.paths.join(ws.clone(), "sub"), "b.txt"), "dirty")?
+        dene.checkpoint.restore_core(root.clone(), ws.clone(), "c3", true)?
+        assert !dene.test_support.path_exists(dene.paths.join(ws.clone(), "a.txt"))
+        assert !dene.test_support.path_exists(dene.paths.join(ws.clone(), "junk.txt"))
+        assert !dene.test_support.path_exists(dene.paths.join(ws.clone(), "extra"))
+        assert ckp_read(dene.paths.join(dene.paths.join(ws.clone(), "sub"), "b.txt")) == "b2"
+        assert ckp_read(dene.paths.join(dene.paths.join(ws.clone(), "newdir"), "f.txt")) == "n"
+        assert !dene.test_support.path_exists(dene.paths.join(ws.clone(), "emptydir"))
+        dene.checkpoint.drop_at(root.clone(), ws.clone(), "c1")?
+        dene.checkpoint.drop_at(root.clone(), ws.clone(), "c3")?
+        assert dene.checkpoint.list_for(root.clone(), ws.clone()).len() == 0u64
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "delta_fifo_lifecycle_and_drop" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-fifo")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "file.txt"), "x")?
+        dene.sys.mkfifo(dene.paths.join(ws.clone(), "pipe"), 0o644u32)?
+        let report: dene.diff_engine.DiffReport = dene.diff_engine.DiffReport {
+            incomplete: false, modified: ["pipe", "file.txt"], added: [], deleted: [], added_dirs: [], deleted_dirs: [],
+        }
+        dene.checkpoint.retention.create_run_delta_at(root.clone(), ws.clone(), report, "run-fifo", "dene-9-11-0")?
+        dene.fs.remove(dene.paths.join(ws.clone(), "pipe"))?
+        let st = dene.checkpoint.status_at(root.clone(), ws.clone(), "run-fifo")?
+        assert st.deleted == ["pipe"]
+        dene.checkpoint.restore_core(root.clone(), ws.clone(), "run-fifo", true)?
+        assert dene.test_support.is_fifo(dene.paths.join(ws.clone(), "pipe"))
+        assert dene.diff_engine.DiffReport.is_empty(dene.checkpoint.status_at(root.clone(), ws.clone(), "run-fifo")?)
+        dene.test_support.chmod_path(dene.paths.join(ws.clone(), "pipe"), 0o777u32)
+        let st2 = dene.checkpoint.status_at(root.clone(), ws.clone(), "run-fifo")?
+        assert st2.modified == ["pipe"]
+        dene.checkpoint.drop_at(root.clone(), ws.clone(), "run-fifo")?
+        assert dene.checkpoint.list_for(root.clone(), ws.clone()).len() == 0u64
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "full_symlink_status_and_restore_prints" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-fsym")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "real.txt"), "x")?
+        dene.fs.symlink("real.txt", dene.paths.join(ws.clone(), "link"))?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        dene.fs.remove(dene.paths.join(ws.clone(), "link"))?
+        dene.fs.symlink("other.txt", dene.paths.join(ws.clone(), "link"))?
+        let st = dene.checkpoint.status_at(root.clone(), ws.clone(), "base")?
+        assert st.modified == ["link"]
+        dene.checkpoint.restore_at(root.clone(), ws.clone(), "base", true)?
+        assert dene.fs.read_link(dene.paths.join(ws.clone(), "link"))? == "real.txt"
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "create_at_unreadable_file_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-unread")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "locked.txt"), "y")?
+        dene.test_support.chmod_path(dene.paths.join(ws.clone(), "locked.txt"), 0u32)
+        let res: Result<dene.checkpoint.Meta, dene.error.Error> = try {
+            .Ok(dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?)
+        } catch {
+            e => .Err(e),
+        }
+        dene.test_support.chmod_path(dene.paths.join(ws.clone(), "locked.txt"), 0o644u32)
+        let err = ckp_err_text(res)
+        assert err.contains("cannot capture locked.txt: unreadable")
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "manifest_write_blocked_and_entry_arms" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-mwrite")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        dene.test_support.mkdir_path(dene.checkpoint.manifest.manifest_path(root.clone(), "dene-1-1-0"))?
+        let res: Result<(), dene.error.Error> = try {
+            .Ok(dene.checkpoint.manifest.write_manifest(root.clone(), "dene-1-1-0", dene.checkpoint.manifest.Manifest.empty())?)
+        } catch {
+            e => .Err(e),
+        }
+        let err = ckp_err_text(res)
+        assert err.contains("cannot write")
+        let pre_kind: dene.diff_engine.EntryKind = .File {
+            len: 3u64, mtime: -1_000_000_000i64, mtime_set: true, mode: 0o644u32,
+            ctime: 0i64, ctime_set: false, ino: 7u64, dev: 9u64,
+        }
+        let pre = dene.checkpoint.manifest.entry_to_manifest("x", pre_kind, "h")
+        assert !pre.mtime_set
+        assert pre.ino == 7u64 && pre.dev == 9u64
+        let fifo = dene.checkpoint.manifest.entry_to_manifest("p", .Fifo { mode: 0o644u32 }, "")
+        assert fifo.kind == "p"
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "ensure_private_dir_permission_error" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-privdir")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let locked = dene.paths.join(root.clone(), "locked")
+        dene.test_support.mkdir_path(locked.clone())?
+        dene.test_support.chmod_path(locked.clone(), 0u32)
+        let res: Result<(), dene.error.Error> = try {
+            .Ok(dene.checkpoint.store.ensure_private_dir(dene.paths.join(locked.clone(), "sub"))?)
+        } catch {
+            e => .Err(e),
+        }
+        dene.test_support.chmod_path(locked.clone(), 0o755u32)
+        let err = ckp_err_text(res)
+        assert err.contains("cannot create checkpoint store")
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "orphan_sweep_symlink_and_file" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-orphan2")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        let victim = dene.paths.join(root.clone(), "victim")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.mkdir_path(victim.clone())?
+        dene.test_support.write_path(dene.paths.join(victim.clone(), "keep.txt"), "keep")?
+        let past: i64 = std.sys.Clock.wall().ns - 7_200_000_000_000i64
+        dene.fs.symlink(victim.clone(), dene.paths.join(root.clone(), "dene-7-1-0"))?
+        ckp_touch_link_mtime(dene.paths.join(root.clone(), "dene-7-1-0"))?
+        dene.test_support.write_path(dene.paths.join(root.clone(), "dene-7-2-0"), "x")?
+        dene.test_support.set_mtime(dene.paths.join(root.clone(), "dene-7-2-0"), past)
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        dene.checkpoint.retention.prune_labeled_at(root.clone(), key, "turn-", 0u64, "turn")
+        assert !dene.test_support.path_exists(dene.paths.join(root.clone(), "dene-7-1-0"))
+        assert ckp_read(dene.paths.join(victim.clone(), "keep.txt")) == "keep"
+        assert dene.test_support.path_exists(dene.paths.join(root.clone(), "dene-7-2-0"))
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "restore_apply_cannot_delete_in_readonly_dir" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-applyfail-a")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        dene.test_support.mkdir_path(dene.paths.join(ws.clone(), "ro"))?
+        dene.test_support.write_path(dene.paths.join(dene.paths.join(ws.clone(), "ro"), "f.txt"), "x")?
+        dene.test_support.chmod_path(dene.paths.join(ws.clone(), "ro"), 0o555u32)
+        let res: Result<dene.diff_engine.DiffReport, dene.error.Error> = try {
+            .Ok(dene.checkpoint.restore_core(root.clone(), ws.clone(), "base", true)?)
+        } catch {
+            e => .Err(e),
+        }
+        dene.test_support.chmod_path(dene.paths.join(ws.clone(), "ro"), 0o755u32)
+        let err = ckp_err_text(res)
+        assert err.contains("cannot delete")
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "restore_apply_cannot_remove_nonempty_dir" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-applyfail-b")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        dene.test_support.mkdir_path(dene.paths.join(dene.paths.join(ws.clone(), "newdir"), "target"))?
+        dene.test_support.write_path(dene.paths.join(dene.paths.join(dene.paths.join(ws.clone(), "newdir"), "target"), "blob"), "x")?
+        let res: Result<dene.diff_engine.DiffReport, dene.error.Error> = try {
+            .Ok(dene.checkpoint.restore_core(root.clone(), ws.clone(), "base", true)?)
+        } catch {
+            e => .Err(e),
+        }
+        let err = ckp_err_text(res)
+        assert err.contains("cannot remove directory")
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "restore_apply_cannot_create_dir_readonly" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-applyfail-c")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(dene.paths.join(dene.paths.join(ws.clone(), "ro"), "newdir"))?
+        dene.test_support.chmod_path(dene.paths.join(ws.clone(), "ro"), 0o555u32)
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        dene.test_support.chmod_path(dene.paths.join(ws.clone(), "ro"), 0o755u32)
+        dene.fs.remove_dir(dene.paths.join(dene.paths.join(ws.clone(), "ro"), "newdir"))?
+        dene.test_support.chmod_path(dene.paths.join(ws.clone(), "ro"), 0o555u32)
+        let res: Result<dene.diff_engine.DiffReport, dene.error.Error> = try {
+            .Ok(dene.checkpoint.restore_core(root.clone(), ws.clone(), "base", true)?)
+        } catch {
+            e => .Err(e),
+        }
+        dene.test_support.chmod_path(dene.paths.join(ws.clone(), "ro"), 0o755u32)
+        let err = ckp_err_text(res)
+        assert err.contains("cannot create directory")
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "restore_apply_deleted_dir_removed_wholesale" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-applyfail-e")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(dene.paths.join(dene.paths.join(ws.clone(), "tree"), "sub"))?
+        dene.test_support.write_path(dene.paths.join(dene.paths.join(dene.paths.join(ws.clone(), "tree"), "sub"), "f.txt"), "x")?
+        let report: dene.diff_engine.DiffReport = dene.diff_engine.DiffReport {
+            incomplete: false, added: [], modified: [], deleted: ["tree"], added_dirs: [], deleted_dirs: [],
+        }
+        let files: std.Map<str, dene.checkpoint.manifest.ResolvedEntry> = std.Map.new<str, dene.checkpoint.manifest.ResolvedEntry>()
+        let dirs: std.Map<str, u32> = std.Map.new<str, u32>()
+        let failures = dene.checkpoint.manifest.apply_resolved(files, dirs, root.clone(), ws.clone(), report)
+        assert failures.len() == 0u64
+        assert !dene.test_support.path_exists(dene.paths.join(ws.clone(), "tree"))
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "restore_apply_cannot_create_symlink_readonly" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-applyfail-d")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(dene.paths.join(ws.clone(), "sub"))?
+        dene.test_support.write_path(dene.paths.join(dene.paths.join(ws.clone(), "sub"), "f.txt"), "x")?
+        dene.fs.symlink("f.txt", dene.paths.join(dene.paths.join(ws.clone(), "sub"), "link"))?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        dene.fs.remove(dene.paths.join(dene.paths.join(ws.clone(), "sub"), "link"))?
+        dene.test_support.chmod_path(dene.paths.join(ws.clone(), "sub"), 0o555u32)
+        let res: Result<dene.diff_engine.DiffReport, dene.error.Error> = try {
+            .Ok(dene.checkpoint.restore_core(root.clone(), ws.clone(), "base", true)?)
+        } catch {
+            e => .Err(e),
+        }
+        dene.test_support.chmod_path(dene.paths.join(ws.clone(), "sub"), 0o755u32)
+        let err = ckp_err_text(res)
+        assert err.contains("cannot create symlink")
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "delta_capture_unreadable_preimage_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-dlock")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "locked.txt"), "y")?
+        dene.test_support.chmod_path(dene.paths.join(ws.clone(), "locked.txt"), 0u32)
+        let report: dene.diff_engine.DiffReport = dene.diff_engine.DiffReport {
+            incomplete: false, modified: ["locked.txt"], added: [], deleted: [], added_dirs: [], deleted_dirs: [],
+        }
+        let res: Result<dene.checkpoint.Meta, dene.error.Error> = try {
+            .Ok(dene.checkpoint.retention.create_run_delta_at(root.clone(), ws.clone(), report, "run-6", "dene-9-6-0")?)
+        } catch {
+            e => .Err(e),
+        }
+        dene.test_support.chmod_path(dene.paths.join(ws.clone(), "locked.txt"), 0o644u32)
+        assert res.is_err()
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "forged_mtime_replacement_is_captured" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-forged")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f.txt"), "AAAA")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        let mtime: i64 = dene.fs.stat(dene.paths.join(ws.clone(), "f.txt"))?.modified.ns
+        let replaced = dene.paths.join(ws.clone(), "f.txt.new")
+        dene.test_support.write_path(replaced.clone(), "BBBB")?
+        dene.test_support.set_mtime(replaced.clone(), mtime)
+        dene.fs.rename(replaced, dene.paths.join(ws.clone(), "f.txt"))?
+        let st = dene.checkpoint.status_at(root.clone(), ws.clone(), "base")?
+        assert st.modified == ["f.txt"]
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "second", "")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f.txt"), "CCCC")?
+        dene.checkpoint.restore_core(root.clone(), ws.clone(), "second", true)?
+        assert ckp_read(dene.paths.join(ws.clone(), "f.txt")) == "BBBB"
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "full_capture_with_fifo_roundtrip" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-ffifo")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f.txt"), "x")?
+        dene.sys.mkfifo(dene.paths.join(ws.clone(), "pipe"), 0o644u32)?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        assert dene.diff_engine.DiffReport.is_empty(dene.checkpoint.status_at(root.clone(), ws.clone(), "base")?)
+        dene.fs.remove(dene.paths.join(ws.clone(), "pipe"))?
+        let st = dene.checkpoint.status_at(root.clone(), ws.clone(), "base")?
+        assert st.deleted == ["pipe"]
+        dene.checkpoint.restore_core(root.clone(), ws.clone(), "base", true)?
+        assert dene.test_support.is_fifo(dene.paths.join(ws.clone(), "pipe"))
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "empty_turn_checkpoint_is_skipped" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-emptyturn")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f.txt"), "v1")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "turn-s-1", "turn")?
+        let res: Result<dene.checkpoint.Meta, dene.error.Error> = try {
+            .Ok(dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "turn-s-2", "turn")?)
+        } catch {
+            e => .Err(e),
+        }
+        let err = ckp_err_text(res)
+        assert err.contains("unchanged")
+        assert dene.checkpoint.list_for(root.clone(), ws.clone()).len() == 1u64
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f.txt"), "v2")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "turn-s-3", "turn")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "manual", "")?
+        assert dene.checkpoint.list_for(root.clone(), ws.clone()).len() == 3u64
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "explicit_drop_collects_unreferenced_blobs" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-dropgc")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "a.txt"), "one")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "c1", "")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "a.txt"), "two")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "c2", "")?
+        assert dene.checkpoint.store.blob_files(root.clone()).len() == 2u64
+        dene.checkpoint.drop_at(root.clone(), ws.clone(), "c2")?
+        let left = dene.checkpoint.store.blob_files(root.clone())
+        assert left.len() == 1u64
+        assert ckp_read(left[0].clone()) == "one"
+        let c1_res: Result<dene.diff_engine.DiffReport, dene.error.Error> = try {
+            .Ok(dene.checkpoint.status_at(root.clone(), ws.clone(), "c1")?)
+        } catch {
+            e => .Err(e),
+        }
+        assert c1_res.is_ok()
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "materialize_blob_collision_and_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-blobedge")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let src = dene.paths.join(root.clone(), "src.txt")
+        dene.test_support.mkdir_path(root.clone())?
+        dene.test_support.write_path(src.clone(), "content")?
+        let hash: str = dene.sha256.hash_file_hex(src.clone()) ?? ""
+        let dst = dene.checkpoint.store.blob_path(root.clone(), hash)
+        dene.test_support.mkdir_path(dst)?
+        let shards = std.Set.new<str>()
+        assert dene.checkpoint.store.materialize_blob(root.clone(), src.clone(), mut shards).is_none()
+        assert dene.checkpoint.store.materialize_blob(root.clone(), dene.paths.join(root.clone(), "missing"), mut shards).is_none()
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "materialize_blob_clone_failure_is_none" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-blobro")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let src = dene.paths.join(root.clone(), "src.txt")
+        dene.test_support.mkdir_path(root.clone())?
+        dene.test_support.write_path(src.clone(), "content")?
+        let hash: str = dene.sha256.hash_file_hex(src.clone()) ?? ""
+        let blob = dene.checkpoint.store.blob_path(root.clone(), hash)
+        let shard: str = dene.paths.parent(blob) ?? "."
+        dene.test_support.mkdir_path(shard.clone())?
+        dene.test_support.chmod_path(shard.clone(), 0o555u32)
+        let shards = std.Set.new<str>()
+        assert dene.checkpoint.store.materialize_blob(root.clone(), src.clone(), mut shards).is_none()
+        dene.test_support.chmod_path(shard, 0o755u32)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "capture_entries_parallel_handles_specials_and_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-capedge")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "a.txt"), "a")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "b.txt"), "b")?
+        let single_pending: Vec<(str, dene.diff_engine.EntryKind, Option<str>)> = [
+            ("link", .Symlink { target: "a.txt" }, .None),
+        ]
+        let single = dene.checkpoint.manifest.capture_entries(root.clone(), ws.clone(), single_pending)?
+        assert single[0].kind == "l"
+        if !dene.test_support.running_as_root() {
+            dene.test_support.chmod_path(dene.paths.join(ws.clone(), "b.txt"), 0u32)
+            let kind_a: dene.diff_engine.EntryKind = .File {
+                len: 1u64, mtime: 0i64, mtime_set: false, mode: 0o644u32,
+                ctime: 0i64, ctime_set: false, ino: 0u64, dev: 0u64,
+            }
+            let kind_b: dene.diff_engine.EntryKind = .File {
+                len: 1u64, mtime: 0i64, mtime_set: false, mode: 0o644u32,
+                ctime: 0i64, ctime_set: false, ino: 0u64, dev: 0u64,
+            }
+            let pending: Vec<(str, dene.diff_engine.EntryKind, Option<str>)> = [
+                ("a.txt", kind_a, .None),
+                ("b.txt", kind_b, .None),
+            ]
+            let res: Result<Vec<dene.checkpoint.manifest.ManifestEntry>, dene.error.Error> = try {
+                .Ok(dene.checkpoint.manifest.capture_entries(root.clone(), ws.clone(), pending)?)
+            } catch {
+                e => .Err(e),
+            }
+            dene.test_support.chmod_path(dene.paths.join(ws.clone(), "b.txt"), 0o644u32)
+            let err = ckp_err_text(res)
+            assert err.contains("unreadable")
+        }
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "prune_and_gc_throttles_after_collecting" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-throttle")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "a.txt"), "one")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "turn-s-1", "turn")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "a.txt"), "two")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "turn-s-2", "turn")?
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        dene.checkpoint.retention.prune_and_gc(root.clone(), key.clone(), "turn-s-", 1u64, "turn")
+        assert dene.checkpoint.list_for(root.clone(), ws.clone()).len() == 1u64
+        let marker = dene.paths.join(root.clone(), ".gc-ts")
+        assert dene.test_support.path_exists(marker.clone())
+        assert ckp_is_u64(ckp_read(marker.clone()).trim())
+        let orphan = dene.checkpoint.store.blob_path(root.clone(), ckp_repeat("aa", 32u64))
+        let orphan_parent = dene.paths.parent(orphan.clone()) ?? "."
+        dene.test_support.mkdir_path(orphan_parent)?
+        dene.test_support.write_path(orphan.clone(), "orphan")?
+        dene.checkpoint.retention.prune_and_gc(root.clone(), key, "turn-s-", 1u64, "turn")
+        assert dene.test_support.path_exists(orphan.clone())
+        dene.test_support.write_path(marker, "not-a-number")?
+        dene.checkpoint.store.gc_throttled(root.clone(), 600u64)
+        assert !dene.test_support.path_exists(orphan)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "gc_throttled_at_respects_interval_and_ignores_marker_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-throttle2")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        dene.test_support.mkdir_path(root.clone())?
+        let marker = dene.paths.join(root.clone(), ".gc-ts")
+        dene.test_support.write_path(marker.clone(), "1000")?
+        dene.checkpoint.store.gc_throttled_at(root.clone(), 600u64, 1500u64)
+        assert ckp_read(marker.clone()) == "1000"
+        dene.checkpoint.store.gc_throttled_at(root.clone(), 600u64, 1700u64)
+        assert ckp_read(marker.clone()) == "1700"
+        dene.checkpoint.retention.prune_and_gc(root.clone(), "no-such-workspace", "turn-", 0u64, "turn")
+        assert ckp_read(marker) == "1700"
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "capture_many_same_shard_files_creates_one_blob" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-shard")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        let pending: Vec<(str, dene.diff_engine.EntryKind, Option<str>)> = []
+        for i in 0..300u64 {
+            let rel = "f${i}.txt".clone()
+            dene.test_support.write_path(dene.paths.join(ws, rel.clone()), "same content")?
+            let kind: dene.diff_engine.EntryKind = .File {
+                len: 12u64, mtime: 0i64, mtime_set: false, mode: 0o644u32,
+                ctime: 0i64, ctime_set: false, ino: 0u64, dev: 0u64,
+            }
+            pending.push((rel, kind, .None))
+        }
+        let entries = dene.checkpoint.manifest.capture_entries(root.clone(), ws.clone(), pending)?
+        assert entries.len() == 300u64
+        assert dene.checkpoint.store.blob_files(root.clone()).len() == 1u64
+        assert entries[0].hash == entries[299].hash
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "ensure_shard_retries_after_failure" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-shard2")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        dene.test_support.mkdir_path(root.clone())?
+        let cache = std.Set.new<str>()
+        let shard = dene.paths.join(root.clone(), "ab")
+        dene.checkpoint.store.ensure_shard(shard.clone(), mut cache)?
+        assert dene.test_support.path_exists(shard.clone())
+        dene.fs.remove_dir(shard.clone())?
+        dene.test_support.write_path(shard.clone(), "file")?
+        dene.checkpoint.store.ensure_shard(shard.clone(), mut cache)?
+        let fresh = std.Set.new<str>()
+        let res: Result<(), dene.error.Error> = try {
+            .Ok(dene.checkpoint.store.ensure_shard(shard.clone(), mut fresh)?)
+        } catch {
+            e => .Err(e),
+        }
+        assert res.is_err()
+        assert fresh.len() == 0u64
+        dene.test_support.remove_path(root)
+    }
+}
+
+fn ckp_read_packed_err(root: str, pack: u64, offset: u64, len: u64) -> bool needs { dene.Host } {
+    let res: Result<Vec<u8>, dene.error.Error> = try {
+        .Ok(dene.checkpoint.pack.read_packed(root, pack, offset, len)?)
+    } catch {
+        e => .Err(e),
+    }
+    res.is_err()
+}
+
+fn ckp_read_packed_path_err(path: str, offset: u64, len: u64) -> bool needs { dene.Host } {
+    let res: Result<Vec<u8>, dene.error.Error> = try {
+        .Ok(dene.checkpoint.pack.read_packed_path(path, offset, len)?)
+    } catch {
+        e => .Err(e),
+    }
+    res.is_err()
+}
+
+fn ckp_u32_le(bytes: Vec<u8>, at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32) | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+fn ckp_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+fn ckp_with_header(bytes: Vec<u8>, word: u32) -> Vec<u8> {
+    let header: Vec<u8> = []
+    ckp_push_u32_le(mut header, word)
+    let tail: Vec<u8> = []
+    for i in 4..bytes.len() { tail.push(bytes[i]) }
+    ckp_concat_bytes(header, tail)
+}
+
+test "restore_and_status_flag_unreadable_workspace" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-locked")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(dene.paths.join(ws.clone(), "sub"))?
+        dene.test_support.write_path(dene.paths.join(dene.paths.join(ws.clone(), "sub"), "keep.txt"), "important\n")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        dene.test_support.chmod_path(dene.paths.join(ws.clone(), "sub"), 0u32)
+        let st = dene.checkpoint.status_at(root.clone(), ws.clone(), "base")?
+        assert st.incomplete
+        let res: Result<(), dene.error.Error> = try {
+            .Ok(dene.checkpoint.restore_at(root.clone(), ws.clone(), "base", true)?)
+        } catch {
+            e => .Err(e),
+        }
+        dene.test_support.chmod_path(dene.paths.join(ws.clone(), "sub"), 0o755u32)
+        let err = ckp_err_text(res)
+        assert err.contains("unreadable")
+        assert ckp_read(dene.paths.join(dene.paths.join(ws.clone(), "sub"), "keep.txt")) == "important\n"
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "load_manifest_missing_and_corrupt_are_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-loaderr")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        dene.test_support.mkdir_path(root.clone())?
+        let missing_res: Result<dene.checkpoint.manifest.Manifest, dene.error.Error> = try {
+            .Ok(dene.checkpoint.manifest.load_manifest(root.clone(), "dene-9-9-9")?)
+        } catch {
+            e => .Err(e),
+        }
+        let missing = ckp_err_text(missing_res)
+        assert missing.contains("cannot read")
+        dene.test_support.write_path(dene.checkpoint.manifest.manifest_path(root.clone(), "dene-9-9-9"), "garbage")?
+        let corrupt_res: Result<dene.checkpoint.manifest.Manifest, dene.error.Error> = try {
+            .Ok(dene.checkpoint.manifest.load_manifest(root.clone(), "dene-9-9-9")?)
+        } catch {
+            e => .Err(e),
+        }
+        let corrupt = ckp_err_text(corrupt_res)
+        assert corrupt.contains("corrupt")
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "gc_with_corrupt_manifest_deletes_nothing" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-gcguard")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f.txt"), "data\n")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        assert dene.checkpoint.store.blob_files(root.clone()).len() == 1u64
+        for name in ckp_list_names(root.clone()) {
+            if name.ends_with(".manifest.json") {
+                dene.test_support.write_path(dene.paths.join(root, name), "garbage")?
+            }
+        }
+        dene.checkpoint.store.gc_blobs(root.clone())
+        assert dene.checkpoint.store.blob_files(root.clone()).len() == 1u64
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "restore_with_corrupt_manifest_errors_and_preserves_workspace" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-corrupt")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f.txt"), "original\n")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        for name in ckp_list_names(root.clone()) {
+            if name.ends_with(".manifest.json") {
+                dene.test_support.write_path(dene.paths.join(root, name), "garbage")?
+            }
+        }
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f.txt"), "changed\n")?
+        let res: Result<(), dene.error.Error> = try {
+            .Ok(dene.checkpoint.restore_at(root.clone(), ws.clone(), "base", true)?)
+        } catch {
+            e => .Err(e),
+        }
+        let err = ckp_err_text(res)
+        assert err.contains("corrupt")
+        assert ckp_read(dene.paths.join(ws.clone(), "f.txt")) == "changed\n"
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "resolved_for_unknown_id_is_error" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-unk")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f.txt"), "x\n")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        let res: Result<dene.checkpoint.manifest.ResolvedState, dene.error.Error> = try {
+            .Ok(dene.checkpoint.manifest.resolved_for(root.clone(), dene.checkpoint.workspace_key(ws.clone()), "dene-9-9-9")?)
+        } catch {
+            e => .Err(e),
+        }
+        let err = ckp_err_text(res)
+        assert err.contains("unknown checkpoint")
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "manifest_writes_leave_no_tmp_files" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-tmp")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f.txt"), "x\n")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        let leftovers: Vec<str> = []
+        for name in ckp_list_names(root.clone()) {
+            if name.contains(".tmp-") { leftovers.push(name.clone()) }
+        }
+        assert leftovers.len() == 0u64
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "write_manifest_under_a_file_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-blocked")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "blocked-root")
+        dene.test_support.write_path(root.clone(), "not a dir")?
+        let res: Result<(), dene.error.Error> = try {
+            .Ok(dene.checkpoint.manifest.write_manifest(root.clone(), "dene-1-1-0", dene.checkpoint.manifest.Manifest.empty())?)
+        } catch {
+            e => .Err(e),
+        }
+        let err = ckp_err_text(res)
+        assert err.contains("cannot write")
+        dene.fs.remove_quiet(root)
+    }
+}
+
+test "same_size_edits_recapture_and_touched_reuse_blob" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-probe")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        for i in 0..300u64 {
+            dene.test_support.write_path(dene.paths.join(ws, "f${ckp_pad3(i)}.txt"), "content-${ckp_pad3(i)}\n".clone())?
+        }
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        assert dene.checkpoint.store.blob_files(root.clone()).len() == 300u64
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f000.txt"), "Content-000\n")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f001.txt"), "Content-001\n")?
+        let later: i64 = std.sys.Clock.wall().ns + 30_000_000_000i64
+        dene.test_support.set_mtime(dene.paths.join(ws.clone(), "f002.txt"), later)
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "second", "")?
+        assert dene.checkpoint.store.blob_files(root.clone()).len() == 302u64
+        dene.checkpoint.restore_at(root.clone(), ws.clone(), "second", true)?
+        assert ckp_read(dene.paths.join(ws.clone(), "f000.txt")) == "Content-000\n"
+        assert ckp_read(dene.paths.join(ws.clone(), "f001.txt")) == "Content-001\n"
+        assert ckp_read(dene.paths.join(ws.clone(), "f002.txt")) == "content-002\n"
+        dene.checkpoint.restore_at(root.clone(), ws.clone(), "base", true)?
+        assert ckp_read(dene.paths.join(ws.clone(), "f000.txt")) == "content-000\n"
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "same_content_fingerprint_and_hash_paths" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-samec")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        let file = dene.paths.join(ws.clone(), "f.txt")
+        dene.test_support.write_path(file.clone(), "payload-data\n")?
+        let md = dene.fs.stat(file.clone())?
+        let retained = dene.checkpoint.manifest.ResolvedEntry {
+            entry: dene.diff_engine.file_entry_of(md),
+            hash: dene.sha256.hash_file_hex(file.clone()) ?? "",
+            pack: 0u64, offset: 0u64,
+        }
+        assert dene.checkpoint.manifest.same_content(retained.clone(), file.clone())
+        let later: i64 = std.sys.Clock.wall().ns + 30_000_000_000i64
+        dene.test_support.set_mtime(file.clone(), later)
+        assert dene.checkpoint.manifest.same_content(retained.clone(), file.clone())
+        dene.test_support.write_path(file.clone(), "payload-DATA\n")?
+        let later60: i64 = std.sys.Clock.wall().ns + 60_000_000_000i64
+        dene.test_support.set_mtime(file.clone(), later60)
+        assert !dene.checkpoint.manifest.same_content(retained.clone(), file.clone())
+        dene.test_support.write_path(file.clone(), "payload-data\n")?
+        dene.test_support.set_mtime(file.clone(), later)
+        dene.test_support.chmod_path(file.clone(), 0o755u32)
+        assert !dene.checkpoint.manifest.same_content(retained.clone(), file.clone())
+        dene.fs.remove(file.clone())?
+        dene.fs.symlink("nowhere", file.clone())?
+        assert !dene.checkpoint.manifest.same_content(retained.clone(), file.clone())
+        dene.fs.remove(file.clone())?
+        dene.test_support.write_path(file.clone(), "payload-data\n")?
+        let link_retained = dene.checkpoint.manifest.ResolvedEntry {
+            entry: .Symlink { target: "payload-data\n" },
+            hash: "", pack: 0u64, offset: 0u64,
+        }
+        assert !dene.checkpoint.manifest.same_content(link_retained, file.clone())
+        let no_hash = dene.checkpoint.manifest.ResolvedEntry {
+            entry: retained.entry.clone(),
+            hash: "", pack: 0u64, offset: 0u64,
+        }
+        dene.fs.remove(file.clone())?
+        dene.test_support.write_path(file.clone(), "payload-data\n")?
+        dene.test_support.chmod_path(file.clone(), 0o644u32)
+        dene.test_support.set_mtime(file.clone(), later)
+        assert !dene.checkpoint.manifest.same_content(no_hash, file.clone())
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "empty_hash_file_entry_uses_workspace_fallback" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-nohash")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f.txt"), "payload\n")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        let id = ckp_pair(dene.checkpoint.find_meta(root.clone(), key, "base")).0
+        let manifest = dene.checkpoint.manifest.load_manifest(root.clone(), id.clone())?
+        manifest.upserts[0].hash = ""
+        dene.checkpoint.manifest.write_manifest(root.clone(), id, manifest)?
+        let later: i64 = std.sys.Clock.wall().ns + 30_000_000_000i64
+        dene.test_support.set_mtime(dene.paths.join(ws.clone(), "f.txt"), later)
+        let st = dene.checkpoint.status_at(root.clone(), ws.clone(), "base")?
+        assert st.modified.len() == 0u64
+        dene.checkpoint.restore_at(root.clone(), ws.clone(), "base", true)?
+        assert ckp_read(dene.paths.join(ws.clone(), "f.txt")) == "payload\n"
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "restore_many_changed_files" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-restore300")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        for i in 0..300u64 {
+            dene.test_support.write_path(dene.paths.join(ws, "f${ckp_pad3(i)}.txt"), "orig-${ckp_pad3(i)}\n".clone())?
+        }
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        for i in 0..300u64 {
+            dene.test_support.write_path(dene.paths.join(ws, "f${ckp_pad3(i)}.txt"), "edit-${ckp_pad3(i)}\n".clone())?
+        }
+        dene.checkpoint.restore_at(root.clone(), ws.clone(), "base", true)?
+        for i in [0u64, 3u64, 299u64] {
+            assert ckp_read(dene.paths.join(ws, "f${ckp_pad3(i)}.txt")) == "orig-${ckp_pad3(i)}\n"
+        }
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "surviving_label_detects_immediate_eviction" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-retain0")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f.txt"), "original\n")?
+        let report: dene.diff_engine.DiffReport = dene.diff_engine.DiffReport {
+            incomplete: false, added: [], modified: ["f.txt"], deleted: [], added_dirs: [], deleted_dirs: [],
+        }
+        let meta = dene.checkpoint.retention.create_run_delta_at(root.clone(), ws.clone(), report, "run-x", "dene-9-9-0")?
+        assert dene.checkpoint.retention.surviving_label(root.clone(), meta.clone()) == .Some("run-x")
+        dene.checkpoint.store.evict_to_budget(root.clone(), 0u64)
+        assert dene.checkpoint.retention.surviving_label(root.clone(), meta).is_none()
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "blob_bytes_sums_many_blobs" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-blobbytes")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        dene.test_support.mkdir_path(root.clone())?
+        let total: u64 = 0u64
+        for i in 0..300u64 {
+            let hash = ckp_hex64(i)
+            let path = dene.checkpoint.store.blob_path(root, hash)
+            let parent = dene.paths.parent(path.clone()) ?? "."
+            dene.test_support.mkdir_path(parent)?
+            let n = i % 7u64
+            dene.test_support.write_path_bytes(path, ckp_bytes_repeat(120u8, n))?
+            total += n
+        }
+        assert dene.checkpoint.store.blob_bytes(root.clone()) == total
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "ensure_private_dir_tightens_existing_dir" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-privfix")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        dene.test_support.mkdir_path(root.clone())?
+        dene.test_support.chmod_path(root.clone(), 0o755u32)
+        dene.checkpoint.store.ensure_private_dir(root.clone())?
+        match dene.test_support.file_mode(root.clone()) {
+            .Some(m) => assert (m & 0o777u32) == 0o700u32,
+            .None => assert false,
+        }
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "mtime_trusted_caches_and_leaves_no_litter" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-trust")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        dene.test_support.mkdir_path(root.clone())?
+        let first = dene.diff_engine.mtime_trusted(root.clone())
+        let second = dene.diff_engine.mtime_trusted(root.clone())
+        assert first == second
+        let litter: Vec<str> = []
+        for name in ckp_list_names(root.clone()) {
+            if name.starts_with(".dene-probe-") { litter.push(name.clone()) }
+        }
+        assert litter.len() == 0u64
+        let file = dene.paths.join(root.clone(), "afile")
+        dene.test_support.write_path(file.clone(), "x")?
+        assert !dene.diff_engine.mtime_trusted(file)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "restore_rejects_truncated_blob" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-trunc")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "a.txt"), "aaaaaaaaaa\n")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "b.txt"), "bbbbbbbbbb\n")?
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        let id = ckp_pair(dene.checkpoint.find_meta(root.clone(), key, "base")).0
+        let manifest = dene.checkpoint.manifest.load_manifest(root.clone(), id)?
+        let a_hash: str = ""
+        for e in manifest.upserts {
+            if e.path == "a.txt" { a_hash = e.hash.clone() }
+        }
+        let blob = dene.checkpoint.store.blob_path(root.clone(), a_hash)
+        dene.test_support.write_path(blob, "short")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "a.txt"), "edited-a\n")?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "b.txt"), "edited-b\n")?
+        let res: Result<(), dene.error.Error> = try {
+            .Ok(dene.checkpoint.restore_at(root.clone(), ws.clone(), "base", true)?)
+        } catch {
+            e => .Err(e),
+        }
+        let err = ckp_err_text(res)
+        assert err.contains("restore incomplete")
+        assert ckp_read(dene.paths.join(ws.clone(), "a.txt")) == "edited-a\n"
+        assert ckp_read(dene.paths.join(ws.clone(), "b.txt")) == "bbbbbbbbbb\n"
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "materialize_blob_failure_modes_clean_tmp" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-matfail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        let src = dene.paths.join(ws.clone(), "f.txt")
+        dene.test_support.write_path(src.clone(), "data")?
+        let shards = std.Set.new<str>()
+        assert dene.checkpoint.store.materialize_blob_with_hash(root.clone(), dene.paths.join(ws.clone(), "missing"), "ab", mut shards).is_none()
+        let hash: str = dene.sha256.hash_file_hex(src.clone()) ?? ""
+        let dst = dene.checkpoint.store.blob_path(root.clone(), hash.clone())
+        dene.test_support.mkdir_path(dst.clone())?
+        assert dene.checkpoint.store.materialize_blob_with_hash(root.clone(), src.clone(), hash, mut shards).is_none()
+        let shard = dene.paths.parent(dst) ?? "."
+        let leftovers: Vec<str> = []
+        for name in ckp_list_names(shard) {
+            if name.starts_with(".tmp-") { leftovers.push(name.clone()) }
+        }
+        assert leftovers.len() == 0u64
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "run_delta_capture_many_files_restores_preimages" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-delta300")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        for i in 0..300u64 {
+            dene.test_support.write_path(dene.paths.join(ws, "f${ckp_pad3(i)}.txt"), "orig-${ckp_pad3(i)}\n".clone())?
+        }
+        let modified: Vec<str> = []
+        for i in 0..300u64 { modified.push("f${ckp_pad3(i)}.txt".clone()) }
+        let report: dene.diff_engine.DiffReport = dene.diff_engine.DiffReport {
+            incomplete: false, added: [], modified, deleted: [], added_dirs: [], deleted_dirs: [],
+        }
+        dene.checkpoint.retention.create_run_delta_at(root.clone(), ws.clone(), report, "run-many", "dene-9-300-0")?
+        for i in 0..300u64 {
+            dene.test_support.write_path(dene.paths.join(ws, "f${ckp_pad3(i)}.txt"), "edit-${ckp_pad3(i)}\n".clone())?
+        }
+        dene.checkpoint.restore_core(root.clone(), ws.clone(), "run-many", true)?
+        for i in [0u64, 42u64, 299u64] {
+            assert ckp_read(dene.paths.join(ws, "f${ckp_pad3(i)}.txt")) == "orig-${ckp_pad3(i)}\n"
+        }
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "packed_small_files_roundtrip_compress_gc_and_restore" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-pack")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(dene.paths.join(ws.clone(), "sub"))?
+        let raw_total: u64 = 0u64
+        let tail = ckp_repeat("abcdef", 20u64)
+        for i in 0..600u64 {
+            let body = "pack-content-${ckp_pad3(i)}-${tail}"
+            raw_total += body.len()
+            dene.test_support.write_path(dene.paths.join(ws, "f${ckp_pad3(i)}.txt"), body)?
+        }
+        dene.test_support.write_path(dene.paths.join(dene.paths.join(ws.clone(), "sub"), "exec.sh"), "#!/bin/sh\necho hi\n")?
+        dene.test_support.chmod_path(dene.paths.join(dene.paths.join(ws.clone(), "sub"), "exec.sh"), 0o755u32)
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        assert dene.checkpoint.store.blob_files(root.clone()).len() == 0u64
+        let packs = dene.checkpoint.pack.pack_files(root.clone())
+        assert packs.len() > 0u64 && packs.len() < 16u64
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        let id = ckp_pair(dene.checkpoint.find_meta(root.clone(), key.clone(), "base")).0
+        let manifest = dene.checkpoint.manifest.load_manifest(root.clone(), id)?
+        let all_packed: bool = true
+        for e in manifest.upserts { if e.pack == 0u64 { all_packed = false } }
+        assert all_packed
+        assert dene.checkpoint.store.blob_bytes(root.clone()) < raw_total
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f000.txt"), "changed\n")?
+        dene.fs.remove(dene.paths.join(ws.clone(), "f001.txt"))?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "added.txt"), "new\n")?
+        let st = dene.checkpoint.status_at(root.clone(), ws.clone(), "base")?
+        assert st.modified == ["f000.txt"]
+        assert st.deleted == ["f001.txt"]
+        assert st.added == ["added.txt"]
+        dene.checkpoint.restore_at(root.clone(), ws.clone(), "base", true)?
+        assert ckp_read(dene.paths.join(ws.clone(), "f000.txt")).starts_with("pack-content-000-")
+        assert dene.test_support.path_exists(dene.paths.join(ws.clone(), "f001.txt"))
+        assert !dene.test_support.path_exists(dene.paths.join(ws.clone(), "added.txt"))
+        match dene.test_support.file_mode(dene.paths.join(dene.paths.join(ws.clone(), "sub"), "exec.sh")) {
+            .Some(m) => assert (m & 0o777u32) == 0o755u32,
+            .None => assert false,
+        }
+        dene.checkpoint.drop_at(root.clone(), ws.clone(), "base")?
+        assert dene.checkpoint.pack.pack_files(root.clone()).len() == 0u64
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "packed_incompressible_corrupt_pack_reports_restore_failure" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-packerr")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        for i in 0..600u64 {
+            let cur: u32 = (0x9e37_79b9u64 ^ ((i * 2654435761u64) & 0xffff_ffffu64)).to_u32()
+            let data: Vec<u8> = Vec.with_capacity<u8>(300u64)
+            for _ in 0..300u64 {
+                cur = ckp_xorshift(cur)
+                data.push((cur & 0xffu32).to_u8())
+            }
+            dene.test_support.write_path_bytes(dene.paths.join(ws, "f${ckp_pad3(i)}.bin"), data)?
+        }
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        let id = ckp_pair(dene.checkpoint.find_meta(root.clone(), key, "base")).0
+        let manifest = dene.checkpoint.manifest.load_manifest(root.clone(), id)?
+        let entry: Option<dene.checkpoint.manifest.ManifestEntry> = .None
+        for e in manifest.upserts {
+            if e.path == "f000.bin" { entry = .Some(e.clone()) }
+        }
+        let found = match entry { .Some(v) => v, .None => ckp_manifest_entry("", "", "", 0u64, 0u32, "") }
+        assert found.pack != 0u64
+        let pack = dene.checkpoint.pack.pack_path(root.clone(), found.pack)
+        assert dene.test_support.path_exists(pack.clone())
+        let original = dene.fs.read(pack.clone())?
+        dene.fs.write(pack, ckp_truncate_vec(original, found.offset + 2u64).view_of())?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f000.bin"), "tampered")?
+        let res: Result<(), dene.error.Error> = try {
+            .Ok(dene.checkpoint.restore_at(root.clone(), ws.clone(), "base", true)?)
+        } catch {
+            e => .Err(e),
+        }
+        let err = ckp_err_text(res)
+        assert err.contains("restore incomplete")
+        assert ckp_read(dene.paths.join(ws.clone(), "f000.bin")) == "tampered"
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "packed_same_size_edits_touch_keep_locator_and_dedupe_content" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-packcmp")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        for i in 0..600u64 {
+            dene.test_support.write_path(dene.paths.join(ws, "f${ckp_pad3(i)}.txt"), "same payload 123\n")?
+        }
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        let base_id = ckp_pair(dene.checkpoint.find_meta(root.clone(), key.clone(), "base")).0
+        let base_manifest = dene.checkpoint.manifest.load_manifest(root.clone(), base_id)?
+        let all_packed: bool = true
+        for e in base_manifest.upserts.clone() { if e.pack == 0u64 { all_packed = false } }
+        assert all_packed
+        let loc_pack = base_manifest.upserts[1].pack
+        let loc_offset = base_manifest.upserts[1].offset
+        let packs = dene.checkpoint.pack.pack_files(root.clone())
+        assert packs.len() == 1u64
+        let pack_len = dene.fs.stat(packs[0].clone())?.len
+        assert pack_len < 600u64
+        let later: i64 = std.sys.Clock.wall().ns + 30_000_000_000i64
+        dene.test_support.set_mtime(dene.paths.join(ws.clone(), "f001.txt"), later)
+        assert dene.diff_engine.DiffReport.is_empty(dene.checkpoint.status_at(root.clone(), ws.clone(), "base")?)
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "second", "")?
+        let second_id = ckp_pair(dene.checkpoint.find_meta(root.clone(), key, "second")).0
+        let second = dene.checkpoint.manifest.load_manifest(root.clone(), second_id)?
+        let touched: Option<dene.checkpoint.manifest.ManifestEntry> = .None
+        for e in second.upserts { if e.path == "f001.txt" { touched = .Some(e.clone()) } }
+        match touched {
+            .Some(t) => {
+                assert t.pack == loc_pack
+                assert t.offset == loc_offset
+            },
+            .None => assert false,
+        }
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f002.txt"), "Same payload 123\n")?
+        let st = dene.checkpoint.status_at(root.clone(), ws.clone(), "base")?
+        assert st.modified == ["f002.txt"]
+        dene.checkpoint.restore_at(root.clone(), ws.clone(), "base", true)?
+        assert ckp_read(dene.paths.join(ws.clone(), "f002.txt")) == "same payload 123\n"
+        let base_pack = packs[0].clone()
+        let stray = dene.checkpoint.pack.pack_path(root.clone(), 0xdead_beefu64)
+        dene.test_support.write_path(stray.clone(), "stray")?
+        dene.checkpoint.drop_at(root.clone(), ws.clone(), "second")?
+        assert !dene.test_support.path_exists(stray)
+        assert dene.test_support.path_exists(base_pack)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "packed_update_uses_precomputed_hashes_and_missing_source_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-packupd")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        for i in 0..600u64 {
+            dene.test_support.write_path(dene.paths.join(ws, "f${ckp_pad3(i)}.txt"), "value-${ckp_pad3(i)}\n".clone())?
+        }
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        let base_id = ckp_pair(dene.checkpoint.find_meta(root.clone(), key.clone(), "base")).0
+        let base_manifest = dene.checkpoint.manifest.load_manifest(root.clone(), base_id)?
+        let base_upsert = base_manifest.upserts[0].clone()
+        let later: i64 = std.sys.Clock.wall().ns + 30_000_000_000i64
+        dene.test_support.set_mtime(dene.paths.join(ws.clone(), "f000.txt"), later)
+        for i in 1..600u64 {
+            dene.test_support.write_path(dene.paths.join(ws, "f${ckp_pad3(i)}.txt"), "Value-${ckp_pad3(i)}\n".clone())?
+        }
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "second", "")?
+        let second_id = ckp_pair(dene.checkpoint.find_meta(root.clone(), key, "second")).0
+        let second = dene.checkpoint.manifest.load_manifest(root.clone(), second_id)?
+        assert second.upserts.len() == 600u64
+        let all_packed: bool = true
+        for e in second.upserts.clone() { if e.pack == 0u64 { all_packed = false } }
+        assert all_packed
+        let touched: Option<dene.checkpoint.manifest.ManifestEntry> = .None
+        for e in second.upserts { if e.path == "f000.txt" { touched = .Some(e.clone()) } }
+        match touched {
+            .Some(t) => {
+                assert t.pack == base_upsert.pack
+                assert t.offset == base_upsert.offset
+                assert t.hash == base_upsert.hash
+            },
+            .None => assert false,
+        }
+        dene.checkpoint.restore_core(root.clone(), ws.clone(), "base", true)?
+        assert ckp_read(dene.paths.join(ws.clone(), "f001.txt")) == "value-001\n"
+        let pending: Vec<(str, dene.diff_engine.EntryKind, Option<str>)> = []
+        for i in 0..600u64 {
+            let rel = "missing-${ckp_pad3(i)}.txt".clone()
+            let kind: dene.diff_engine.EntryKind = .File {
+                len: 10u64, mtime: 0i64, mtime_set: false, mode: 0o644u32,
+                ctime: 0i64, ctime_set: false, ino: 0u64, dev: 0u64,
+            }
+            pending.push((rel, kind, .None))
+        }
+        let res: Result<Vec<dene.checkpoint.manifest.ManifestEntry>, dene.error.Error> = try {
+            .Ok(dene.checkpoint.manifest.capture_entries(root.clone(), ws.clone(), pending)?)
+        } catch {
+            e => .Err(e),
+        }
+        let err = ckp_err_text(res)
+        assert err.contains("unreadable")
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "packed_gc_removes_stray_pack_and_tmp_files_are_ignored" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-packgc")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let packs_dir = dene.checkpoint.pack.packs_dir(root.clone())
+        dene.test_support.mkdir_path(packs_dir.clone())?
+        let tmp_keep = dene.paths.join(packs_dir.clone(), ".tmp-keep")
+        let stray = dene.paths.join(packs_dir.clone(), "not-a-pack")
+        dene.test_support.write_path(tmp_keep.clone(), "in-flight")?
+        dene.test_support.write_path(stray.clone(), "stray")?
+        assert dene.checkpoint.pack.pack_files(root.clone()).len() == 1u64
+        assert dene.test_support.path_exists(tmp_keep.clone())
+        dene.checkpoint.store.gc_blobs(root.clone())
+        assert !dene.test_support.path_exists(stray)
+        assert dene.test_support.path_exists(tmp_keep)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "manifest_v3_binary_roundtrip_shrinks_shared_prefixes_and_keeps_v2_readable" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-mf3")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        for i in 0..200u64 {
+            let rel = "packages/pkg${ckp_pad3(i / 20u64)}/file${ckp_pad3(i)}.txt"
+            dene.test_support.write_path(dene.paths.join(ws, rel), "content-${ckp_pad3(i)}\n".clone())?
+        }
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        let id = ckp_pair(dene.checkpoint.find_meta(root.clone(), key, "base")).0
+        let path = dene.checkpoint.manifest.manifest_path(root.clone(), id.clone())
+        let bytes = dene.fs.read(path.clone())?
+        assert ckp_starts_with(bytes.clone(), b"DENE-MF3\n")
+        let loaded = dene.checkpoint.manifest.load_manifest(root.clone(), id.clone())?
+        assert loaded.upserts.len() == 200u64
+        let v2_payload = dene.checkpoint.manifest.encode_postcard(loaded.clone())
+        let v2 = ckp_concat_bytes(std.bytes.of_str("DENE-MF2\n"), v2_payload)
+        assert bytes.len() * 2u64 < v2.len()
+        dene.checkpoint.manifest.atomic_write(path.clone(), v2.view_of())?
+        let from_v2 = dene.checkpoint.manifest.load_manifest(root.clone(), id.clone())?
+        assert from_v2.upserts.len() == 200u64
+        assert from_v2.upserts[0].path == loaded.upserts[0].path
+        assert from_v2.upserts[0].hash == loaded.upserts[0].hash
+        let json_text = dene.checkpoint.manifest.encode_json(loaded.clone())
+        let json_bytes = std.bytes.of_str(json_text)
+        dene.checkpoint.manifest.atomic_write(path.clone(), json_bytes.view_of())?
+        let from_json = dene.checkpoint.manifest.load_manifest(root.clone(), id.clone())?
+        assert from_json.upserts.len() == 200u64
+        assert from_json.upserts[199].hash == loaded.upserts[199].hash
+        dene.checkpoint.manifest.write_manifest(root.clone(), id.clone(), loaded.clone())?
+        let full = dene.fs.read(path.clone())?
+        dene.test_support.write_path_bytes(path.clone(), ckp_truncate_vec(full.clone(), full.len() - 8u64))?
+        let res: Result<dene.checkpoint.manifest.Manifest, dene.error.Error> = try {
+            .Ok(dene.checkpoint.manifest.load_manifest(root.clone(), id.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        let err = ckp_err_text(res)
+        assert err.contains("corrupt")
+        dene.checkpoint.manifest.write_manifest(root.clone(), id.clone(), loaded)?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "packages/pkg000/file000.txt"), "changed\n")?
+        dene.checkpoint.restore_at(root.clone(), ws.clone(), "base", true)?
+        assert ckp_read(dene.paths.join(ws.clone(), "packages/pkg000/file000.txt")) == "content-000\n"
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "manifest_v2_binary_roundtrip_smaller_and_legacy_json_loads" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-binmf")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        let ws = dene.paths.join(root.clone(), "ws")
+        dene.test_support.mkdir_path(ws.clone())?
+        for i in 0..200u64 {
+            dene.test_support.write_path(dene.paths.join(ws, "f${ckp_pad3(i)}.txt"), "content-${ckp_pad3(i)}\n".clone())?
+        }
+        dene.checkpoint.manifest.create_at(root.clone(), ws.clone(), "base", "")?
+        let key = dene.checkpoint.workspace_key(ws.clone())
+        let id = ckp_pair(dene.checkpoint.find_meta(root.clone(), key, "base")).0
+        let path = dene.checkpoint.manifest.manifest_path(root.clone(), id.clone())
+        let bytes = dene.fs.read(path.clone())?
+        assert ckp_starts_with(bytes.clone(), b"DENE-MF3\n")
+        let loaded = dene.checkpoint.manifest.load_manifest(root.clone(), id.clone())?
+        assert loaded.upserts.len() == 200u64
+        let json_len = dene.checkpoint.manifest.encode_json(loaded.clone()).len()
+        assert bytes.len() < json_len && bytes.len() < 24_000u64
+        let json_text = dene.checkpoint.manifest.encode_json(loaded.clone())
+        let json_bytes = std.bytes.of_str(json_text)
+        dene.checkpoint.manifest.atomic_write(path.clone(), json_bytes.view_of())?
+        let legacy = dene.checkpoint.manifest.load_manifest(root.clone(), id.clone())?
+        assert legacy.upserts.len() == 200u64
+        assert legacy.upserts[0].hash == loaded.upserts[0].hash
+        assert legacy.upserts[0].path == loaded.upserts[0].path
+        dene.checkpoint.manifest.write_manifest(root.clone(), id.clone(), loaded.clone())?
+        let full = dene.fs.read(path.clone())?
+        dene.test_support.write_path_bytes(path.clone(), ckp_truncate_vec(full.clone(), full.len() - 8u64))?
+        let res: Result<dene.checkpoint.manifest.Manifest, dene.error.Error> = try {
+            .Ok(dene.checkpoint.manifest.load_manifest(root.clone(), id.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        let err = ckp_err_text(res)
+        assert err.contains("corrupt")
+        dene.checkpoint.manifest.write_manifest(root.clone(), id.clone(), loaded)?
+        dene.test_support.write_path(dene.paths.join(ws.clone(), "f000.txt"), "changed\n")?
+        dene.checkpoint.restore_at(root.clone(), ws.clone(), "base", true)?
+        assert ckp_read(dene.paths.join(ws.clone(), "f000.txt")) == "content-000\n"
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "records_roundtrip_compressed_and_raw_and_roll_packs" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-pack-rt")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        dene.test_support.mkdir_path(root.clone())?
+        let b = dene.checkpoint.pack.PackBuilder.new(root.clone())
+        let compressible = ckp_bytes_repeat(97u8, 400u64)
+        let loc1 = b.append(compressible.view_of())?
+        let p1 = loc1.0
+        let o1 = loc1.1
+        let raw: Vec<u8> = Vec.with_capacity<u8>(400u64)
+        for i in 0..400u64 { raw.push((i % 256u64).to_u8()) }
+        let loc1b = b.append(raw.view_of())?
+        assert p1 == loc1b.0
+        assert o1 == 0u64
+        assert loc1b.1 > 0u64
+        let state: u64 = 0x1234_5678u64
+        let mask: u64 = 0xffff_ffffu64
+        for _ in 0..1400u64 {
+            let data: Vec<u8> = Vec.with_capacity<u8>(400u64)
+            for _ in 0..400u64 {
+                state = (state ^ ((state << 13u64) & mask)) & mask
+                state = (state ^ (state >> 17u64)) & mask
+                state = (state ^ ((state << 5u64) & mask)) & mask
+                data.push((state & 0xffu64).to_u8())
+            }
+            b.append(data.view_of())?
+        }
+        b.finish()?
+        let packs = dene.checkpoint.pack.pack_files(root.clone())
+        assert packs.len() >= 2u64
+        assert dene.checkpoint.pack.read_packed(root.clone(), p1, o1, 400u64)? == compressible
+        assert dene.checkpoint.pack.read_packed(root.clone(), p1, loc1b.1, 400u64)? == raw
+        let empty = dene.checkpoint.pack.PackBuilder.new(root.clone())
+        empty.finish()?
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "read_errors_cover_missing_nonregular_bounds_and_corruption" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-pack-err")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        dene.test_support.mkdir_path(root.clone())?
+        let b = dene.checkpoint.pack.PackBuilder.new(root.clone())
+        let data = std.bytes.of_str("compressible compressible compressible compressible")
+        let loc = b.append(data.view_of())?
+        let pid = loc.0
+        let off = loc.1
+        b.finish()?
+        let pack = dene.checkpoint.pack.pack_path(root.clone(), pid)
+        assert dene.checkpoint.pack.read_packed(root.clone(), pid, off, data.len())? == data
+        let uid_missing = 0xffff_ffff_ffff_ffffu64
+        assert ckp_read_packed_err(root.clone(), uid_missing, 0u64, 0u64)
+        let link = dene.paths.join(dene.checkpoint.pack.packs_dir(root.clone()), "link.pack")
+        dene.fs.symlink(pack.clone(), link.clone())?
+        assert ckp_read_packed_path_err(link, off, data.len())
+        assert ckp_read_packed_path_err(root.clone(), off, 1u64)
+        assert ckp_read_packed_err(root.clone(), pid, 1_000_000u64, 0u64)
+        let bytes = dene.fs.read(pack.clone())?
+        let word = ckp_u32_le(bytes.clone(), 0u64)
+        let bad_word = (word & 0x8000_0000u32) | 0x1000u32
+        let bad = ckp_with_header(bytes.clone(), bad_word)
+        dene.fs.write(pack.clone(), bad.view_of())?
+        assert ckp_read_packed_err(root.clone(), pid, off, data.len())
+        let word2 = ckp_u32_le(bytes.clone(), 0u64)
+        let corrupt_header = (word2 & 0x8000_0000u32) | 8u32
+        let corrupt: Vec<u8> = []
+        ckp_push_u32_le(mut corrupt, corrupt_header)
+        ckp_push_u32_le(mut corrupt, data.len().to_u32())
+        corrupt.push(0xffu8)
+        corrupt.push(0xffu8)
+        corrupt.push(0xffu8)
+        corrupt.push(0xffu8)
+        dene.fs.write(pack.clone(), corrupt.view_of())?
+        assert ckp_read_packed_err(root.clone(), pid, off, data.len())
+        let raw_b = dene.checkpoint.pack.PackBuilder.new(root.clone())
+        let raw_data: Vec<u8> = [1u8, 2u8, 3u8]
+        let loc2 = raw_b.append(raw_data.view_of())?
+        raw_b.finish()?
+        assert ckp_read_packed_err(root.clone(), loc2.0, loc2.1, 4u64)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "builder_drop_cleans_unfinished_temp" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-pack-drop")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        dene.test_support.mkdir_path(root.clone())?
+        let b = dene.checkpoint.pack.PackBuilder.new(root.clone())
+        let appended = b.append(std.bytes.of_str("data").view_of())?
+        let _ = appended
+        let tmp: str = b.tmp_path() ?? ""
+        assert dene.test_support.path_exists(tmp.clone())
+        // Blood has no Drop; unfinished builders are cleaned with abort().
+        b.abort()
+        assert !dene.test_support.path_exists(tmp)
+        assert dene.checkpoint.pack.pack_files(root.clone()).len() == 0u64
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "builder_io_errors_surface_and_clean_up" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-pack-io")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let root = dene.paths.join(p.dir.clone(), "root-io-create")
+        let dir = dene.checkpoint.pack.packs_dir(root.clone())
+        dene.test_support.mkdir_path(dir.clone())?
+        dene.test_support.chmod_path(dir.clone(), 0o555u32)
+        let b = dene.checkpoint.pack.PackBuilder.new(root.clone())
+        let res: Result<(u64, u64), dene.error.Error> = try {
+            .Ok(b.append(std.bytes.of_str("x").view_of())?)
+        } catch {
+            e => .Err(e),
+        }
+        dene.test_support.chmod_path(dir.clone(), 0o755u32)
+        let err = ckp_err_text(res)
+        assert err.contains("cannot create pack")
+        dene.test_support.remove_path(root)
+        let root2 = dene.paths.join(p.dir.clone(), "root-io-write")
+        dene.test_support.mkdir_path(root2.clone())?
+        let b2 = dene.checkpoint.pack.PackBuilder.new(root2.clone())
+        b2.append(std.bytes.of_str("first").view_of())?
+        let tmp = b2.tmp_path() ?? ""
+        assert dene.test_support.path_exists(tmp.clone())
+        // Blood's PackBuilder rewrites the temp path per append and std Fs.write
+        // replaces existing files, so remove its parent to force the write error.
+        dene.fs.remove_tree(dene.checkpoint.pack.packs_dir(root2.clone()))?
+        let res2: Result<(u64, u64), dene.error.Error> = try {
+            .Ok(b2.append(std.bytes.of_str("more").view_of())?)
+        } catch {
+            e => .Err(e),
+        }
+        let err2 = ckp_err_text(res2)
+        assert err2.contains("cannot write pack")
+        assert !dene.test_support.path_exists(tmp)
+        dene.test_support.remove_path(root2)
+    }
+}
+
+test "finish_rename_failure_removes_temp" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("ck-pack-rename-fail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "root")
+        dene.test_support.mkdir_path(root.clone())?
+        let b = dene.checkpoint.pack.PackBuilder.new(root.clone())
+        b.append(std.bytes.of_str("data").view_of())?
+        let tmp = b.tmp_path() ?? ""
+        let fname = dene.paths.file_name(tmp.clone()) ?? ""
+        let parts = fname.split("-")
+        let last = parts[parts.len() - 1u64].clone()
+        let pack_id_res: Result<u64, str> = try {
+            .Ok(std.num.parse_u64(last)?)
+        } catch {
+            _ => .Err("bad"),
+        }
+        let pack_id: u64 = match pack_id_res {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        let dst = dene.checkpoint.pack.pack_path(root.clone(), pack_id)
+        dene.test_support.mkdir_path(dst)?
+        let res: Result<(), dene.error.Error> = try {
+            .Ok(b.finish()?)
+        } catch {
+            e => .Err(e),
+        }
+        let err = ckp_err_text(res)
+        assert err.contains("cannot finalize pack")
+        assert !dene.test_support.path_exists(tmp)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "v3_wire_roundtrips_text_hash_unicode_shared_prefix_and_path_locator" {
+    let manifest = dene.checkpoint.manifest.Manifest {
+        upserts: [
+            ckp_wire_entry("é", "not-hex", 42u64, 7u64),
+            ckp_wire_entry("è", "00ff", 0u64, 0u64),
+            ckp_wire_entry("é/three", "", 1u64, 0xffff_ffff_ffff_ffffu64),
+        ],
+        deletes: ["gone"],
+        dir_upserts: [("dir", 0o755u32)],
+        dir_deletes: ["olddir"],
+    }
+    let bytes = dene.checkpoint.manifest.encode_v3(manifest)
+    let payload: [u8] = bytes[9..]
+    let decoded = dene.checkpoint.manifest.decode_v3(payload)?
+    assert decoded.upserts.len() == 3u64
+    assert decoded.upserts[0].hash == "not-hex"
+    assert decoded.upserts[1].hash == "00ff"
+    assert decoded.upserts[1].path == "è"
+    assert decoded.upserts[2].path == "é/three"
+    assert decoded.upserts[0].pack == 42u64
+    assert decoded.upserts[0].offset == 7u64
+    assert decoded.upserts[0].ino == 0xffff_ffff_ffff_ffffu64
+    assert decoded.upserts[1].dev == 9u64
+    assert decoded.upserts[2].offset == 0xffff_ffff_ffff_ffffu64
+    assert !decoded.upserts[0].ctime_set
+    assert decoded.upserts[0].ctime_secs == 0u64
+    assert decoded.upserts[0].mtime_secs == 123u64
+    assert decoded.upserts[0].mtime_nanos == 456u32
+    assert decoded.deletes == ["gone"]
+    assert decoded.dir_upserts.len() == 1u64
+    assert decoded.dir_upserts[0].0 == "dir"
+    assert decoded.dir_upserts[0].1 == 0o755u32
+    assert decoded.dir_deletes == ["olddir"]
+}
+
+test "v3_wire_rejects_invalid_prefix_and_garbage" {
+    let payload: Vec<u8> = []
+    ckp_push_var_u64(mut payload, 1u64)
+    ckp_push_wire_entry(mut payload, 0u64, "x", 1u64)
+    ckp_push_var_u64(mut payload, 0u64)
+    ckp_push_var_u64(mut payload, 0u64)
+    ckp_push_var_u64(mut payload, 0u64)
+    ckp_push_var_u64(mut payload, 0u64)
+    let res: Result<dene.checkpoint.manifest.Manifest, dene.error.Error> = try {
+        .Ok(dene.checkpoint.manifest.decode_v3(payload.view_of())?)
+    } catch {
+        e => .Err(e),
+    }
+    assert ckp_err_text(res) == "invalid pack index"
+    for prefix_len in [1u64, 3u64] {
+        let bad: Vec<u8> = []
+        ckp_push_var_u64(mut bad, 1u64)
+        ckp_push_wire_entry(mut bad, prefix_len, "x", 1u64)
+        ckp_push_var_u64(mut bad, 0u64)
+        ckp_push_var_u64(mut bad, 0u64)
+        ckp_push_var_u64(mut bad, 0u64)
+        ckp_push_var_u64(mut bad, 1u64)
+        ckp_push_var_u64(mut bad, 7u64)
+        let r2: Result<dene.checkpoint.manifest.Manifest, dene.error.Error> = try {
+            .Ok(dene.checkpoint.manifest.decode_v3(bad.view_of())?)
+        } catch {
+            e => .Err(e),
+        }
+        assert ckp_err_text(r2) == "invalid path prefix"
+    }
+    let garbage: Vec<u8> = [0xffu8]
+    let r3: Result<dene.checkpoint.manifest.Manifest, dene.error.Error> = try {
+        .Ok(dene.checkpoint.manifest.decode_v3(garbage.view_of())?)
+    } catch {
+        e => .Err(e),
+    }
+    assert r3.is_err()
+}

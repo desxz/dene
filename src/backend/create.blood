@@ -1,0 +1,770 @@
+namespace dene.backend
+
+priv fn optional_stat(path: str) -> Option<std.sys.Stat> needs { dene.Host } {
+    try {
+        .Some(dene.fs.stat(path)?)
+    } catch {
+        dene.error.Error.Io { .. } => .None,
+        dene.error.Error.Msg { .. } => .None,
+    }
+}
+
+priv fn chmod_quiet(path: str, mode: u32) needs { dene.Host } {
+    let _: bool = try { dene.sys.chmod(path, mode)?; true } catch {
+        dene.error.Error.Io { .. } => false,
+        dene.error.Error.Msg { .. } => false,
+    }
+}
+
+priv fn symlink_quiet(target: str, link: str) needs { dene.Host } {
+    let _: bool = try { dene.fs.symlink(target, link)?; true } catch {
+        dene.error.Error.Io { .. } => false,
+        dene.error.Error.Msg { .. } => false,
+    }
+}
+
+pub fn create_snapshot(source: str, target: str, excludes: [str]) -> SnapshotHandle needs { dene.Host } fails { dene.error.Error } {
+    create_snapshot_inner(source, target, excludes, false)?
+}
+
+pub fn create_snapshot_inner(
+    source: str,
+    target: str,
+    excludes: [str],
+    legacy_only: bool,
+) -> SnapshotHandle needs { dene.Host } fails { dene.error.Error } {
+    let parent: str = match dene.paths.parent(target.clone()) {
+        .Some(v) => v,
+        .None => fail dene.error.Error.msg("sandbox path has no parent directory"),
+    }
+    ensure_private_sandbox_root(parent)?
+    if std.os.linux() && !legacy_only
+        && !dene.fs.env_is_set("DENE_NO_OVERLAY")
+        && !dene.fs.env_is_set("SNAP_NO_OVERLAY")
+    {
+        let overlay_attempt: Result<SnapshotHandle, dene.error.Error> = try {
+            .Ok(try_overlay_snapshot(source, target.clone(), excludes)?)
+        } catch {
+            e => .Err(e),
+        }
+        match overlay_attempt {
+            .Ok(h) => return h,
+            .Err(_) => (),
+        }
+    }
+    try { prepare_target_dir(target.clone())? } catch { e => fail e }
+    if std.os.macos() {
+        if !legacy_only {
+            let fast: Result<SnapshotPlan, dene.error.Error> = try {
+                let plan: SnapshotPlan = plan_snapshot(source, target.clone(), excludes)?
+                execute_plan(source, target.clone(), plan)?
+                .Ok(plan)
+            } catch {
+                e => .Err(e),
+            }
+            match fast {
+                .Ok(plan) => {
+                    return SnapshotHandle {
+                        path: target.clone(),
+                        keep: false,
+                        base_index: .Some(plan.index),
+                        hardlink_groups: plan.hardlink_groups,
+                        overlay_aux: .None,
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+        remove_tree_fast(target.clone())
+        let _: bool = try { prepare_target_dir(target.clone())?; true } catch {
+            dene.error.Error.Io { .. } => false,
+            dene.error.Error.Msg { .. } => false,
+        }
+    }
+    let skip_below: Option<str> = skip_below_for(source.clone(), target.clone())
+    let matcher: dene.cache_bypass.ExcludeMatcher = dene.cache_bypass.ExcludeMatcher.new(excludes)
+    let links: std.Map<str, str> = std.Map.new<str, str>()
+    let copied: Result<(), dene.error.Error> = try {
+        copy_tree(source, source, target.clone(), "", matcher, target, mut links, skip_below)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match copied {
+        .Err(e) => {
+            remove_tree_if_real_dir(target)
+            fail e
+        },
+        .Ok(_) => (),
+    }
+    SnapshotHandle {
+        path: target.clone(),
+        keep: false,
+        base_index: .None,
+        hardlink_groups: [],
+        overlay_aux: .None,
+    }
+}
+
+pub fn prepare_target_dir(target: str) -> () needs { dene.Host } fails { dene.error.Error } {
+    let made: Result<(), dene.error.Error> = try {
+        dene.fs.create_dir(target.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match made {
+        .Ok(_) => (),
+        .Err(e) => {
+            if !dene.error.Error.is_exists(e) {
+                fail e
+            }
+            let st: std.sys.Stat = dene.fs.stat(target.clone())?
+            if st.kind is .Symlink || !(st.kind is .Dir) {
+                fail dene.error.Error.msg("sandbox target ${target} already exists")
+            }
+            let empty: bool = try {
+                dene.fs.list(target.clone())?.len() == 0u64
+            } catch {
+                dene.error.Error.Io { .. } => false,
+                dene.error.Error.Msg { .. } => false,
+            }
+            if !empty {
+                fail dene.error.Error.msg("sandbox target ${target} already exists")
+            }
+        },
+    }
+    ()
+}
+
+pub fn skip_below_for(source: str, target: str) -> Option<str> {
+    match dene.paths.parent(target) {
+        .None => .None,
+        .Some(parent) => if parent == source { .None } else { .Some(parent) },
+    }
+}
+
+priv struct PlanPart {
+    excluded: std.Set<str>,
+    descend: std.Set<str>,
+    skip: std.Set<str>,
+    escaping: Vec<str>,
+    groups: std.Map<str, Vec<str>>,
+    index_files: std.Map<str, dene.diff_engine.EntryKind>,
+    index_dirs: std.Map<str, u32>,
+}
+
+priv fn new_plan_part() -> PlanPart {
+    PlanPart {
+        excluded: std.Set.new<str>(),
+        descend: std.Set.new<str>(),
+        skip: std.Set.new<str>(),
+        escaping: [],
+        groups: std.Map.new<str, Vec<str>>(),
+        index_files: std.Map.new<str, dene.diff_engine.EntryKind>(),
+        index_dirs: std.Map.new<str, u32>(),
+    }
+}
+
+priv struct SnapshotPlan {
+    excluded: std.Set<str>,
+    descend: std.Set<str>,
+    skip: std.Set<str>,
+    escaping: Vec<str>,
+    hardlink_groups: Vec<Vec<str>>,
+    index: dene.diff_engine.Collected,
+    whole_clone_ok: bool,
+}
+
+priv fn absolute_of(path: str) -> str needs { dene.Host } {
+    let par: str = match dene.paths.parent(path.clone()) {
+        .Some(p) => p,
+        .None => path.clone(),
+    }
+    let par_abs: str = try {
+        dene.fs.canonicalize(par)?
+    } catch {
+        dene.error.Error.Io { .. } => par.clone(),
+        dene.error.Error.Msg { .. } => par.clone(),
+    }
+    dene.paths.absolute_of(path, .Some(par_abs))
+}
+
+priv fn mark_descend(mut descend: std.Set<str>, rel: str) {
+    loop (cur: str = rel.clone()) {
+        match dene.paths.parent(cur) {
+            .Some(p) => {
+                if p.is_empty() || p == "." {
+                    break
+                }
+                let _ = descend.insert(p.clone())
+                continue(p)
+            },
+            .None => break,
+        }
+    }
+}
+
+priv fn plan_walk_into(
+    src_dir: str,
+    src_root: str,
+    rel_base: str,
+    matcher: dene.cache_bypass.ExcludeMatcher,
+    index: bool,
+    mut part: PlanPart,
+) -> () needs { dene.Host } fails { dene.error.Error } {
+    let entries: Vec<std.sys.DirEntry> = dene.fs.list(src_dir.clone())?
+    for entry in entries {
+        let name: str = entry.name.clone()
+        let rel: str = dene.paths.join(rel_base, name.clone())
+        let src: str = dene.paths.join(src_dir, name)
+        plan_one(src_dir, src_root, rel, src, matcher, index, mut part)?
+    }
+}
+
+priv fn plan_one(
+    src_dir: str,
+    src_root: str,
+    rel: str,
+    src: str,
+    matcher: dene.cache_bypass.ExcludeMatcher,
+    index: bool,
+    mut part: PlanPart,
+) -> () needs { dene.Host } fails { dene.error.Error } {
+    if matcher.is_excluded(rel.clone()) {
+        let _ = part.excluded.insert(rel.clone())
+        mark_descend(mut part.descend, rel)
+        return
+    }
+    let name_is_git: bool = match dene.paths.file_name(rel.clone()) {
+        .Some(n) => n == ".git",
+        .None => false,
+    }
+    let indexed: bool = index && !name_is_git
+    let st: std.sys.Stat = dene.fs.stat(src.clone())?
+    match st.kind {
+        .Symlink => {
+            let target: str = dene.fs.read_link(src.clone())?
+            if indexed {
+                part.index_files.insert(rel.clone(), dene.diff_engine.EntryKind.Symlink { target: target.clone() })
+            }
+            let allowed: bool = dene.fs.env_is_set("DENE_ALLOW_EXTERNAL_SYMLINKS")
+            if !allowed && dene.paths.symlink_escapes(src_dir, target, src_root) {
+                part.escaping.push(rel.clone())
+            }
+            return
+        },
+        .Dir => {
+            if indexed {
+                part.index_dirs.insert(rel.clone(), st.mode.to_u32())
+            }
+            plan_walk_into(src.clone(), src_root, rel, matcher, indexed, mut part)?
+            return
+        },
+        .Other => {
+            if dene.diff_engine.is_fifo_stat(st) {
+                if indexed {
+                    part.index_files.insert(rel.clone(), dene.diff_engine.EntryKind.Fifo { mode: st.mode.to_u32() })
+                }
+                return
+            }
+            let _ = part.skip.insert(rel.clone())
+            mark_descend(mut part.descend, rel)
+            return
+        },
+        .File => {
+            if indexed {
+                part.index_files.insert(rel.clone(), dene.diff_engine.file_entry_of(st))
+                let nl: u64 = dene.sys.nlink(src)?
+                if nl > 1u64 {
+                    let key: str = "${st.dev}:${st.inode}"
+                    part.groups.push_entry(key, rel.clone())
+                }
+            }
+            return
+        },
+    }
+}
+
+priv fn plan_snapshot(source: str, target: str, excludes: [str]) -> SnapshotPlan needs { dene.Host } fails { dene.error.Error } {
+    let source_abs: str = dene.fs.canonicalize(source.clone())?
+    let target_abs: str = absolute_of(target.clone())
+    let skip_dir_abs: Option<str> = match dene.paths.parent(target.clone()) {
+        .Some(p) => .Some(absolute_of(p)),
+        .None => .None,
+    }
+    let matcher: dene.cache_bypass.ExcludeMatcher = dene.cache_bypass.ExcludeMatcher.new(excludes)
+    let part: PlanPart = new_plan_part()
+    let entries: Vec<std.sys.DirEntry> = dene.fs.list(source_abs.clone())?
+    for entry in entries {
+        let name: str = entry.name.clone()
+        let src: str = dene.paths.join(source_abs, name.clone())
+        plan_one(source_abs, source_abs, name, src, matcher, true, mut part)?
+    }
+    let plan: SnapshotPlan = SnapshotPlan {
+        excluded: part.excluded,
+        descend: part.descend,
+        skip: part.skip,
+        escaping: part.escaping,
+        hardlink_groups: [],
+        index: dene.diff_engine.Collected {
+            files: part.index_files,
+            dirs: part.index_dirs,
+            incomplete: false,
+        },
+        whole_clone_ok: false,
+    }
+    let target_rel: Option<str> = match dene.paths.strip_prefix(target_abs.clone(), source_abs.clone()) {
+        .Some(rel) => if rel.is_empty() { .None } else { .Some(rel) },
+        .None => .None,
+    }
+    match target_rel {
+        .Some(rel) => {
+            let _ = plan.skip.insert(rel.clone())
+            mark_descend(mut plan.descend, rel)
+        },
+        .None => (),
+    }
+    let skip_rel: Option<str> = match skip_dir_abs {
+        .Some(dir) => match dene.paths.strip_prefix(dir, source_abs.clone()) {
+            .Some(rel) => if rel.is_empty() { .None } else { .Some(rel) },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    match skip_rel {
+        .Some(rel) => {
+            let _ = plan.skip.insert(rel.clone())
+            mark_descend(mut plan.descend, rel)
+        },
+        .None => (),
+    }
+    let has_target_rel: bool = match target_rel {
+        .Some(_) => true,
+        .None => false,
+    }
+    let has_skip_rel: bool = match skip_rel {
+        .Some(_) => true,
+        .None => false,
+    }
+    plan.whole_clone_ok = !has_target_rel && !has_skip_rel
+    let groups_map: std.Map<str, Vec<str>> = part.groups
+    let groups: Vec<Vec<str>> = []
+    for values in groups_map.values() {
+        if values.len() > 1u64 {
+            groups.push(values.clone())
+        }
+    }
+    plan.hardlink_groups = groups
+    plan
+}
+
+priv fn remove_cloned(path: str) -> () needs { dene.Host } fails { dene.error.Error } {
+    let st: std.sys.Stat = dene.fs.stat(path.clone())?
+    if st.kind is .Dir {
+        dene.fs.remove_tree(path)?
+    } else {
+        dene.fs.remove(path)?
+    }
+}
+
+priv fn apply_plan_fixups(target: str, plan: SnapshotPlan) -> () needs { dene.Host } fails { dene.error.Error } {
+    let blocked: str = dene.paths.join(target.clone(), BLOCKED_SYMLINK_TARGET)
+    for rel in plan.escaping {
+        let dst: str = dene.paths.join(target, rel.clone())
+        dene.fs.remove_quiet(dst.clone())
+        warn_blocked_symlink_once()
+        dene.fs.symlink(blocked, dst)?
+    }
+    for group in plan.hardlink_groups {
+        if group.len() < 2u64 {
+            continue
+        }
+        let anchor: str = dene.paths.join(target, group[0].clone())
+        let i: u64 = 1u64
+        while i < group.len() {
+            let dst: str = dene.paths.join(target, group[i].clone())
+            dene.fs.remove_quiet(dst.clone())
+            dene.sys.link(anchor, dst)?
+            i += 1u64
+        }
+    }
+}
+
+priv fn execute_plan_whole(source: str, target: str, plan: SnapshotPlan) -> () needs { dene.Host } fails { dene.error.Error } {
+    let parent: str = match dene.paths.parent(target.clone()) {
+        .Some(v) => v,
+        .None => target.clone(),
+    }
+    let pid: u32 = std.sys.Process.pid()
+    let nanos: u64 = std.sys.Clock.now()
+    let tmp: str = dene.paths.join(parent, ".dene-clone-${pid}-${nanos}")
+    let attempt: Result<(), dene.error.Error> = try {
+        macos_clone_file(source.clone(), tmp.clone())?
+        for rel in plan.skip.items_view() {
+            remove_cloned(dene.paths.join(tmp, rel.clone()))?
+        }
+        for rel in plan.excluded.items_view() {
+            let dst: str = dene.paths.join(tmp, rel.clone())
+            remove_cloned(dst.clone())?
+            dene.fs.symlink(dene.paths.join(source, rel.clone()), dst)?
+        }
+        apply_plan_fixups(tmp.clone(), plan.clone())?
+        dene.fs.rename(tmp.clone(), target.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match attempt {
+        .Ok(_) => (),
+        .Err(e) => {
+            remove_tree_fast(tmp)
+            fail e
+        },
+    }
+}
+
+priv fn exec_contents(
+    src_dir: str,
+    src_root: str,
+    dst_dir: str,
+    rel_base: str,
+    plan: SnapshotPlan,
+) -> () needs { dene.Host } fails { dene.error.Error } {
+    let files: Vec<(str, str, Option<u32>)> = []
+    let entries: Vec<std.sys.DirEntry> = dene.fs.list(src_dir.clone())?
+    for entry in entries {
+        let name: str = entry.name.clone()
+        let rel: str = dene.paths.join(rel_base, name.clone())
+        let src: str = dene.paths.join(src_dir, name.clone())
+        let dst: str = dene.paths.join(dst_dir, name)
+        if plan.skip.contains(rel.clone()) {
+            continue
+        }
+        if plan.excluded.contains(rel.clone()) {
+            symlink_quiet(dene.paths.join(src_root, rel.clone()), dst.clone())
+            continue
+        }
+        let st: std.sys.Stat = dene.fs.stat(src.clone())?
+        match st.kind {
+            .Dir => {
+                if plan.descend.contains(rel.clone()) {
+                    dene.fs.create_dir(dst.clone())?
+                    exec_contents(src.clone(), src_root, dst.clone(), rel.clone(), plan)?
+                    chmod_quiet(dst.clone(), st.mode.to_u32())
+                } else {
+                    dene.sys.clone_file_raw(src.clone(), dst.clone())?
+                }
+                continue
+            },
+            .Symlink => {
+                let link: str = dene.fs.read_link(src.clone())?
+                dene.fs.symlink(link, dst)?
+                continue
+            },
+            .Other => {
+                if dene.diff_engine.is_fifo_stat(st) {
+                    make_fifo(dst.clone(), 0o666u32)?
+                    chmod_quiet(dst.clone(), st.mode.to_u32())
+                }
+                continue
+            },
+            .File => (),
+        }
+        let perms: Option<u32> = match plan.index.files.lookup_str(rel.clone()) {
+            .Some(e) => dene.diff_engine.file_mode(e),
+            .None => .None,
+        }
+        files.push((src, dst, perms))
+    }
+    for f in files {
+        let (src, dst, perms) = f
+        clone_one_file(src, dst.clone())?
+        match perms {
+            .Some(mode) => chmod_quiet(dst, mode),
+            .None => (),
+        }
+    }
+}
+
+priv fn execute_plan(source: str, target: str, plan: SnapshotPlan) -> () needs { dene.Host } fails { dene.error.Error } {
+    if plan.whole_clone_ok {
+        execute_plan_whole(source, target, plan)?
+    } else {
+        exec_contents(source.clone(), source, target.clone(), "", plan.clone())?
+        apply_plan_fixups(target, plan)?
+    }
+}
+
+pub fn collect_excluded(
+    dir: str,
+    rel_base: str,
+    matcher: dene.cache_bypass.ExcludeMatcher,
+    mut out: Vec<str>,
+) -> () needs { dene.Host } {
+    let listed: Result<Vec<std.sys.DirEntry>, dene.error.Error> = try {
+        .Ok(dene.fs.list(dir.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match listed {
+        .Err(_) => (),
+        .Ok(entries) => {
+            entries.sort_by { a, b => a.name.cmp(b.name) }
+            for entry in entries {
+                let name: str = entry.name.clone()
+                let rel: str = dene.paths.join(rel_base, name.clone())
+                if matcher.is_excluded(rel.clone()) {
+                    out.push(rel)
+                    continue
+                }
+                if entry.kind is .Dir {
+                    collect_excluded(dene.paths.join(dir, name), rel, matcher, mut out)
+                }
+            }
+        },
+    }
+}
+
+pub fn build_excluded_links(source: str, links_root: str, excludes: [str]) -> () needs { dene.Host } fails { dene.error.Error } {
+    let matcher: dene.cache_bypass.ExcludeMatcher = dene.cache_bypass.ExcludeMatcher.new(excludes)
+    let excluded: Vec<str> = []
+    collect_excluded(source.clone(), "", matcher, mut excluded)
+    for rel in excluded {
+        let link: str = dene.paths.join(links_root, rel.clone())
+        let parent: str = match dene.paths.parent(link.clone()) {
+            .Some(v) => v,
+            .None => links_root,
+        }
+        dene.fs.make_dir_all(parent)?
+        dene.fs.symlink(dene.paths.join(source, rel.clone()), link)?
+    }
+    ()
+}
+
+fn path_has_prefix(p: str, base: str) -> bool {
+    if base == "/" {
+        return dene.paths.is_absolute(p)
+    }
+    p == base || (p.starts_with(base) && p.len() > base.len() && p.byte(base.len()) == '/')
+}
+
+pub fn target_inside_source(source: str, target_parent: str) -> bool needs { dene.Host } {
+    let source_abs: str = canonicalize_or_self(source)
+    let parent_abs: str = dene.paths.normalize_lexically(canonicalize_or_self(target_parent))
+    path_has_prefix(parent_abs, dene.paths.normalize_lexically(source_abs))
+}
+
+pub fn try_overlay_snapshot(source: str, target: str, excludes: [str]) -> SnapshotHandle needs { dene.Host } fails { dene.error.Error } {
+    let parent: str = match dene.paths.parent(target.clone()) {
+        .Some(v) => v,
+        .None => fail dene.error.Error.msg("sandbox path has no parent"),
+    }
+    if target_inside_source(source.clone(), parent.clone()) {
+        fail dene.error.Error.msg("sandbox target is inside the workspace")
+    }
+    if has_escaping_symlink(source.clone(), source.clone()) {
+        fail dene.error.Error.msg("workspace contains a symlink escaping its root")
+    }
+    let stem: str = match dene.paths.file_name(target.clone()) {
+        .Some(v) => v,
+        .None => "dene",
+    }
+    let upper: str = dene.paths.join(parent.clone(), "${stem}-upper")
+    let work: str = dene.paths.join(parent.clone(), "${stem}-work")
+    let lower: str = dene.paths.join(parent.clone(), "${stem}-lower")
+    let attempt: Result<(), dene.error.Error> = try {
+        build_excluded_links(source.clone(), lower.clone(), excludes)?
+        linux_overlay_try_mount(lower.clone(), source.clone(), target.clone(), upper.clone(), work.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match attempt {
+        .Err(e) => {
+            linux_overlay_unmount(target.clone())
+            remove_tree_fast(upper)
+            remove_tree_fast(work)
+            remove_tree_fast(lower)
+            remove_tree_if_real_dir(target)
+            fail e
+        },
+        .Ok(_) => (),
+    }
+    SnapshotHandle {
+        path: target.clone(),
+        keep: false,
+        base_index: .None,
+        hardlink_groups: [],
+        overlay_aux: .Some((upper, work, lower)),
+    }
+}
+
+pub fn has_escaping_symlink(dir: str, root: str) -> bool needs { dene.Host } {
+    let listed: Result<Vec<std.sys.DirEntry>, dene.error.Error> = try {
+        .Ok(dene.fs.list(dir.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match listed {
+        .Err(_) => true,
+        .Ok(entries) => {
+            for entry in entries {
+                let full: str = dene.paths.join(dir, entry.name.clone())
+                let st: Result<std.sys.Stat, dene.error.Error> = try {
+                    .Ok(dene.fs.stat(full.clone())?)
+                } catch {
+                    dene.error.Error.Io { .. } => return true,
+                    dene.error.Error.Msg { .. } => return true,
+                }
+                match st {
+                    .Ok(v) => {
+                        if v.kind is .Symlink {
+                            let t: Result<str, dene.error.Error> = try {
+                                .Ok(dene.fs.read_link(full.clone())?)
+                            } catch {
+                                e => .Err(e),
+                            }
+                            match t {
+                                .Ok(target) => {
+                                    if dene.paths.symlink_escapes(dir, target, root) {
+                                        return true
+                                    }
+                                },
+                                .Err(_) => return true,
+                            }
+                        } else if v.kind is .Dir {
+                            if has_escaping_symlink(full, root) {
+                                return true
+                            }
+                        }
+                    },
+                    .Err(_) => return true,
+                }
+            }
+            false
+        },
+    }
+}
+
+pub fn copy_tree(
+    src_root: str,
+    src_dir: str,
+    dst_dir: str,
+    rel_base: str,
+    matcher: dene.cache_bypass.ExcludeMatcher,
+    sandbox_root: str,
+    mut links: std.Map<str, str>,
+    skip_below: Option<str>,
+) -> () needs { dene.Host } fails { dene.error.Error } {
+    let files: Vec<(str, str, Option<u32>)> = []
+    let hard_links: Vec<(str, str)> = []
+    let dirs: Vec<(str, str, str, Option<u32>)> = []
+    let entries: Vec<std.sys.DirEntry> = dene.fs.list(src_dir.clone())?
+    for entry in entries {
+        let name: str = entry.name.clone()
+        let rel: str = dene.paths.join(rel_base, name.clone())
+        let src: str = dene.paths.join(src_dir, name.clone())
+        let dst: str = dene.paths.join(dst_dir, name.clone())
+        if src == sandbox_root {
+            continue
+        }
+        match skip_below {
+            .Some(below) => if src == below {
+                continue
+            },
+            .None => (),
+        }
+        if matcher.is_excluded(rel.clone()) {
+            symlink_quiet(dene.paths.join(src_root, rel.clone()), dst.clone())
+            continue
+        }
+        match entry.kind {
+            .Symlink => {
+                let link: str = dene.fs.read_link(src.clone())?
+                let allowed: bool = dene.fs.env_is_set("DENE_ALLOW_EXTERNAL_SYMLINKS")
+                if !allowed && dene.paths.symlink_escapes(src_dir, link.clone(), src_root) {
+                    warn_blocked_symlink_once()
+                    let blocked: str = dene.paths.join(sandbox_root, BLOCKED_SYMLINK_TARGET)
+                    dene.fs.symlink(blocked, dst)?
+                } else {
+                    dene.fs.symlink(link, dst)?
+                }
+                continue
+            },
+            .Dir => {
+                dene.fs.create_dir(dst.clone())?
+                let mode: Option<u32> = match optional_stat(src.clone()) {
+                    .Some(st) => .Some(st.mode.to_u32()),
+                    .None => .None,
+                }
+                dirs.push((src, dst, rel, mode))
+                continue
+            },
+            .Other => {
+                match optional_stat(src.clone()) {
+                    .Some(st) => {
+                        if dene.diff_engine.is_fifo_stat(st) {
+                            make_fifo(dst.clone(), 0o666u32)?
+                            chmod_quiet(dst.clone(), st.mode.to_u32())
+                        }
+                    },
+                    .None => (),
+                }
+                continue
+            },
+            .File => (),
+        }
+        let md: Option<std.sys.Stat> = optional_stat(src.clone())
+        let anchor: Option<str> = .None
+        match md {
+            .Some(st) => {
+                let nl: u64 = try { dene.sys.nlink(src.clone())? } catch {
+                    dene.error.Error.Io { .. } => 1u64,
+                    dene.error.Error.Msg { .. } => 1u64,
+                }
+                if nl > 1u64 {
+                    let key: str = "${st.dev}:${st.inode}"
+                    match links.lookup_str(key.clone()) {
+                        .Some(first) => anchor = .Some(first),
+                        .None => {
+                            links.insert(key, dst.clone())
+                        },
+                    }
+                }
+            },
+            .None => (),
+        }
+        match anchor {
+            .Some(first) => hard_links.push((first, dst)),
+            .None => {
+                let mode: Option<u32> = match md {
+                    .Some(st) => .Some(st.mode.to_u32()),
+                    .None => .None,
+                }
+                files.push((src, dst, mode))
+            },
+        }
+    }
+    for f in files {
+        let (src, dst, mode) = f
+        clone_one_file(src, dst.clone())?
+        match mode {
+            .Some(m) => chmod_quiet(dst, m),
+            .None => (),
+        }
+    }
+    for hl in hard_links {
+        let (anchor, dst) = hl
+        dene.sys.link(anchor, dst)?
+    }
+    for d in dirs {
+        let (src, dst, rel, mode) = d
+        copy_tree(src_root, src, dst.clone(), rel, matcher, sandbox_root, mut links, skip_below)?
+        match mode {
+            .Some(m) => chmod_quiet(dst, m),
+            .None => (),
+        }
+    }
+    ()
+}

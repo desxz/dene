@@ -1,0 +1,341 @@
+namespace dene.agent
+
+@derive(Eq, Copy)
+pub enum Agent {
+    Claude,
+    Codex,
+    Copilot,
+    Cursor,
+    OpenCode,
+}
+
+pub struct Ctx {
+    pub cwd: str,
+    pub global: bool,
+    pub home: Option<str>,
+    pub xdg: Option<str>,
+    pub codex_home: Option<str>,
+    pub copilot_home: Option<str>,
+}
+
+pub fn agent_name(agent: Agent) -> str {
+    match agent {
+        .Claude => "Claude Code",
+        .Codex => "Codex",
+        .Copilot => "Copilot",
+        .Cursor => "Cursor",
+        .OpenCode => "OpenCode",
+    }
+}
+
+pub fn all_agents() -> [Agent; 5] {
+    [.Claude, .Codex, .Copilot, .Cursor, .OpenCode]
+}
+
+pub fn instructions_path(agent: Agent, ctx: Ctx) -> Result<str, str> {
+    match agent {
+        .Claude => {
+            if ctx.global {
+                let home: str = match ctx.home {
+                    .Some(v) => v,
+                    .None => return .Err("HOME is not set; cannot resolve ~/.claude"),
+                }
+                .Ok(dene.paths.join(home, ".claude/CLAUDE.md"))
+            } else {
+                .Ok(dene.paths.join(ctx.cwd, "CLAUDE.md"))
+            }
+        },
+        .Codex => {
+            if ctx.global {
+                let base: str = match dene.agent.codex.home_dir(ctx.clone()) {
+                    .Some(v) => v,
+                    .None => return .Err("HOME is not set and CODEX_HOME is not set; cannot resolve ~/.codex"),
+                }
+                .Ok(dene.paths.join(base, "AGENTS.md"))
+            } else {
+                .Ok(dene.paths.join(ctx.cwd, "AGENTS.md"))
+            }
+        },
+        .Copilot => {
+            if ctx.global {
+                let base: str = match dene.agent.copilot.home_dir(ctx.clone()) {
+                    .Some(v) => v,
+                    .None => return .Err("HOME is not set and COPILOT_HOME is not set; cannot resolve ~/.copilot"),
+                }
+                .Ok(dene.paths.join(base, "copilot-instructions.md"))
+            } else {
+                .Ok(dene.paths.join(ctx.cwd, ".github/copilot-instructions.md"))
+            }
+        },
+        .Cursor => {
+            if ctx.global {
+                .Err("cursor instructions are project-scoped (use --hook for a global hook)")
+            } else {
+                .Ok(dene.paths.join(ctx.cwd, ".cursor/rules/dene.mdc"))
+            }
+        },
+        .OpenCode => {
+            if ctx.global {
+                let base: str = match dene.agent.opencode.config_dir(ctx.home.clone(), ctx.xdg.clone()) {
+                    .Some(v) => v,
+                    .None => return .Err("HOME is not set and XDG_CONFIG_HOME is not set; cannot resolve the OpenCode config directory"),
+                }
+                .Ok(dene.paths.join(base, "AGENTS.md"))
+            } else {
+                .Ok(dene.paths.join(ctx.cwd, "AGENTS.md"))
+            }
+        },
+    }
+}
+
+pub fn resolve_hook_path(agent: Agent, ctx: Ctx) -> Result<str, str> {
+    match agent {
+        .Claude => dene.agent.claude.settings_path(ctx.global, ctx.cwd, ctx.home),
+        .Codex => dene.agent.codex.hooks_path(ctx),
+        .Copilot => dene.agent.copilot.hook_path(ctx),
+        .Cursor => dene.agent.cursor.hooks_path(ctx),
+        .OpenCode => dene.agent.opencode.plugin_path(ctx.global, ctx.cwd, ctx.home, ctx.xdg),
+    }
+}
+
+fn hook_command(global: bool) -> str needs { dene.Host } {
+    if global {
+        dene.agent.files.current_exe()
+    } else {
+        "dene"
+    }
+}
+
+fn show_one(agent: Agent, ctx: Ctx) needs { dene.Host } {
+    match instructions_path(agent, ctx.clone()) {
+        .Ok(path) => {
+            let installed: bool = match dene.agent.files.read_text_opt(path.clone()) {
+                .Some(content) => dene.agent.instructions.contains_snippet(agent, content),
+                .None => false,
+            }
+            let state: str = if installed { "installed" } else { "not installed" }
+            dene.ui.print_line("${agent_name(agent)}: ${state} (${path})")
+        },
+        .Err(m) => dene.ui.print_line("${agent_name(agent)}: unavailable (${m})"),
+    }
+    let hook: bool = match resolve_hook_path(agent, ctx) {
+        .Ok(path) => match agent {
+            .Claude => dene.agent.claude.hook_present_in_file(path),
+            .Codex => dene.agent.codex.hook_present(path),
+            .Copilot => dene.agent.copilot.hook_present(path),
+            .Cursor => dene.agent.cursor.hook_present(path),
+            .OpenCode => dene.agent.opencode.plugin_hook_present(path),
+        },
+        .Err(_) => false,
+    }
+    dene.ui.print_line("  hook: ${if hook { "installed" } else { "not installed" }}")
+}
+
+fn guard_root(ctx: Ctx) -> Option<str> {
+    if ctx.global { .None } else { .Some(ctx.cwd.clone()) }
+}
+
+fn run_hook_step(agent: Agent, args: dene.cli.InitArgs, ctx: Ctx, hook_path: str) -> i32 needs { dene.Host } {
+    let root: Option<str> = guard_root(ctx.clone())
+    match agent {
+        .Claude => {
+            if args.uninstall {
+                dene.agent.claude.remove_hook(hook_path)
+            } else {
+                dene.agent.claude.install_hook(hook_path, args.global)
+            }
+        },
+        .Codex => {
+            if args.uninstall {
+                dene.agent.codex.remove_hook(hook_path, root)
+            } else {
+                let cmd: str = "${dene.agent.files.shell_word(hook_command(args.global))} hook codex"
+                dene.agent.codex.install_hook(hook_path, cmd, root)
+            }
+        },
+        .Copilot => {
+            if args.uninstall {
+                dene.agent.copilot.remove_hook(hook_path, root)
+            } else {
+                dene.agent.copilot.install_hook(hook_path, hook_command(args.global), root)
+            }
+        },
+        .Cursor => {
+            if args.uninstall {
+                dene.agent.cursor.remove_hook(hook_path, root)
+            } else {
+                dene.agent.cursor.install_hook(hook_path, hook_command(args.global), root)
+            }
+        },
+        .OpenCode => {
+            if args.uninstall {
+                dene.agent.opencode.uninstall(hook_path)
+            } else {
+                dene.agent.opencode.install(hook_path, root)
+            }
+        },
+    }
+}
+
+fn clean_legacy_copilot(ctx: Ctx) needs { dene.Host } {
+    let legacy: str = dene.paths.join(ctx.cwd.clone(), ".github/muse-instructions.md")
+    let read: Result<(str, bool), str> = dene.agent.files.read_existing(legacy.clone())
+    let (content, existed): (str, bool) = match read {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    if !existed || !dene.agent.instructions.contains_snippet(.Copilot, content.clone()) {
+        return
+    }
+    let new_content: str = dene.agent.instructions.remove_snippet(content, .Copilot)
+    if std.text.trim(new_content.clone()).len() == 0u64 {
+        dene.fs.remove_quiet(legacy)
+    } else if !dene.agent.files.symlinked_below(legacy.clone(), ctx.cwd.clone()) {
+        let _ = dene.agent.files.write_text_file(legacy, new_content)
+    }
+}
+
+fn install_or_remove(agent: Agent, args: dene.cli.InitArgs, ctx: Ctx) -> i32 needs { dene.Host } {
+    let hook_opt: Option<str> = .None
+    if args.hook || args.uninstall {
+        match resolve_hook_path(agent, ctx.clone()) {
+            .Ok(p) => hook_opt = .Some(p),
+            .Err(m) => return dene.runner.report_error("init", false, 1, m),
+        }
+    }
+    let hook_path: str = match hook_opt.clone() {
+        .Some(v) => v,
+        .None => "",
+    }
+    let instructions: Result<str, str> = instructions_path(agent, ctx.clone())
+    if args.hook && !args.uninstall {
+        match instructions.clone() {
+            .Ok(p) => match guard_root(ctx.clone()) {
+                .Some(root) => if dene.agent.files.symlinked_below(p.clone(), root) {
+                    return dene.runner.report_error("init", false, 1, "refusing to write instructions through a symlinked ${p}")
+                },
+                .None => (),
+            },
+            .Err(_) => (),
+        }
+        let code: i32 = run_hook_step(agent, args, ctx.clone(), hook_path.clone())
+        if code != 0i32 { return code }
+    }
+    let path: str = match instructions {
+        .Ok(p) => p,
+        .Err(m) => {
+            if agent is .Cursor && ctx.global && (args.hook || args.uninstall) {
+                dene.ui.print_line("dene: ${m}")
+                if args.hook {
+                    return 0i32
+                }
+                return run_hook_step(agent, args, ctx, hook_path)
+            }
+            return dene.runner.report_error("init", false, 1, m)
+        },
+    }
+    if !args.uninstall {
+        match guard_root(ctx.clone()) {
+            .Some(root) => if dene.agent.files.symlinked_below(path.clone(), root) {
+                return dene.runner.report_error("init", false, 1, "refusing to write instructions through a symlinked ${path}")
+            },
+            .None => (),
+        }
+    }
+    let read: Result<(str, bool), str> = dene.agent.files.read_existing(path.clone())
+    let (existing, existed): (str, bool) = match read {
+        .Ok(v) => v,
+        .Err(m) => return dene.runner.report_error("init", false, 1, m),
+    }
+    if args.uninstall {
+        let new_content: str = dene.agent.instructions.remove_snippet(existing, agent)
+        if !existed {
+            dene.ui.print_line("dene: no ${agent_name(agent)} instructions found at ${path}")
+        } else if dene.agent.instructions.is_effectively_empty(agent, new_content.clone()) {
+            dene.fs.remove_quiet(path.clone())
+            dene.ui.print_line("${dene.ui.green("✔")} dene: removed ${agent_name(agent)} instructions from ${path}")
+        } else {
+            let blocked: bool = false
+            match guard_root(ctx.clone()) {
+                .Some(root) => blocked = dene.agent.files.symlinked_below(path.clone(), root),
+                .None => (),
+            }
+            if blocked {
+                dene.ui.print_line("dene: ${path} is a symlink; leaving ${agent_name(agent)} instructions in place")
+            } else {
+                let wrote: Result<(), str> = dene.agent.files.write_text_file(path.clone(), new_content)
+                match wrote {
+                    .Ok(_) => dene.ui.print_line("${dene.ui.green("✔")} dene: removed ${agent_name(agent)} instructions from ${path}"),
+                    .Err(m) => return dene.runner.report_error("init", false, 1, m),
+                }
+            }
+        }
+        if agent is .Copilot && !ctx.global {
+            clean_legacy_copilot(ctx.clone())
+        }
+        return run_hook_step(agent, args, ctx, hook_path)
+    }
+    let base: str = if agent is .Cursor && (!existed || std.text.trim(existing.clone()).len() == 0u64) {
+        dene.agent.instructions.CURSOR_FRONTMATTER.clone()
+    } else {
+        existing.clone()
+    }
+    let new_content: str = dene.agent.instructions.append_snippet(base, agent)
+    if existed && new_content == existing {
+        dene.ui.print_line("dene: ${agent_name(agent)} instructions already installed in ${path}")
+    } else {
+        let wrote: Result<(), str> = dene.agent.files.write_text_file(path.clone(), new_content)
+        match wrote {
+            .Ok(_) => dene.ui.print_line("${dene.ui.green("✔")} dene: installed ${agent_name(agent)} instructions in ${path}"),
+            .Err(m) => return dene.runner.report_error("init", false, 1, m),
+        }
+    }
+    0i32
+}
+
+pub fn run(args: dene.cli.InitArgs) -> i32 needs { dene.Host } {
+    let ctx: Ctx = Ctx {
+        cwd: dene.runner.current_workspace(),
+        global: args.global,
+        home: match dene.vars.Vars.var("HOME") {
+            .Some(v) => if v.len() > 0u64 { .Some(v) } else { .None },
+            .None => .None,
+        },
+        xdg: match dene.vars.Vars.var("XDG_CONFIG_HOME") {
+            .Some(v) => if v.len() > 0u64 { .Some(v) } else { .None },
+            .None => .None,
+        },
+        codex_home: match dene.vars.Vars.var("CODEX_HOME") {
+            .Some(v) => if v.len() > 0u64 { .Some(v) } else { .None },
+            .None => .None,
+        },
+        copilot_home: match dene.vars.Vars.var("COPILOT_HOME") {
+            .Some(v) => if v.len() > 0u64 { .Some(v) } else { .None },
+            .None => .None,
+        },
+    };
+    let agents: Vec<Agent> = []
+    if args.claude { agents.push(.Claude) }
+    if args.codex { agents.push(.Codex) }
+    if args.copilot { agents.push(.Copilot) }
+    if args.cursor { agents.push(.Cursor) }
+    if args.opencode { agents.push(.OpenCode) }
+    if args.show {
+        if agents.len() == 0u64 {
+            for agent in all_agents() {
+                show_one(agent, ctx)
+            }
+        } else {
+            for agent in agents { show_one(agent, ctx) }
+        }
+        return 0i32
+    }
+    if agents.len() == 0u64 {
+        return dene.runner.report_error("init", false, 2, "specify at least one agent: --claude, --codex, --copilot, --cursor or --opencode (or use --show)")
+    }
+    for agent in agents {
+        let code: i32 = install_or_remove(agent, args, ctx)
+        if code != 0i32 { return code }
+    }
+    0i32
+}

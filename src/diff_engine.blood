@@ -1,0 +1,1054 @@
+namespace dene.diff_engine
+
+pub struct DiffReport {
+    pub added: Vec<str>,
+    pub modified: Vec<str>,
+    pub deleted: Vec<str>,
+    pub added_dirs: Vec<str>,
+    pub deleted_dirs: Vec<str>,
+    pub incomplete: bool,
+}
+
+pub fn DiffReport.empty() -> DiffReport {
+    DiffReport {
+        added: [], modified: [], deleted: [], added_dirs: [], deleted_dirs: [],
+        incomplete: false,
+    }
+}
+
+pub fn DiffReport.is_empty(r: DiffReport) -> bool {
+    r.added.len() == 0u64 && r.modified.len() == 0u64 && r.deleted.len() == 0u64
+        && r.added_dirs.len() == 0u64 && r.deleted_dirs.len() == 0u64
+}
+
+fn json_str_list(v: [str]) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for s in v {
+        items.push(.Str { value: s.clone() })
+    }
+    .List { items }
+}
+
+pub fn DiffReport.to_json_value(r: DiffReport) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("added", json_str_list(r.added))
+    obj.push("modified", json_str_list(r.modified))
+    obj.push("deleted", json_str_list(r.deleted))
+    obj.push("added_dirs", json_str_list(r.added_dirs))
+    obj.push("deleted_dirs", json_str_list(r.deleted_dirs))
+    obj.finish()
+}
+
+/// One filesystem entry at a path. Times are nanoseconds since the Unix epoch
+/// with a set bit when present.
+@derive(Eq)
+pub enum EntryKind {
+    File {
+        len: u64,
+        mtime: i64,
+        mtime_set: bool,
+        mode: u32,
+        ctime: i64,
+        ctime_set: bool,
+        ino: u64,
+        dev: u64,
+    },
+    Symlink { target: str },
+    Fifo { mode: u32 },
+}
+
+pub struct Collected {
+    pub files: std.Map<str, EntryKind>,
+    pub dirs: std.Map<str, u32>,
+    pub incomplete: bool,
+}
+
+pub fn Collected.empty() -> Collected {
+    Collected { files: std.Map.new<str, EntryKind>(), dirs: std.Map.new<str, u32>(), incomplete: false }
+}
+
+@derive(Eq)
+pub enum FileRef {
+    Path { path: str },
+    Packed { path: str, offset: u64, len: u64 },
+}
+
+pub fn file_entry_of(st: std.sys.Stat) -> EntryKind {
+    EntryKind.File {
+        len: st.len,
+        mtime: st.modified.ns,
+        mtime_set: true,
+        mode: st.mode.to_u32(),
+        ctime: st.changed.ns,
+        ctime_set: true,
+        ino: st.inode,
+        dev: st.dev,
+    }
+}
+
+pub fn is_fifo_stat(st: std.sys.Stat) -> bool {
+    (st.mode.to_u32() & 0o170000u32) == 0o010000u32
+}
+
+pub fn file_mode(entry: EntryKind) -> Option<u32> {
+    match entry {
+        EntryKind.File { mode, .. } => .Some(mode),
+        EntryKind.Symlink { .. } | EntryKind.Fifo { .. } => .None,
+    }
+}
+
+fn wrap_err(what: str, path: str, e: dene.error.Error) -> dene.error.Error {
+    dene.error.Error.msg("cannot ${what} ${path}: ${dene.error.Error.text(e)}")
+}
+
+priv fn list_dir(dir: str) -> Result<Vec<std.sys.DirEntry>, dene.error.Error> needs { dene.Host } {
+    try {
+        .Ok(dene.fs.list(dir)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn stat_path(path: str) -> Result<std.sys.Stat, dene.error.Error> needs { dene.Host } {
+    try {
+        .Ok(dene.fs.stat(path)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn collect_dir(
+    dir: str,
+    rel_base: str,
+    matcher: dene.cache_bypass.ExcludeMatcher,
+    mut out: Collected,
+    strict: bool,
+) -> () needs { dene.Host } fails { dene.error.Error } {
+    let listed: Result<Vec<std.sys.DirEntry>, dene.error.Error> = list_dir(dir)
+    match listed {
+        .Err(e) => {
+            if strict {
+                fail wrap_err("read", dir, e)
+            }
+            out.incomplete = true
+            return
+        },
+        .Ok(entries) => {
+            for entry in entries {
+                let name: str = entry.name.clone()
+                let rel: str = if rel_base.is_empty() { name.clone() } else { dene.paths.join(rel_base, name.clone()) }
+                if matcher.is_excluded(rel) {
+                    continue
+                }
+                let full: str = dene.paths.join(dir, name.clone())
+                let got: Result<std.sys.Stat, dene.error.Error> = stat_path(full)
+                match got {
+                    .Err(e) => {
+                        if strict {
+                            fail wrap_err("stat", full.clone(), e)
+                        }
+                        out.incomplete = true
+                        continue
+                    },
+                    .Ok(st) => {
+                        match st.kind {
+                            .Symlink => {
+                                let link: Result<str, dene.error.Error> = try {
+                                    .Ok(dene.fs.read_link(full.clone())?)
+                                } catch {
+                                    e => .Err(e),
+                                }
+                                match link {
+                                    .Ok(target) => {
+                                        out.files.insert(rel.clone(), EntryKind.Symlink { target })
+                                    },
+                                    .Err(e) => {
+                                        if strict {
+                                            fail wrap_err("read link", full.clone(), e)
+                                        }
+                                        out.incomplete = true
+                                    },
+                                }
+                            },
+                            .Dir => {
+                                out.dirs.insert(rel.clone(), st.mode.to_u32())
+                                try {
+                                    collect_dir(full.clone(), rel, matcher, mut out, strict)?
+                                } catch {
+                                    e => {
+                                        if strict {
+                                            fail e
+                                        }
+                                        out.incomplete = true
+                                    },
+                                }
+                            },
+                            .Other => {
+                                if is_fifo_stat(st) {
+                                    out.files.insert(rel.clone(), EntryKind.Fifo { mode: st.mode.to_u32() })
+                                }
+                            },
+                            .File => {
+                                out.files.insert(rel.clone(), file_entry_of(st))
+                            },
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
+priv fn collect_impl(root: str, excludes: [str], strict: bool) -> Collected needs { dene.Host } fails { dene.error.Error } {
+    let out: Collected = Collected.empty()
+    let matcher: dene.cache_bypass.ExcludeMatcher = dene.cache_bypass.ExcludeMatcher.new(excludes)
+    try {
+        collect_dir(root, "", matcher, mut out, strict)?
+    } catch {
+        e => {
+            if strict { fail e }
+            out.incomplete = true
+        },
+    }
+    out
+}
+
+pub fn collect(root: str, excludes: [str]) -> Collected needs { dene.Host } {
+    try {
+        collect_impl(root, excludes, false)?
+    } catch {
+        dene.error.Error.Io { .. } => Collected.empty(),
+        dene.error.Error.Msg { .. } => Collected.empty(),
+    }
+}
+
+pub fn collect_strict(root: str, excludes: [str]) -> Collected needs { dene.Host } fails { dene.error.Error } {
+    collect_impl(root, excludes, true)?
+}
+
+pub fn files_equal(a_path: str, b_path: str) -> bool needs { dene.Host } {
+    let a: Option<Vec<u8>> = try { .Some(dene.fs.read(a_path)?) } catch {
+        dene.error.Error.Io { .. } => .None,
+        dene.error.Error.Msg { .. } => .None,
+    }
+    let b: Option<Vec<u8>> = try { .Some(dene.fs.read(b_path)?) } catch {
+        dene.error.Error.Io { .. } => .None,
+        dene.error.Error.Msg { .. } => .None,
+    }
+    match (a, b) {
+        (.Some(x), .Some(y)) => std.bytes.eq(x, y),
+        _ => false,
+    }
+}
+
+fn probe_mtime(root: str) -> Option<bool> needs { dene.Host } {
+    let pid: u32 = std.sys.Process.pid()
+    let paths: Vec<str> = []
+    let complete: bool = true
+    for i in 0..8u64 {
+        let p: str = dene.paths.join(root, ".dene-probe-${pid}-${i}")
+        let ok: bool = try {
+            dene.fs.write_str(p.clone(), "x")?
+            true
+        } catch {
+            dene.error.Error.Io { .. } => false,
+            dene.error.Error.Msg { .. } => false,
+        }
+        if !ok {
+            complete = false
+        }
+        paths.push(p)
+    }
+    let seen: Vec<i64> = []
+    for p in paths {
+        let st: Result<std.sys.Stat, dene.error.Error> = try {
+            .Ok(dene.fs.stat(p.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        match st {
+            .Ok(v) => seen.push(v.modified.ns),
+            .Err(_) => complete = false,
+        }
+        dene.fs.remove_quiet(p)
+    }
+    if !complete {
+        return .None
+    }
+    seen.sort()
+    let distinct: u64 = 0u64
+    let i: u64 = 0u64
+    while i < seen.len() {
+        if i == 0u64 || seen[i] != seen[i - 1u64] {
+            distinct += 1u64
+        }
+        i += 1u64
+    }
+    .Some(distinct == 8u64)
+}
+
+/// Filesystem timestamp probe. A failed probe means "do not trust mtime".
+pub fn mtime_trusted(root: str) -> bool needs { dene.Host } {
+    match probe_mtime(root) {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+
+pub fn entry_eq_shallow(a: EntryKind, b: EntryKind, trust_mtime: bool, strict_fp: bool) -> Option<bool> {
+    match (a, b) {
+        (EntryKind.Symlink { target: x }, EntryKind.Symlink { target: y }) => .Some(x == y),
+        (EntryKind.Fifo { mode: x }, EntryKind.Fifo { mode: y }) => .Some(x == y),
+        (
+            EntryKind.File {
+                len: la, mtime: ma, mtime_set: mas, mode: oa,
+                ctime: ca, ctime_set: cas, ino: ia, dev: da,
+            },
+            EntryKind.File {
+                len: lb, mtime: mb, mtime_set: mbs, mode: ob,
+                ctime: cb, ctime_set: cbs, ino: ib, dev: db,
+            },
+        ) => {
+            if la != lb || oa != ob {
+                return .Some(false)
+            }
+            let fp_ok: bool = !strict_fp || (cas == cbs && ca == cb && ia == ib && da == db)
+            if mas && mbs && ma == mb && trust_mtime && fp_ok {
+                .Some(true)
+            } else {
+                .None
+            }
+        },
+        _ => .Some(false),
+    }
+}
+
+fn read_text_limited(path: str) -> Option<str> needs { dene.Host } {
+    let got: Result<Vec<u8>, dene.error.Error> = try {
+        .Ok(dene.fs.read(path)?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(bytes) => {
+            if bytes.len() > 1_048_576u64 {
+                return .None
+            }
+            try {
+                .Some(std.bytes.to_str(bytes)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+pub fn read_text_ref(source: FileRef) -> Option<str> needs { dene.Host } {
+    match source {
+        FileRef.Path { path } => read_text_limited(path),
+        FileRef.Packed { path, offset, len } => {
+            let got: Result<Vec<u8>, ()> = try {
+                .Ok(dene.checkpoint.pack.read_packed_path(path, offset, len)?)
+            } catch {
+                _ => .Err(()),
+            }
+            match got {
+                .Ok(bytes) => try {
+                    .Some(std.bytes.to_str(bytes)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                },
+                .Err(_) => .None,
+            }
+        },
+    }
+}
+
+pub fn line_stats_sources(base: FileRef, modified: FileRef) -> Option<(u64, u64)> needs { dene.Host } {
+    let old_opt: Option<str> = read_text_ref(base)
+    let new_opt: Option<str> = read_text_ref(modified)
+    if old_opt is .None && new_opt is .None {
+        return .None
+    }
+    let old: str = match old_opt {
+        .Some(v) => v,
+        .None => "",
+    }
+    let new: str = match new_opt {
+        .Some(v) => v,
+        .None => "",
+    }
+    let edits = diff.diff_lines(old, new)
+    let st = diff.stats(edits)
+    .Some((st.added, st.deleted))
+}
+
+pub fn packed_matches_file(pack: str, offset: u64, len: u64, file_path: str) -> bool needs { dene.Host } {
+    let expected: Result<Vec<u8>, ()> = try {
+        .Ok(dene.checkpoint.pack.read_packed_path(pack, offset, len)?)
+    } catch {
+        _ => .Err(()),
+    }
+    match expected {
+        .Err(_) => false,
+        .Ok(want) => {
+            let got: Result<Vec<u8>, dene.error.Error> = try {
+                .Ok(dene.fs.read(file_path)?)
+            } catch {
+                e => .Err(e),
+            }
+            match got {
+                .Ok(actual) => std.bytes.eq(want, actual),
+                .Err(_) => false,
+            }
+        },
+    }
+}
+
+pub fn files_refs_equal(a: FileRef, b: FileRef) -> bool needs { dene.Host } {
+    match (a, b) {
+        (FileRef.Path { path: pa }, FileRef.Path { path: pb }) => files_equal(pa, pb),
+        (FileRef.Packed { path, offset, len }, FileRef.Path { path: file })
+        | (FileRef.Path { path: file }, FileRef.Packed { path, offset, len }) => {
+            packed_matches_file(path, offset, len, file)
+        },
+        (
+            FileRef.Packed { path: pa, offset: oa, len: la },
+            FileRef.Packed { path: pb, offset: ob, len: lb },
+        ) => {
+            if la != lb {
+                return false
+            }
+            let ra: Result<Vec<u8>, ()> = try {
+                .Ok(dene.checkpoint.pack.read_packed_path(pa, oa, la)?)
+            } catch {
+                _ => .Err(()),
+            }
+            let rb: Result<Vec<u8>, ()> = try {
+                .Ok(dene.checkpoint.pack.read_packed_path(pb, ob, lb)?)
+            } catch {
+                _ => .Err(()),
+            }
+            match (ra, rb) {
+                (.Ok(x), .Ok(y)) => std.bytes.eq(x, y),
+                _ => false,
+            }
+        },
+    }
+}
+
+priv fn normalize_entries(files: std.Map<str, EntryKind>, root: str) -> std.Map<str, EntryKind> {
+    let out: std.Map<str, EntryKind> = std.Map.new<str, EntryKind>()
+    let keys: Vec<str> = files.keys()
+    for rel in keys {
+        let entry: EntryKind = match files.lookup_str(rel.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let kept: EntryKind = entry
+        match kept {
+            .Symlink { target } => {
+                let blocked: str = dene.paths.join(root, dene.backend.BLOCKED_SYMLINK_TARGET)
+                let full: str = dene.paths.join(root, rel.clone())
+                let link_dir: str = match dene.paths.parent(full) {
+                    .Some(v) => v,
+                    .None => root,
+                }
+                if target == blocked || dene.paths.symlink_escapes(link_dir, target, root) {
+                    kept = EntryKind.Symlink { target: dene.backend.BLOCKED_SYMLINK_TARGET.clone() }
+                }
+            },
+            .File { .. } | .Fifo { .. } => (),
+        }
+        out.insert(rel.clone(), kept)
+    }
+    out
+}
+
+pub fn diff_collected(
+    base: Collected,
+    modified: Collected,
+    base_path_of: (str) -> FileRef,
+    mod_path_of: (str) -> FileRef,
+    trust_mtime: bool,
+    strict_fp: bool,
+) -> DiffReport needs { dene.Host } {
+    let report: DiffReport = DiffReport.empty()
+    let mod_keys: Vec<str> = modified.files.keys()
+    mod_keys.sort()
+    let shallow_modified: std.Set<str> = std.Set.new<str>()
+    let candidates: Vec<str> = []
+    for rel in mod_keys {
+        let new_entry: EntryKind = match modified.files.lookup_str(rel.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        match base.files.lookup_str(rel.clone()) {
+            .None => report.added.push(rel.clone()),
+            .Some(old) => match entry_eq_shallow(old, new_entry, trust_mtime, strict_fp) {
+                .Some(true) => (),
+                .Some(false) => {
+                    let _ = shallow_modified.insert(rel.clone())
+                },
+                .None => candidates.push(rel.clone()),
+            },
+        }
+    }
+    let changed: std.Set<str> = std.Set.new<str>()
+    for rel in candidates {
+        if !files_refs_equal(base_path_of(rel.clone()), mod_path_of(rel.clone())) {
+            let _ = changed.insert(rel.clone())
+        }
+    }
+    let mod_keys2: Vec<str> = modified.files.keys()
+    mod_keys2.sort()
+    for rel in mod_keys2 {
+        if shallow_modified.contains(rel.clone()) || changed.contains(rel.clone()) {
+            report.modified.push(rel.clone())
+        }
+    }
+    let base_keys: Vec<str> = base.files.keys()
+    base_keys.sort()
+    for rel in base_keys {
+        if !modified.files.contains_str(rel.clone()) {
+            report.deleted.push(rel.clone())
+        }
+    }
+    let mod_dir_keys: Vec<str> = modified.dirs.keys()
+    mod_dir_keys.sort()
+    for rel in mod_dir_keys {
+        let mode: u32 = match modified.dirs.lookup_str(rel.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        match base.dirs.lookup_str(rel.clone()) {
+            .None => report.added_dirs.push(rel.clone()),
+            .Some(old_mode) => {
+                if old_mode != mode {
+                    report.added_dirs.push(rel.clone())
+                }
+            },
+        }
+    }
+    let base_dir_keys: Vec<str> = base.dirs.keys()
+    base_dir_keys.sort()
+    for rel in base_dir_keys {
+        if !modified.dirs.contains_str(rel.clone()) {
+            report.deleted_dirs.push(rel.clone())
+        }
+    }
+    report
+}
+
+pub fn compute_diff(base: str, modified: str, excludes: [str]) -> DiffReport needs { dene.Host } {
+    let b: Collected = collect(base, excludes)
+    let m: Collected = collect(modified, excludes)
+    let trust: bool = mtime_trusted(modified)
+    let base_norm = Collected {
+        files: normalize_entries(b.files, base),
+        dirs: b.dirs,
+        incomplete: b.incomplete,
+    }
+    let mod_norm = Collected {
+        files: normalize_entries(m.files, modified),
+        dirs: m.dirs,
+        incomplete: m.incomplete,
+    }
+    let report: DiffReport = diff_collected(
+        base_norm,
+        mod_norm,
+        { rel => FileRef.Path { path: dene.paths.join(base, rel) } },
+        { rel => FileRef.Path { path: dene.paths.join(modified, rel) } },
+        trust,
+        false,
+    )
+    report.incomplete = b.incomplete || m.incomplete
+    report
+}
+
+pub fn compute_diff_indexed(
+    base: Collected,
+    base_root: str,
+    modified: str,
+    excludes: [str],
+) -> DiffReport needs { dene.Host } {
+    let matcher: dene.cache_bypass.ExcludeMatcher = dene.cache_bypass.ExcludeMatcher.new(excludes)
+    let kept_files: std.Map<str, EntryKind> = std.Map.new<str, EntryKind>()
+    let fkeys: Vec<str> = base.files.keys()
+    for rel in fkeys {
+        if matcher.is_excluded(rel.clone()) {
+            continue
+        }
+        match base.files.lookup_str(rel.clone()) {
+            .Some(v) => kept_files.insert(rel.clone(), v),
+            .None => (),
+        }
+    }
+    let kept_dirs: std.Map<str, u32> = std.Map.new<str, u32>()
+    let dkeys: Vec<str> = base.dirs.keys()
+    for rel in dkeys {
+        if matcher.is_excluded(rel.clone()) {
+            continue
+        }
+        match base.dirs.lookup_str(rel.clone()) {
+            .Some(v) => kept_dirs.insert(rel.clone(), v),
+            .None => (),
+        }
+    }
+    let m: Collected = collect(modified, excludes)
+    let trust: bool = mtime_trusted(modified)
+    let base_norm = Collected {
+        files: normalize_entries(kept_files, base_root),
+        dirs: kept_dirs,
+        incomplete: base.incomplete,
+    }
+    let mod_norm = Collected {
+        files: normalize_entries(m.files, modified),
+        dirs: m.dirs,
+        incomplete: m.incomplete,
+    }
+    let report: DiffReport = diff_collected(
+        base_norm,
+        mod_norm,
+        { rel => FileRef.Path { path: dene.paths.join(base_root, rel) } },
+        { rel => FileRef.Path { path: dene.paths.join(modified, rel) } },
+        trust,
+        false,
+    )
+    report.incomplete = base.incomplete || m.incomplete
+    report
+}
+
+pub fn tmp_for(parent: str, rel: str) -> str needs { std.sys.Process } {
+    let name: str = match dene.paths.file_name(rel) {
+        .Some(v) => v,
+        .None => "",
+    }
+    let pid: u32 = std.sys.Process.pid()
+    dene.paths.join(parent, ".dene-tmp-${pid}-${name}")
+}
+
+pub fn prepare_parent(dst: str, mut created_dirs: std.Set<str>) -> () needs { dene.Host } fails { dene.error.Error } {
+    let parent: str = match dene.paths.parent(dst) {
+        .Some(v) => v,
+        .None => fail dene.error.Error.msg("destination has no parent directory"),
+    }
+    if !created_dirs.contains(parent.clone()) {
+        try {
+            dene.fs.make_dir_all(parent.clone())?
+        } catch {
+            e => fail dene.error.Error.msg("cannot create ${parent}: ${dene.error.Error.text(e)}"),
+        }
+        let _ = created_dirs.insert(parent.clone())
+    }
+    ()
+}
+
+pub fn rename_into_place(tmp: str, dst: str) -> () needs { dene.Host } fails { dene.error.Error } {
+    try {
+        dene.fs.rename(tmp.clone(), dst.clone())?
+    } catch {
+        e => {
+            dene.fs.remove_quiet(tmp)
+            fail dene.error.Error.msg("cannot write ${dst}: ${dene.error.Error.text(e)}")
+        },
+    }
+}
+
+pub fn commit_tmp(tmp: str, dst: str) -> () needs { dene.Host } fails { dene.error.Error } {
+    let renamed: Result<(), dene.error.Error> = try {
+        dene.fs.rename(tmp.clone(), dst.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match renamed {
+        .Ok(_) => (),
+        .Err(e) => {
+            let is_dir: bool = try {
+                let st = dene.fs.stat(dst.clone())?
+                st.kind is .Dir
+            } catch {
+                dene.error.Error.Io { .. } => false,
+                dene.error.Error.Msg { .. } => false,
+            }
+            if !is_dir {
+                dene.fs.remove_quiet(tmp)
+                fail dene.error.Error.msg("cannot write ${dst}: ${dene.error.Error.text(e)}")
+            }
+            let removed: Result<(), dene.error.Error> = try {
+                dene.fs.remove_tree(dst.clone())?
+                .Ok(())
+            } catch {
+                er => .Err(er),
+            }
+            match removed {
+                .Err(er) => {
+                    dene.fs.remove_quiet(tmp)
+                    fail dene.error.Error.msg("cannot replace directory ${dst}: ${dene.error.Error.text(er)}")
+                },
+                .Ok(_) => try { rename_into_place(tmp, dst)? } catch { er => fail er },
+            }
+        },
+    }
+}
+
+pub fn place_bytes_at(dst_root: str, rel: str, bytes: [u8], mode: u32) -> () needs { dene.Host } fails { dene.error.Error } {
+    let dst: str = dene.paths.join(dst_root, rel)
+    let parent: str = match dene.paths.parent(dst.clone()) {
+        .Some(v) => v,
+        .None => fail dene.error.Error.msg("destination has no parent directory"),
+    }
+    let tmp: str = tmp_for(parent, rel)
+    dene.fs.remove_quiet(tmp.clone())
+    try {
+        dene.fs.write(tmp.clone(), bytes)?
+        try {
+            dene.sys.chmod(tmp.clone(), mode)?
+        } catch {
+            e => fail dene.error.Error.msg("cannot write: ${dene.error.Error.text(e)}"),
+        }
+    } catch {
+        e => {
+            dene.fs.remove_quiet(tmp.clone())
+            fail dene.error.Error.msg("cannot write: ${dene.error.Error.text(e)}")
+        },
+    }
+    commit_tmp(tmp, dst)?
+}
+
+pub fn place_entry_from(src: str, dst_root: str, rel: str) -> () needs { dene.Host } fails { dene.error.Error } {
+    let dst: str = dene.paths.join(dst_root, rel)
+    let parent: str = match dene.paths.parent(dst.clone()) {
+        .Some(v) => v,
+        .None => fail dene.error.Error.msg("destination has no parent directory"),
+    }
+    let tmp: str = tmp_for(parent, rel)
+    dene.fs.remove_quiet(tmp.clone())
+    let md: Result<std.sys.Stat, dene.error.Error> = try {
+        .Ok(dene.fs.stat(src.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match md {
+        .Err(e) => {
+            dene.fs.remove_quiet(tmp)
+            fail dene.error.Error.msg("cannot read: ${dene.error.Error.text(e)}")
+        },
+        .Ok(st) => {
+            match st.kind {
+                .Symlink => {
+                    let placed: Result<(), dene.error.Error> = try {
+                        let target: str = dene.fs.read_link(src.clone())?
+                        dene.fs.symlink(target, tmp.clone())?
+                        .Ok(())
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match placed {
+                        .Err(e) => {
+                            dene.fs.remove_quiet(tmp)
+                            fail dene.error.Error.msg("cannot read symlink: ${dene.error.Error.text(e)}")
+                        },
+                        .Ok(_) => (),
+                    }
+                },
+                .Other => {
+                    if is_fifo_stat(st) {
+                        let placed: Result<(), dene.error.Error> = try {
+                            dene.sys.mkfifo(tmp.clone(), st.mode.to_u32())?
+                            .Ok(())
+                        } catch {
+                            e => .Err(e),
+                        }
+                        match placed {
+                            .Err(e) => {
+                                dene.fs.remove_quiet(tmp)
+                                fail dene.error.Error.msg("cannot create fifo: ${dene.error.Error.text(e)}")
+                            },
+                            .Ok(_) => (),
+                        }
+                    } else {
+                        let copied: Result<(), dene.error.Error> = try {
+                            dene.backend.clone_one_file(src.clone(), tmp.clone())?
+                            .Ok(())
+                        } catch {
+                            e => .Err(e),
+                        }
+                        match copied {
+                            .Err(e) => {
+                                dene.fs.remove_quiet(tmp)
+                                fail dene.error.Error.msg("cannot copy: ${dene.error.Error.text(e)}")
+                            },
+                            .Ok(_) => (),
+                        }
+                    }
+                },
+                .Dir => {
+                    let copied: Result<(), dene.error.Error> = try {
+                        dene.backend.clone_one_file(src.clone(), tmp.clone())?
+                        .Ok(())
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match copied {
+                        .Err(e) => {
+                            dene.fs.remove_quiet(tmp)
+                            fail dene.error.Error.msg("cannot copy: ${dene.error.Error.text(e)}")
+                        },
+                        .Ok(_) => (),
+                    }
+                },
+                .File => {
+                    let copied: Result<(), dene.error.Error> = try {
+                        dene.backend.clone_one_file(src.clone(), tmp.clone())?
+                        .Ok(())
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match copied {
+                        .Err(e) => {
+                            dene.fs.remove_quiet(tmp)
+                            fail dene.error.Error.msg("cannot copy: ${dene.error.Error.text(e)}")
+                        },
+                        .Ok(_) => (),
+                    }
+                },
+            }
+        },
+    }
+    commit_tmp(tmp, dst)?
+}
+
+@derive(Eq)
+pub enum Special {
+    Symlink { target: str },
+    Fifo { mode: u32 },
+}
+
+pub fn place_special_entry(dst_root: str, rel: str, err_label: str, kind: Special) -> () needs { dene.Host } fails { dene.error.Error } {
+    let dst: str = dene.paths.join(dst_root, rel)
+    let parent: str = match dene.paths.parent(dst.clone()) {
+        .Some(v) => v,
+        .None => fail dene.error.Error.msg("destination has no parent directory"),
+    }
+    let tmp: str = tmp_for(parent, rel)
+    dene.fs.remove_quiet(tmp.clone())
+    let made: Result<(), dene.error.Error> = try {
+        match kind {
+            Special.Symlink { target } => dene.fs.symlink(target, tmp.clone())?,
+            Special.Fifo { mode } => dene.sys.mkfifo(tmp.clone(), mode)?,
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match made {
+        .Err(e) => {
+            dene.fs.remove_quiet(tmp)
+            fail dene.error.Error.msg("cannot ${err_label}: ${dene.error.Error.text(e)}")
+        },
+        .Ok(_) => try { commit_tmp(tmp, dst)? } catch { e => fail e },
+    }
+}
+
+pub fn apply_deletions(target: str, deleted: [str], deleted_dirs: [str]) -> Vec<(str, str)> needs { dene.Host } {
+    let failures: Vec<(str, str)> = []
+    for rel in deleted {
+        let p: str = dene.paths.join(target, rel.clone())
+        let st: Result<std.sys.Stat, dene.error.Error> = try {
+            .Ok(dene.fs.stat(p.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        match st {
+            .Err(e) => {
+                if !dene.error.Error.is_not_found(e) {
+                    failures.push((rel.clone(), "cannot delete: ${dene.error.Error.text(e)}".clone()))
+                }
+            },
+            .Ok(v) => {
+                let res: Result<(), dene.error.Error> = try {
+                    if v.kind is .Dir {
+                        dene.fs.remove_tree(p.clone())?
+                    } else {
+                        dene.fs.remove(p.clone())?
+                    }
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                }
+                match res {
+                    .Err(e) => {
+                        if !dene.error.Error.is_not_found(e) {
+                            failures.push((rel.clone(), "cannot delete: ${dene.error.Error.text(e)}".clone()))
+                        }
+                    },
+                    .Ok(_) => (),
+                }
+            },
+        }
+    }
+    let deepest: Vec<str> = []
+    for rel in deleted_dirs {
+        deepest.push(rel.clone())
+    }
+    deepest.sort_by { a, b => dene.paths.component_count(b).cmp(dene.paths.component_count(a)) }
+    for rel in deepest {
+        let p: str = dene.paths.join(target, rel.clone())
+        let res: Result<(), dene.error.Error> = try {
+            dene.fs.remove_dir(p.clone())?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Err(e) => {
+                if !dene.error.Error.is_not_found(e) {
+                    failures.push((rel.clone(), "cannot remove directory: ${dene.error.Error.text(e)}".clone()))
+                }
+            },
+            .Ok(_) => (),
+        }
+    }
+    failures
+}
+
+pub fn apply_diff(modified: str, target: str, report: DiffReport) -> Vec<(str, str)> needs { dene.Host } {
+    if report.incomplete {
+        return [(".", "cannot apply: unreadable entries during diff; workspace left unchanged")]
+    }
+    let failures: Vec<(str, str)> = apply_deletions(target, report.deleted, report.deleted_dirs)
+    let indexed_failures: Vec<(u64, str, str)> = []
+    let active: Vec<(u64, str, str)> = []
+    let created_dirs: std.Set<str> = std.Set.new<str>()
+    let idx: u64 = 0u64
+    for rel in report.added {
+        let src: str = dene.paths.join(modified, rel.clone())
+        let dst: str = dene.paths.join(target, rel.clone())
+        let prep: Result<(), dene.error.Error> = try {
+            prepare_parent(dst, mut created_dirs)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match prep {
+            .Ok(_) => active.push((idx, src, rel.clone())),
+            .Err(e) => indexed_failures.push((idx, rel.clone(), dene.error.Error.text(e))),
+        }
+        idx += 1u64
+    }
+    for rel in report.modified {
+        let src: str = dene.paths.join(modified, rel.clone())
+        let dst: str = dene.paths.join(target, rel.clone())
+        let prep: Result<(), dene.error.Error> = try {
+            prepare_parent(dst, mut created_dirs)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match prep {
+            .Ok(_) => active.push((idx, src, rel.clone())),
+            .Err(e) => indexed_failures.push((idx, rel.clone(), dene.error.Error.text(e))),
+        }
+        idx += 1u64
+    }
+    let placed: Vec<(u64, Option<(str, str)>)> = std.tasks.par_map(active, |item| {
+        let (i, src, rel) = item
+        let result: Result<(), dene.error.Error> = try {
+            place_entry_from(src, target, rel.clone())?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match result {
+            .Ok(_) => (i, .None),
+            .Err(e) => (i, .Some((rel.clone(), dene.error.Error.text(e)))),
+        }
+    })
+    for item in move placed {
+        let (i, failed) = item
+        match failed {
+            .Some((rel, msg)) => indexed_failures.push((i, rel, msg)),
+            .None => (),
+        }
+    }
+    indexed_failures.sort_by { a, b => a.0.cmp(b.0) }
+    for item in move indexed_failures {
+        let (_, rel, msg) = item
+        failures.push((rel, msg))
+    }
+    let added_dirs: Vec<str> = []
+    for rel in report.added_dirs {
+        added_dirs.push(rel.clone())
+    }
+    added_dirs.sort_by { a, b => dene.paths.component_count(a).cmp(dene.paths.component_count(b)) }
+    for rel in added_dirs {
+        let dst: str = dene.paths.join(target, rel.clone())
+        let made: Result<(), dene.error.Error> = try {
+            dene.fs.make_dir_all(dst.clone())?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match made {
+            .Err(e) => failures.push((rel.clone(), "cannot create directory: ${dene.error.Error.text(e)}".clone())),
+            .Ok(_) => {
+                let src: str = dene.paths.join(modified, rel.clone())
+                let st: Result<std.sys.Stat, dene.error.Error> = try {
+                    .Ok(dene.fs.stat(src)?
+                    )
+                } catch {
+                    e => .Err(e),
+                }
+                match st {
+                    .Ok(v) => {
+                        let _: bool = try { dene.sys.chmod(dst.clone(), v.mode.to_u32())?; true } catch {
+                            dene.error.Error.Io { .. } => false,
+                            dene.error.Error.Msg { .. } => false,
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            },
+        }
+    }
+    failures
+}
+pub fn sync_dir(src: str, dst: str, excludes: [str]) -> Vec<(str, str)> needs { dene.Host } {
+    let report: DiffReport = compute_diff(dst, src, excludes)
+    apply_diff(src, dst, report)
+}
+
+pub fn read_text_file(path: str) -> Option<str> needs { dene.Host } {
+    read_text_limited(path)
+}
+
+fn render_unified(base: str, modified: str, rel: str) -> str needs { dene.Host } {
+    let old_path: str = dene.paths.join(base, rel.clone())
+    let new_path: str = dene.paths.join(modified, rel.clone())
+    let old: str = match read_text_file(old_path) { .Some(v) => v, .None => "" }
+    let new: str = match read_text_file(new_path) { .Some(v) => v, .None => "" }
+    let out: std.bytes.Bytes = diff.format_unified(old, new, "a/${rel}", "b/${rel}", 3u64)
+    let text: Option<str> = try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    text ?? ""
+}
+
+pub fn unified_diff(base: str, modified: str, report: DiffReport) -> str needs { dene.Host } {
+    let out: str = ""
+    for rel in report.modified {
+        out.push(render_unified(base, modified, rel.clone()))
+    }
+    for rel in report.added {
+        out.push(render_unified(base, modified, rel.clone()))
+    }
+    for rel in report.deleted {
+        out.push(render_unified(base, modified, rel.clone()))
+    }
+    out
+}

@@ -1,0 +1,1860 @@
+fn ii_reset_stdin() needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    let left: u64 = std.sys.Stdio.Capture.stdin_left()
+    while left > 0u64 {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let max: u64 = if left > 4096u64 { 4096u64 } else { left }
+        let got_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Stdio.read_in_max(mut chunk, max)?)
+        } catch {
+            e => .Err(e),
+        }
+        let got: u64 = match got_res { .Ok(v) => v, .Err(_) => 0u64 }
+        if got == 0u64 { break }
+        left -= got
+    }
+}
+
+fn ii_dene(
+    p: dene.test_support.Proj,
+    args: [str],
+    stdin: str,
+) -> dene.test_support.Out needs { dene.Host, std.sys.Stdio.CaptureControl } {
+    ii_reset_stdin()
+    dene.test_support.dene(p, args, stdin)
+}
+
+fn ii_dene_env(
+    p: dene.test_support.Proj,
+    args: [str],
+    extra: [(str, str)],
+    stdin: str,
+) -> dene.test_support.Out needs { dene.Host, std.sys.Stdio.CaptureControl } {
+    ii_reset_stdin()
+    dene.test_support.dene_env(p, args, extra, stdin)
+}
+
+fn ii_parse_text(text: str) -> std.json.Value {
+    let parsed: Result<std.json.Value, dene.error.Error> = try {
+        .Ok(dene.json.parse(text)?)
+    } catch {
+        e => .Err(e),
+    }
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => { assert false; .Null },
+    }
+}
+
+fn ii_parse(out: dene.test_support.Out) -> std.json.Value {
+    ii_parse_text(out.stdout.clone())
+}
+
+fn ii_jget(v: std.json.Value, key: str) -> std.json.Value {
+    match dene.json.get(v, key.clone()) {
+        .Some(x) => x,
+        .None => .Null,
+    }
+}
+
+fn ii_jstr(v: std.json.Value, key: str) -> Option<str> {
+    dene.json.get_str(v, key.clone())
+}
+
+fn ii_jbool(v: std.json.Value, key: str) -> Option<bool> {
+    dene.json.get_bool(v, key.clone())
+}
+
+fn ii_ju64(v: std.json.Value, key: str) -> Option<u64> {
+    dene.json.get_u64(v, key.clone())
+}
+
+fn ii_jlist_get(v: std.json.Value, i: u64) -> std.json.Value {
+    match dene.json.list_get(v, i) {
+        .Some(x) => x,
+        .None => .Null,
+    }
+}
+
+fn ii_opt_contains(opt: Option<str>, needle: str) -> bool {
+    match opt {
+        .Some(s) => s.contains(needle.clone()),
+        .None => false,
+    }
+}
+
+fn ii_count_occurrences(hay: str, needle: str) -> u64 {
+    let count: u64 = 0u64
+    let from: u64 = 0u64
+    while from < hay.len() {
+        match std.text.find_sub_in(hay, from, hay.len(), needle) {
+            .Some(idx) => {
+                count += 1u64
+                from = idx + needle.len()
+            },
+            .None => break,
+        }
+    }
+    count
+}
+
+fn ii_read_json(p: dene.test_support.Proj, rel: str) -> std.json.Value needs { std.sys.Fs } {
+    let text: str = match dene.test_support.read(p, rel) {
+        .Some(v) => v,
+        .None => { assert false; "".clone() },
+    }
+    ii_parse_text(text)
+}
+
+fn ii_list_has_command_suffix(arr: std.json.Value, suffix: str) -> bool {
+    if !dene.json.is_array(arr.clone()) { return false }
+    for i in 0..dene.json.list_len(arr.clone()) {
+        let e = ii_jlist_get(arr, i)
+        match ii_jstr(e, "command") {
+            .Some(c) => if c.ends_with(suffix) { return true },
+            .None => (),
+        }
+    }
+    false
+}
+
+fn ii_remove_file(path: str) needs { std.sys.Fs } {
+    let _: bool = try { std.sys.Fs.remove(path.clone())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn ii_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat(path)?)
+    } catch {
+        e => .Err(e),
+    }
+    match res { .Ok(st) => st.kind is .Dir, .Err(_) => false }
+}
+
+fn ii_write_exec(path: str, body: str) -> () needs { std.sys.Fs, dene.natives.RawSys } fails { std.sys.IoError } {
+    dene.test_support.write_path(path.clone(), body)?
+    dene.test_support.chmod_path(path.clone(), 0o755u32)
+}
+
+test "init_claude_project_installs_and_is_idempotent" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-claude")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--claude"], "")
+        assert dene.test_support.Out.success(out.clone())
+        let first: str = dene.test_support.read(p.clone(), "CLAUDE.md") ?? ""
+        assert first.contains("<!-- dene:agent:claude -->")
+
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--claude"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        let second: str = dene.test_support.read(p.clone(), "CLAUDE.md") ?? ""
+        assert first == second
+        assert dene.test_support.combined(out2.clone()).contains("already installed")
+    }
+}
+
+test "init_global_uses_home" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-global")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let home = dene.paths.join(p.tmpdir.clone(), "home")
+        dene.test_support.mkdir_path(home.clone())?
+        let out: dene.test_support.Out = ii_dene_env(
+            p.clone(), ["init", "--claude", "--global"], [("HOME", home.clone())], "",
+        )
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.path_exists(dene.paths.join(home, ".claude/CLAUDE.md"))
+        assert !dene.test_support.exists(p.clone(), "CLAUDE.md")
+    }
+}
+
+test "init_usage_errors_exit_2" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-usage")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init"], "")
+        assert out.code == 2i32
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--hook"], "")
+        assert out2.code == 2i32
+        assert dene.test_support.combined(out2.clone()).contains("specify at least one agent")
+        let out3: dene.test_support.Out = ii_dene(p.clone(), ["init", "--cursor", "--global"], "")
+        assert out3.code == 1i32
+        assert dene.test_support.combined(out3.clone()).contains("project-scoped")
+    }
+}
+
+test "init_hook_install_and_uninstall" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-hook")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), ".claude/settings.json", "{\"model\": \"opus\"}\n")?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--claude", "--hook"], "")
+        assert dene.test_support.Out.success(out.clone())
+        let settings = ii_read_json(p.clone(), ".claude/settings.json")
+        assert ii_jstr(settings.clone(), "model") == .Some("opus")
+        let hooks = ii_jget(settings.clone(), "hooks")
+        let pre = ii_jget(hooks, "PreToolUse")
+        assert dene.json.is_array(pre.clone())
+        assert dene.json.list_len(pre.clone()) == 1u64
+        let pre0 = ii_jlist_get(pre, 0u64)
+        assert ii_jstr(pre0.clone(), "matcher") == .Some("Bash")
+        let inner = ii_jget(pre0, "hooks")
+        let h0 = ii_jlist_get(inner, 0u64)
+        let argsv = ii_jget(h0.clone(), "args")
+        assert dene.json.list_len(argsv.clone()) == 2u64
+        assert ii_jlist_get(argsv.clone(), 0u64).as_str() == .Some("hook")
+        assert ii_jlist_get(argsv, 1u64).as_str() == .Some("claude")
+        assert ii_opt_contains(ii_jstr(h0, "command"), "dene")
+        assert dene.test_support.read(p.clone(), ".claude/settings.json.bak") == .Some("{\"model\": \"opus\"}\n")
+
+        let before: str = dene.test_support.read(p.clone(), ".claude/settings.json") ?? ""
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--claude", "--hook"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        assert dene.test_support.read(p.clone(), ".claude/settings.json") == .Some(before.clone())
+
+        let out3: dene.test_support.Out = ii_dene(p.clone(), ["init", "--show", "--claude"], "")
+        assert dene.test_support.Out.success(out3.clone())
+        let text: str = dene.test_support.combined(out3.clone())
+        assert text.contains("Claude Code: installed")
+        assert text.contains("hook: installed")
+
+        let out4: dene.test_support.Out = ii_dene(p.clone(), ["init", "--claude", "--hook", "--uninstall"], "")
+        assert dene.test_support.Out.success(out4.clone())
+        assert !dene.test_support.exists(p.clone(), "CLAUDE.md")
+        let settings2 = ii_read_json(p.clone(), ".claude/settings.json")
+        assert ii_jstr(settings2.clone(), "model") == .Some("opus")
+        assert dene.json.get(settings2, "hooks").is_none()
+    }
+}
+
+test "init_uninstall_when_absent_is_noop" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-uninstall-absent")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene(p, ["init", "--claude", "--hook", "--uninstall"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.combined(out.clone()).contains("no Claude Code instructions found")
+    }
+}
+
+test "init_invalid_settings_is_error" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-badsettings")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), ".claude/settings.json", "not json")?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--claude", "--hook"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("not valid JSON")
+    }
+}
+
+test "init_claude_md_directory_is_error" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-claudedir")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.mkdir_path(dene.paths.join(p.dir.clone(), "CLAUDE.md"))?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--claude"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot read")
+    }
+}
+
+test "init_cursor_blocked_parent_is_error" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-cursor-block")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), ".cursor", "i am a file")?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--cursor"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot read")
+    }
+}
+
+test "init_cursor_readonly_parent_is_error" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-cursor-ro")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let dir = dene.paths.join(p.dir.clone(), ".cursor")
+        dene.test_support.mkdir_path(dir.clone())?
+        dene.test_support.chmod_path(dir.clone(), 0o555u32)
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--cursor"], "")
+        dene.test_support.chmod_path(dir, 0o755u32)
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot create")
+    }
+}
+
+test "init_all_agent_targets" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-all")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--codex", "--copilot", "--cursor"], "")
+        assert dene.test_support.Out.success(out.clone())
+        let agents: str = dene.test_support.read(p.clone(), "AGENTS.md") ?? ""
+        assert agents.contains("<!-- dene:agent:codex -->")
+        let copilot: str = dene.test_support.read(p.clone(), ".github/copilot-instructions.md") ?? ""
+        assert copilot.contains("dene run --apply")
+        let cursor: str = dene.test_support.read(p.clone(), ".cursor/rules/dene.mdc") ?? ""
+        assert cursor.starts_with("---\ndescription:")
+        assert cursor.contains("<!-- dene:agent:cursor -->")
+
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--cursor", "--uninstall"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        assert !dene.test_support.exists(p.clone(), ".cursor/rules/dene.mdc")
+    }
+}
+
+test "init_show_global_copilot_unavailable" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-show-copilot-global")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let home = dene.paths.join(p.tmpdir.clone(), "home")
+        dene.test_support.mkdir_path(home.clone())?
+        let out: dene.test_support.Out = ii_dene_env(
+            p.clone(),
+            ["init", "--show", "--global", "--copilot"],
+            [("HOME", home), ("COPILOT_HOME", "")],
+            "",
+        )
+        assert dene.test_support.Out.success(out.clone())
+        let text: str = dene.test_support.combined(out.clone())
+        assert text.contains("Copilot: not installed")
+        assert text.contains(".copilot/copilot-instructions.md")
+        let out2: dene.test_support.Out = ii_dene_env(
+            p.clone(),
+            ["init", "--show", "--global", "--copilot"],
+            [("HOME", ""), ("COPILOT_HOME", "")],
+            "",
+        )
+        assert dene.test_support.Out.success(out2.clone())
+        assert dene.test_support.combined(out2.clone()).contains("unavailable")
+    }
+}
+
+test "hook_claude_wraps_mutating_command" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hook-wrap")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let input: str = r#"{"tool_name": "Bash", "tool_input": {"command": "cargo test", "description": "run tests"}}"#
+        let out: dene.test_support.Out = ii_dene(p, ["hook", "claude"], input)
+        assert dene.test_support.Out.success(out.clone())
+        let v = ii_parse(out.clone())
+        let specific = ii_jget(v, "hookSpecificOutput")
+        let updated = ii_jget(specific, "updatedInput")
+        assert ii_jstr(updated.clone(), "description") == .Some("run tests")
+        let cmd: str = ii_jstr(updated, "command") ?? ""
+        assert cmd.contains("run --apply -- sh -c 'cargo test'")
+        assert cmd.contains("DENE_QUIET=1")
+    }
+}
+
+test "hook_claude_passthrough_cases" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hook-pass")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let inputs = [
+            r#"{"tool_name": "Bash", "tool_input": {"command": "git status"}}"#,
+            r#"{"tool_name": "Bash", "tool_input": {"command": "ls -la"}}"#,
+            r#"{"tool_name": "Read", "tool_input": {"file_path": "x"}}"#,
+            "not json",
+            "",
+        ]
+        for input in inputs {
+            let out: dene.test_support.Out = ii_dene(p, ["hook", "claude"], input.clone())
+            assert dene.test_support.Out.success(out.clone())
+            assert out.stdout.is_empty()
+        }
+    }
+}
+
+test "quiet_mode_suppresses_summary_but_applies" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("quiet-ok")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out: dene.test_support.Out = ii_dene_env(
+            p.clone(),
+            ["run", "--apply", "--", "sh", "-c", "echo child-output; printf 'changed\\n' > src.txt"],
+            [("DENE_QUIET", "1")],
+            "",
+        )
+        assert dene.test_support.Out.success(out.clone())
+        let text: str = dene.test_support.combined(out.clone())
+        assert text.contains("child-output")
+        assert !text.contains("Command succeeded")
+        assert !text.contains("Applied to workspace")
+        assert dene.test_support.read(p.clone(), "src.txt") == .Some("changed\n")
+
+        let out2: dene.test_support.Out = ii_dene_env(
+            p.clone(),
+            ["run", "--", "sh", "-c", "printf 'nope\\n' > src.txt"],
+            [("DENE_QUIET", "1")],
+            "",
+        )
+        assert dene.test_support.Out.success(out2.clone())
+        assert dene.test_support.read(p.clone(), "src.txt") == .Some("changed\n")
+    }
+}
+
+test "quiet_mode_failure_line_on_stderr" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("quiet-fail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "src.txt", "hello\n")?
+        let out: dene.test_support.Out = ii_dene_env(
+            p.clone(),
+            ["run", "--", "sh", "-c", "printf 'bad\\n' > src.txt; exit 3"],
+            [("DENE_QUIET", "1")],
+            "",
+        )
+        assert out.code == 3i32
+        assert out.stderr.contains("dene: command failed (exit code 3)")
+        assert dene.test_support.read(p.clone(), "src.txt") == .Some("hello\n")
+    }
+}
+
+test "init_global_without_home_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-nohome")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene_env(
+            p, ["init", "--claude", "--global"], [("HOME", "")], "",
+        )
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("HOME is not set")
+    }
+}
+
+test "init_show_all_on_fresh_project" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-show-all")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene(p, ["init", "--show"], "")
+        assert dene.test_support.Out.success(out.clone())
+        let text: str = dene.test_support.combined(out.clone())
+        for agent in ["Claude Code", "Codex", "Copilot", "Cursor"] {
+            assert text.contains("${agent}: not installed")
+        }
+        assert text.contains("hook: not installed")
+    }
+}
+
+test "init_uninstall_preserves_user_content" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-uninstall-keep")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "CLAUDE.md", "# Mine\n\nkeep this\n")?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--claude"], "")
+        assert dene.test_support.Out.success(out.clone())
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--claude", "--uninstall"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        assert dene.test_support.read(p.clone(), "CLAUDE.md") == .Some("# Mine\n\nkeep this\n")
+    }
+}
+
+test "init_hook_settings_is_directory_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-settingsdir")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.mkdir_path(dene.paths.join(p.dir.clone(), ".claude/settings.json"))?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--claude", "--hook"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot read")
+    }
+}
+
+test "init_hook_write_failure_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-hook-ro")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        dene.test_support.write(p.clone(), ".claude/settings.json", "{}")?
+        let settings = dene.paths.join(p.dir.clone(), ".claude/settings.json")
+        dene.test_support.chmod_path(settings.clone(), 0o444u32)
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--claude", "--hook"], "")
+        dene.test_support.chmod_path(settings, 0o644u32)
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot write")
+    }
+}
+
+test "init_uninstall_skips_broken_settings" {
+    let fix1 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-uninstall-broken")
+    }
+    let p1 = fix1.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix1.vars), std.sys.Stdio.Capture } {
+        dene.test_support.mkdir_path(dene.paths.join(p1.dir.clone(), ".claude/settings.json"))?
+        let out: dene.test_support.Out = ii_dene(p1.clone(), ["init", "--claude", "--uninstall"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.path_exists(dene.paths.join(p1.dir.clone(), ".claude/settings.json"))
+    }
+    let fix2 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-uninstall-badjson")
+    }
+    let p2 = fix2.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix2.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p2.clone(), ".claude/settings.json", "not json")?
+        let out: dene.test_support.Out = ii_dene(p2.clone(), ["init", "--claude", "--uninstall"], "")
+        assert dene.test_support.Out.success(out.clone())
+    }
+}
+
+test "init_global_hook_without_home_errors_at_settings" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-nohome-hook")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene_env(
+            p, ["init", "--claude", "--global", "--hook"], [("HOME", "")], "",
+        )
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("HOME is not set")
+    }
+}
+
+test "init_uninstall_readonly_snippet_file_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-uninstall-ro")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--claude"], "")
+        assert dene.test_support.Out.success(out.clone())
+        let mut_content: str = dene.test_support.read(p.clone(), "CLAUDE.md") ?? ""
+        mut_content.push("\nuser tail\n")
+        dene.test_support.write(p.clone(), "CLAUDE.md", mut_content)?
+        let path = dene.paths.join(p.dir.clone(), "CLAUDE.md")
+        dene.test_support.chmod_path(path.clone(), 0o444u32)
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--claude", "--uninstall"], "")
+        dene.test_support.chmod_path(path, 0o644u32)
+        assert out2.code == 1i32
+        assert dene.test_support.combined(out2.clone()).contains("cannot write")
+    }
+}
+
+test "init_global_hook_uses_absolute_binary_path" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-global-hook")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let home = dene.paths.join(p.tmpdir.clone(), "home")
+        dene.test_support.mkdir_path(home.clone())?
+        let out: dene.test_support.Out = ii_dene_env(
+            p.clone(), ["init", "--claude", "--global", "--hook"], [("HOME", home.clone())], "",
+        )
+        assert dene.test_support.Out.success(out.clone())
+        let settings = ii_read_json(
+            dene.test_support.Proj { dir: home, tmpdir: p.tmpdir.clone() },
+            ".claude/settings.json",
+        )
+        let hooks = ii_jget(settings, "hooks")
+        let pre = ii_jget(hooks, "PreToolUse")
+        let entry = ii_jlist_get(pre, 0u64)
+        let inner = ii_jget(entry, "hooks")
+        let h0 = ii_jlist_get(inner, 0u64)
+        let cmd: str = ii_jstr(h0, "command") ?? ""
+        // Adaptation: in-process self_path is the test runner binary, not a built dene.
+        let exe: str = dene.agent.files.current_exe()
+        assert cmd.starts_with("/")
+        assert cmd.len() > 1u64
+        assert exe.starts_with("/")
+        assert cmd == exe
+    }
+}
+
+test "init_opencode_project_installs_plugin" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-opencode")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--opencode", "--hook"], "")
+        assert dene.test_support.Out.success(out.clone())
+        let plugin: str = dene.test_support.read(p.clone(), ".opencode/plugins/dene.ts") ?? ""
+        assert plugin.contains("\"tool.execute.before\"")
+        assert plugin.contains("\"execute.before\"")
+        assert plugin.contains("\"hook\", \"opencode\"")
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--opencode", "--hook"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        assert dene.test_support.combined(out2.clone()).contains("already installed")
+    }
+}
+
+test "init_opencode_global_uses_xdg" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-opencode-xdg")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let xdg = dene.paths.join(p.tmpdir.clone(), "xdg")
+        let home = dene.paths.join(p.tmpdir.clone(), "home")
+        let out: dene.test_support.Out = ii_dene_env(
+            p.clone(),
+            ["init", "--opencode", "--global", "--hook"],
+            [("XDG_CONFIG_HOME", xdg.clone()), ("HOME", home)],
+            "",
+        )
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.path_exists(dene.paths.join(xdg, "opencode/plugins/dene.ts"))
+    }
+}
+
+test "init_opencode_global_without_xdg_uses_home_config" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-opencode-home")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let home = dene.paths.join(p.tmpdir.clone(), "home")
+        dene.test_support.mkdir_path(home.clone())?
+        let out: dene.test_support.Out = ii_dene_env(
+            p.clone(),
+            ["init", "--opencode", "--global", "--hook"],
+            [("HOME", home.clone()), ("XDG_CONFIG_HOME", "")],
+            "",
+        )
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.path_exists(dene.paths.join(home, ".config/opencode/plugins/dene.ts"))
+    }
+}
+
+test "init_opencode_rejects_too_old_version" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-opencode-old")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let fakebin = dene.paths.join(p.tmpdir.clone(), "bin")
+        let script = dene.paths.join(fakebin.clone(), "opencode")
+        ii_write_exec(script, "#!/bin/sh\necho 'opencode v1.17.0'\n")?
+        let out: dene.test_support.Out = ii_dene_env(
+            p.clone(), ["init", "--opencode", "--hook"], [("PATH", fakebin)], "",
+        )
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("1.18.29")
+        assert !dene.test_support.exists(p.clone(), ".opencode/plugins/dene.ts")
+        assert !dene.test_support.exists(p.clone(), "AGENTS.md")
+    }
+}
+
+test "init_opencode_accepts_new_version" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-opencode-new")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let fakebin = dene.paths.join(p.tmpdir.clone(), "bin")
+        let script = dene.paths.join(fakebin.clone(), "opencode")
+        ii_write_exec(script, "#!/bin/sh\necho 'opencode v2.5.1'\n")?
+        let out: dene.test_support.Out = ii_dene_env(
+            p.clone(), ["init", "--opencode", "--hook"], [("PATH", fakebin)], "",
+        )
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.exists(p.clone(), ".opencode/plugins/dene.ts")
+    }
+}
+
+test "init_opencode_refuses_overwrite_and_uninstalls_clean" {
+    let fix1 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-opencode-guard")
+    }
+    let p1 = fix1.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix1.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p1.clone(), ".opencode/plugins/dene.ts", "// mine\n")?
+        let out: dene.test_support.Out = ii_dene(p1.clone(), ["init", "--opencode", "--hook"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("refusing to overwrite")
+        assert dene.test_support.read(p1.clone(), ".opencode/plugins/dene.ts") == .Some("// mine\n")
+
+        let out2: dene.test_support.Out = ii_dene(p1.clone(), ["init", "--opencode", "--uninstall"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        assert dene.test_support.exists(p1.clone(), ".opencode/plugins/dene.ts")
+    }
+    let fix2 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-opencode-uninstall")
+    }
+    let p2 = fix2.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix2.vars), std.sys.Stdio.Capture } {
+        assert dene.test_support.Out.success(ii_dene(p2.clone(), ["init", "--opencode", "--hook"], ""))
+        let out: dene.test_support.Out = ii_dene(p2.clone(), ["init", "--opencode", "--uninstall"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert !dene.test_support.exists(p2.clone(), ".opencode/plugins/dene.ts")
+
+        let out2: dene.test_support.Out = ii_dene(p2.clone(), ["init", "--opencode", "--uninstall"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        assert dene.test_support.combined(out2.clone()).contains("no OpenCode plugin found")
+    }
+}
+
+test "init_opencode_blocked_paths_error" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-opencode-blocked")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), ".opencode", "i am a file")?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--opencode", "--hook"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot read")
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--opencode", "--uninstall"], "")
+        assert out2.code == 1i32
+    }
+}
+
+test "init_opencode_readonly_parent_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-opencode-ro")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let dir = dene.paths.join(p.dir.clone(), ".opencode")
+        dene.test_support.mkdir_path(dir.clone())?
+        dene.test_support.chmod_path(dir.clone(), 0o555u32)
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--opencode", "--hook"], "")
+        dene.test_support.chmod_path(dir, 0o755u32)
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot create")
+    }
+}
+
+test "init_show_reports_opencode" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-show-opencode")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--show", "--opencode"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.combined(out.clone()).contains("OpenCode: not installed")
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--opencode", "--hook"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        let out3: dene.test_support.Out = ii_dene(p.clone(), ["init", "--show", "--opencode"], "")
+        assert dene.test_support.combined(out3.clone()).contains("OpenCode: installed")
+    }
+}
+
+test "init_show_opencode_unavailable_without_home" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-show-oc-unavail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene_env(
+            p,
+            ["init", "--show", "--opencode", "--global"],
+            [("HOME", ""), ("XDG_CONFIG_HOME", "")],
+            "",
+        )
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.combined(out.clone()).contains("OpenCode: unavailable")
+    }
+}
+
+test "hook_opencode_argv_mode" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hook-opencode")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["hook", "opencode", "cargo test"], "")
+        assert dene.test_support.Out.success(out.clone())
+        let v = ii_parse(out.clone())
+        assert ii_opt_contains(ii_jstr(v, "command"), "run --apply -- sh -c 'cargo test'")
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["hook", "opencode", "ls -la"], "")
+        assert out2.stdout == "{}\n"
+        let out3: dene.test_support.Out = ii_dene(p.clone(), ["hook", "opencode", "--help"], "")
+        assert dene.test_support.Out.success(out3.clone())
+    }
+}
+
+test "init_opencode_global_without_home_or_xdg_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-opencode-nohome")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene_env(
+            p.clone(),
+            ["init", "--opencode", "--global", "--hook"],
+            [("HOME", ""), ("XDG_CONFIG_HOME", "")],
+            "",
+        )
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("HOME is not set")
+        let out2: dene.test_support.Out = ii_dene_env(
+            p.clone(),
+            ["init", "--opencode", "--global", "--uninstall"],
+            [("HOME", ""), ("XDG_CONFIG_HOME", "")],
+            "",
+        )
+        assert out2.code == 1i32
+    }
+}
+
+test "init_opencode_readonly_plugins_dir_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-opencode-rodir")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let dir = dene.paths.join(p.dir.clone(), ".opencode/plugins")
+        dene.test_support.mkdir_path(dir.clone())?
+        dene.test_support.chmod_path(dir.clone(), 0o555u32)
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--opencode", "--hook"], "")
+        dene.test_support.chmod_path(dir, 0o755u32)
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot write")
+    }
+}
+
+test "init_opencode_uninstall_remove_failure_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-opencode-uninstall-ro")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        assert dene.test_support.Out.success(ii_dene(p.clone(), ["init", "--opencode", "--hook"], ""))
+        let dir = dene.paths.join(p.dir.clone(), ".opencode/plugins")
+        dene.test_support.chmod_path(dir.clone(), 0o555u32)
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--opencode", "--uninstall"], "")
+        dene.test_support.chmod_path(dir, 0o755u32)
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot remove")
+        assert dene.test_support.exists(p.clone(), ".opencode/plugins/dene.ts")
+    }
+}
+
+test "init_opencode_uninstall_blocked_path_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-opencode-uninstall-blocked")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), ".opencode", "i am a file")?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--opencode", "--uninstall"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot read")
+    }
+}
+
+test "init_codex_hook_install_show_uninstall" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-codex-hook")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--codex", "--hook"], "")
+        assert dene.test_support.Out.success(out.clone())
+        let v = ii_read_json(p.clone(), ".codex/hooks.json")
+        let hooks = ii_jget(v, "hooks")
+        let pre = ii_jget(hooks.clone(), "PreToolUse")
+        let entry = ii_jlist_get(pre, 0u64)
+        assert ii_jstr(entry.clone(), "matcher") == .Some("Bash")
+        assert dene.json.list_len(ii_jget(hooks.clone(), "SessionStart")) == 1u64
+        assert dene.json.list_len(ii_jget(hooks, "UserPromptSubmit")) == 1u64
+        let inner = ii_jget(entry, "hooks")
+        let h0 = ii_jlist_get(inner, 0u64)
+        let cmd: str = ii_jstr(h0, "command") ?? ""
+        assert cmd.ends_with(" hook codex")
+        assert cmd.starts_with("dene ")
+
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--show", "--codex"], "")
+        let text: str = dene.test_support.combined(out2.clone())
+        assert text.contains("Codex: installed")
+        assert text.contains("hook: installed")
+
+        let out3: dene.test_support.Out = ii_dene(p.clone(), ["init", "--codex", "--uninstall"], "")
+        assert dene.test_support.Out.success(out3.clone())
+        let v2 = ii_read_json(p.clone(), ".codex/hooks.json")
+        assert dene.json.get(v2, "hooks").is_none()
+        assert !dene.test_support.exists(p.clone(), "AGENTS.md")
+    }
+}
+
+test "init_codex_refuses_symlinked_hooks_file" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-codex-symlink")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let victim = dene.paths.join(p.tmpdir.clone(), "victim-hooks.json")
+        dene.test_support.write_path(victim.clone(), "{}\n")?
+        dene.test_support.mkdir_path(dene.paths.join(p.dir.clone(), ".codex"))?
+        dene.test_support.symlink(victim.clone(), dene.paths.join(p.dir.clone(), ".codex/hooks.json"))
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--codex", "--hook"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("symlinked")
+        assert dene.test_support.read_path(victim) == .Some("{}\n")
+        assert !dene.test_support.exists(p.clone(), "AGENTS.md")
+    }
+}
+
+test "init_copilot_hook_project_and_global" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-hook")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--hook"], "")
+        assert dene.test_support.Out.success(out.clone())
+        let v = ii_read_json(p.clone(), ".github/hooks/dene.json")
+        assert ii_ju64(v.clone(), "version") == .Some(1u64)
+        let hooks = ii_jget(v, "hooks")
+        let entry = ii_jlist_get(ii_jget(hooks, "preToolUse"), 0u64)
+        let cmd: str = ii_jstr(entry.clone(), "command") ?? ""
+        assert cmd.contains("exec dene hook copilot")
+        assert cmd.contains("|| exit 0")
+        assert ii_jstr(entry.clone(), "matcher") == .Some("bash|run_in_terminal")
+        assert dene.json.get(entry, "exec").is_none()
+
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--uninstall"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        assert !dene.test_support.exists(p.clone(), ".github/hooks/dene.json")
+
+        let home = dene.paths.join(p.tmpdir.clone(), "home")
+        dene.test_support.mkdir_path(home.clone())?
+        let out3: dene.test_support.Out = ii_dene_env(
+            p.clone(),
+            ["init", "--copilot", "--global", "--hook"],
+            [("HOME", home.clone()), ("COPILOT_HOME", "")],
+            "",
+        )
+        assert dene.test_support.Out.success(out3.clone())
+        let homep = dene.test_support.Proj { dir: home, tmpdir: p.tmpdir.clone() }
+        let hv = ii_read_json(homep, ".copilot/hooks/dene.json")
+        let hh = ii_jget(hv, "hooks")
+        let he = ii_jlist_get(ii_jget(hh, "preToolUse"), 0u64)
+        let hcmd: str = ii_jstr(he, "command") ?? ""
+        assert hcmd.contains("exec /")
+        assert hcmd.contains(" hook copilot")
+    }
+}
+
+test "init_copilot_refuses_overwrite_modified_hook_file" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-guard")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), ".github/hooks/dene.json", "// mine\n")?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--hook"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("refusing to overwrite")
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--uninstall"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        assert dene.test_support.read(p.clone(), ".github/hooks/dene.json") == .Some("// mine\n")
+    }
+}
+
+test "init_cursor_hook_merges_and_uninstalls" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-cursor-hook")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(
+            p.clone(),
+            ".cursor/hooks.json",
+            "{\"hooks\": {\"preToolUse\": [{\"command\": \"other\", \"matcher\": \"Shell\"}]}}\n",
+        )?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--cursor", "--hook"], "")
+        assert dene.test_support.Out.success(out.clone())
+        let v = ii_read_json(p.clone(), ".cursor/hooks.json")
+        assert ii_ju64(v.clone(), "version") == .Some(1u64)
+        let arr = ii_jget(ii_jget(v, "hooks"), "preToolUse")
+        assert dene.json.list_len(arr.clone()) == 2u64
+        assert ii_list_has_command_suffix(arr, " hook cursor")
+
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--cursor", "--uninstall"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        let v2 = ii_read_json(p.clone(), ".cursor/hooks.json")
+        let arr2 = ii_jget(ii_jget(v2, "hooks"), "preToolUse")
+        assert dene.json.list_len(arr2.clone()) == 1u64
+        assert ii_jstr(ii_jlist_get(arr2, 0u64), "command") == .Some("other")
+    }
+}
+
+test "init_cursor_global_hook_only" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-cursor-global")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let home = dene.paths.join(p.tmpdir.clone(), "home")
+        dene.test_support.mkdir_path(home.clone())?
+        let out: dene.test_support.Out = ii_dene_env(
+            p.clone(), ["init", "--cursor", "--global", "--hook"], [("HOME", home.clone())], "",
+        )
+        assert dene.test_support.Out.success(out.clone())
+        assert ii_count_occurrences(dene.test_support.combined(out.clone()), "project-scoped") == 1u64
+        let hp = dene.test_support.Proj { dir: home.clone(), tmpdir: p.tmpdir.clone() }
+        let v = ii_read_json(hp, ".cursor/hooks.json")
+        assert ii_ju64(v.clone(), "version") == .Some(1u64)
+        let arr = ii_jget(ii_jget(v, "hooks"), "preToolUse")
+        let cmd: str = ii_jstr(ii_jlist_get(arr, 0u64), "command") ?? ""
+        assert cmd.contains("hook cursor")
+        assert !dene.test_support.path_exists(dene.paths.join(home.clone(), ".cursor/rules/dene.mdc"))
+
+        let out2: dene.test_support.Out = ii_dene_env(
+            p.clone(), ["init", "--show", "--global", "--cursor"], [("HOME", home.clone())], "",
+        )
+        assert dene.test_support.Out.success(out2.clone())
+        assert dene.test_support.combined(out2.clone()).contains("hook: installed")
+        let out3: dene.test_support.Out = ii_dene_env(
+            p.clone(), ["init", "--cursor", "--global", "--uninstall"], [("HOME", home)], "",
+        )
+        assert dene.test_support.Out.success(out3.clone())
+    }
+}
+
+test "hook_codex_copilot_cursor_protocols" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hook-protocols")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene(
+            p.clone(),
+            ["hook", "codex"],
+            r#"{"tool_name": "Bash", "tool_input": {"command": "cargo test"}}"#,
+        )
+        assert dene.test_support.Out.success(out.clone())
+        let v = ii_parse(out.clone())
+        let specific = ii_jget(v, "hookSpecificOutput")
+        assert ii_jstr(specific.clone(), "permissionDecision") == .Some("allow")
+        let updated = ii_jget(specific, "updatedInput")
+        assert ii_opt_contains(ii_jstr(updated, "command"), "run --apply")
+
+        let out2: dene.test_support.Out = ii_dene(
+            p.clone(),
+            ["hook", "copilot"],
+            r#"{"toolName": "bash", "toolArgs": {"command": "cargo test", "description": "d"}}"#,
+        )
+        let v2 = ii_parse(out2.clone())
+        assert dene.json.get(v2.clone(), "permissionDecision").is_none()
+        let margs = ii_jget(v2, "modifiedArgs")
+        assert ii_jstr(margs.clone(), "description") == .Some("d")
+        assert ii_opt_contains(ii_jstr(margs, "command"), "run --apply")
+
+        let out3: dene.test_support.Out = ii_dene(
+            p.clone(),
+            ["hook", "copilot"],
+            r#"{"tool_name": "Bash", "tool_input": {"command": "cargo test"}}"#,
+        )
+        let v3 = ii_parse(out3.clone())
+        let spec3 = ii_jget(v3, "hookSpecificOutput")
+        let upd3 = ii_jget(spec3, "updatedInput")
+        assert ii_opt_contains(ii_jstr(upd3, "command"), "run --apply")
+
+        let out4: dene.test_support.Out = ii_dene(
+            p.clone(),
+            ["hook", "cursor"],
+            r#"{"tool_name": "Shell", "tool_input": {"command": "cargo test", "working_directory": "/w"}}"#,
+        )
+        let v4 = ii_parse(out4.clone())
+        assert ii_jstr(v4.clone(), "permission") == .Some("allow")
+        let ui = ii_jget(v4, "updated_input")
+        assert ii_jstr(ui.clone(), "working_directory") == .Some("/w")
+        assert ii_opt_contains(ii_jstr(ui, "command"), "run --apply")
+    }
+}
+
+test "init_codex_reinstall_and_error_paths" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-codex-errors")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        assert dene.test_support.Out.success(ii_dene(p.clone(), ["init", "--codex", "--hook"], ""))
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--codex", "--hook"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.combined(out.clone()).contains("already registered")
+        assert dene.test_support.Out.success(ii_dene(p.clone(), ["init", "--codex", "--uninstall"], ""))
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--codex", "--uninstall"], "")
+        assert dene.test_support.Out.success(out2.clone())
+    }
+}
+
+test "init_codex_hook_error_paths" {
+    let fix1 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-codex-hookdir")
+    }
+    let p1 = fix1.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix1.vars), std.sys.Stdio.Capture } {
+        dene.test_support.mkdir_path(dene.paths.join(p1.dir.clone(), ".codex/hooks.json"))?
+        let out: dene.test_support.Out = ii_dene(p1.clone(), ["init", "--codex", "--hook"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot read")
+        let out2: dene.test_support.Out = ii_dene(p1.clone(), ["init", "--codex", "--uninstall"], "")
+        assert dene.test_support.Out.success(out2.clone())
+    }
+    let fix2 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-codex-badjson")
+    }
+    let p2 = fix2.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix2.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p2.clone(), ".codex/hooks.json", "not json")?
+        let out: dene.test_support.Out = ii_dene(p2.clone(), ["init", "--codex", "--hook"], "")
+        assert out.code == 1i32
+        let out2: dene.test_support.Out = ii_dene(p2.clone(), ["init", "--codex", "--uninstall"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        assert dene.test_support.read(p2.clone(), ".codex/hooks.json") == .Some("not json")
+    }
+    let fix3 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-codex-ro")
+    }
+    let p3 = fix3.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix3.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p3.clone(), ".codex/hooks.json", "{}\n")?
+        let path = dene.paths.join(p3.dir.clone(), ".codex/hooks.json")
+        dene.test_support.chmod_path(path.clone(), 0o444u32)
+        let out: dene.test_support.Out = ii_dene(p3.clone(), ["init", "--codex", "--hook"], "")
+        dene.test_support.chmod_path(path, 0o644u32)
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot write")
+    }
+}
+
+test "init_codex_uninstall_leaves_symlinked_hooks" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-codex-symlink-uninstall")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let victim = dene.paths.join(p.tmpdir.clone(), "victim-hooks.json")
+        dene.test_support.write_path(victim.clone(), "{}\n")?
+        dene.test_support.mkdir_path(dene.paths.join(p.dir.clone(), ".codex"))?
+        dene.test_support.symlink(victim.clone(), dene.paths.join(p.dir.clone(), ".codex/hooks.json"))
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--codex", "--uninstall"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.combined(out.clone()).contains("leaving")
+        assert dene.test_support.read_path(victim) == .Some("{}\n")
+    }
+}
+
+test "init_copilot_reinstall_and_error_paths" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-errors")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        assert dene.test_support.Out.success(ii_dene(p.clone(), ["init", "--copilot", "--hook"], ""))
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--hook"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.combined(out.clone()).contains("already installed")
+        assert dene.test_support.Out.success(ii_dene(p.clone(), ["init", "--copilot", "--uninstall"], ""))
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--uninstall"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        assert dene.test_support.combined(out2.clone()).contains("no Copilot hook found")
+    }
+}
+
+test "init_copilot_hook_error_paths" {
+    let fix1 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-dir")
+    }
+    let p1 = fix1.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix1.vars), std.sys.Stdio.Capture } {
+        dene.test_support.mkdir_path(dene.paths.join(p1.dir.clone(), ".github/hooks/dene.json"))?
+        let out: dene.test_support.Out = ii_dene(p1.clone(), ["init", "--copilot", "--hook"], "")
+        assert out.code == 1i32
+        let out2: dene.test_support.Out = ii_dene(p1.clone(), ["init", "--copilot", "--uninstall"], "")
+        assert out2.code == 1i32
+    }
+    let fix2 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-notours")
+    }
+    let p2 = fix2.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix2.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(
+            p2.clone(),
+            ".github/hooks/dene.json",
+            "{\"version\": 1, \"hooks\": {\"preToolUse\": [{\"type\": \"command\", \"exec\": \"echo\"}]}}\n",
+        )?
+        let out: dene.test_support.Out = ii_dene(p2.clone(), ["init", "--copilot", "--hook"], "")
+        assert out.code == 1i32
+        let out2: dene.test_support.Out = ii_dene(p2.clone(), ["init", "--copilot", "--uninstall"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        assert dene.test_support.exists(p2.clone(), ".github/hooks/dene.json")
+    }
+    let fix3 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-ro")
+    }
+    let p3 = fix3.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix3.vars), std.sys.Stdio.Capture } {
+        if !dene.test_support.running_as_root() {
+            let dir = dene.paths.join(p3.dir.clone(), ".github/hooks")
+            dene.test_support.mkdir_path(dir.clone())?
+            dene.test_support.chmod_path(dir.clone(), 0o555u32)
+            let out: dene.test_support.Out = ii_dene(p3.clone(), ["init", "--copilot", "--hook"], "")
+            dene.test_support.chmod_path(dir, 0o755u32)
+            assert out.code == 1i32
+            assert dene.test_support.combined(out.clone()).contains("cannot write")
+        }
+    }
+}
+
+test "init_copilot_uninstall_remove_failure_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-rmfail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        assert dene.test_support.Out.success(ii_dene(p.clone(), ["init", "--copilot", "--hook"], ""))
+        let dir = dene.paths.join(p.dir.clone(), ".github/hooks")
+        dene.test_support.chmod_path(dir.clone(), 0o555u32)
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--uninstall"], "")
+        dene.test_support.chmod_path(dir, 0o755u32)
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot remove")
+        assert dene.test_support.exists(p.clone(), ".github/hooks/dene.json")
+    }
+}
+
+test "init_cursor_reinstall_and_error_paths" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-cursor-errors")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        assert dene.test_support.Out.success(ii_dene(p.clone(), ["init", "--cursor", "--hook"], ""))
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--cursor", "--hook"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.combined(out.clone()).contains("already registered")
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--show", "--cursor"], "")
+        assert dene.test_support.combined(out2.clone()).contains("hook: installed")
+        assert dene.test_support.Out.success(ii_dene(p.clone(), ["init", "--cursor", "--uninstall"], ""))
+        let out3: dene.test_support.Out = ii_dene(p.clone(), ["init", "--cursor", "--uninstall"], "")
+        assert dene.test_support.Out.success(out3.clone())
+    }
+}
+
+test "init_cursor_hook_error_paths" {
+    let fix1 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-cursor-dir")
+    }
+    let p1 = fix1.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix1.vars), std.sys.Stdio.Capture } {
+        dene.test_support.mkdir_path(dene.paths.join(p1.dir.clone(), ".cursor/hooks.json"))?
+        let out: dene.test_support.Out = ii_dene(p1.clone(), ["init", "--cursor", "--hook"], "")
+        assert out.code == 1i32
+        let out2: dene.test_support.Out = ii_dene(p1.clone(), ["init", "--cursor", "--uninstall"], "")
+        assert dene.test_support.Out.success(out2.clone())
+    }
+    let fix2 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-cursor-badjson")
+    }
+    let p2 = fix2.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix2.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p2.clone(), ".cursor/hooks.json", "not json")?
+        let out: dene.test_support.Out = ii_dene(p2.clone(), ["init", "--cursor", "--hook"], "")
+        assert out.code == 1i32
+        let out2: dene.test_support.Out = ii_dene(p2.clone(), ["init", "--cursor", "--uninstall"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        assert dene.test_support.read(p2.clone(), ".cursor/hooks.json") == .Some("not json")
+    }
+    let fix3 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-cursor-ro")
+    }
+    let p3 = fix3.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix3.vars), std.sys.Stdio.Capture } {
+        if !dene.test_support.running_as_root() {
+            dene.test_support.write(p3.clone(), ".cursor/hooks.json", "{}\n")?
+            let path = dene.paths.join(p3.dir.clone(), ".cursor/hooks.json")
+            dene.test_support.chmod_path(path.clone(), 0o444u32)
+            let out: dene.test_support.Out = ii_dene(p3.clone(), ["init", "--cursor", "--hook"], "")
+            dene.test_support.chmod_path(path, 0o644u32)
+            assert out.code == 1i32
+            assert dene.test_support.combined(out.clone()).contains("cannot write")
+        }
+    }
+}
+
+test "init_codex_uninstall_absent_file_is_noop" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-codex-uninstall-absent")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene(p, ["init", "--codex", "--uninstall"], "")
+        assert dene.test_support.Out.success(out.clone())
+    }
+}
+
+test "init_copilot_show_and_nonarray_uninstall" {
+    let fix1 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-show")
+    }
+    let p1 = fix1.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix1.vars), std.sys.Stdio.Capture } {
+        assert dene.test_support.Out.success(ii_dene(p1.clone(), ["init", "--copilot", "--hook"], ""))
+        let out: dene.test_support.Out = ii_dene(p1.clone(), ["init", "--show", "--copilot"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.combined(out.clone()).contains("hook: installed")
+    }
+    let fix2 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-nonarray")
+    }
+    let p2 = fix2.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix2.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p2.clone(), ".github/hooks/dene.json", "{\"hooks\": {\"preToolUse\": 42}}\n")?
+        let out: dene.test_support.Out = ii_dene(p2.clone(), ["init", "--copilot", "--uninstall"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.exists(p2.clone(), ".github/hooks/dene.json")
+        let out2: dene.test_support.Out = ii_dene(p2.clone(), ["init", "--copilot", "--hook"], "")
+        assert out2.code == 1i32
+    }
+}
+
+test "hook_env_switches_and_unknown_agent" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hook-env")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let bash: str = r#"{"tool_name": "Bash", "tool_input": {"command": "cargo test"}}"#
+        let out: dene.test_support.Out = ii_dene_env(
+            p.clone(), ["hook", "claude"], [("DENE_NO_HOOK", "1")], bash.clone(),
+        )
+        assert dene.test_support.Out.success(out.clone())
+        assert out.stdout.is_empty()
+        let out2: dene.test_support.Out = ii_dene_env(
+            p.clone(),
+            ["hook", "opencode", "cargo test"],
+            [("DENE_NO_HOOK", "1")],
+            "",
+        )
+        assert out2.stdout == "{}\n"
+        let out3: dene.test_support.Out = ii_dene_env(
+            p.clone(), ["hook", "claude"], [("DENE_HOOK_ALLOW", "1")], bash.clone(),
+        )
+        let v = ii_parse(out3.clone())
+        let specific = ii_jget(v, "hookSpecificOutput")
+        assert ii_jstr(specific, "permissionDecision") == .Some("allow")
+        let out4: dene.test_support.Out = ii_dene(p.clone(), ["hook", "bogus"], bash)
+        assert out4.code == 2i32
+        assert out4.stdout.is_empty()
+    }
+}
+
+test "hook_oversized_stdin_passes_through" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("hook-bigstdin")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let pad: str = ""
+        let chunk: str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        for _ in 0..11_000u64 { pad.push(chunk) }
+        let payload: str = "{\"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"cargo test\", \"pad\": \"${pad}\"}}"
+        let out: dene.test_support.Out = ii_dene(p, ["hook", "claude"], payload)
+        assert dene.test_support.Out.success(out.clone())
+        assert out.stdout.is_empty()
+    }
+}
+
+test "init_copilot_cleans_legacy_instructions_path" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-legacy")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(
+            p.clone(),
+            ".github/muse-instructions.md",
+            "# Mine\n\n<!-- dene:agent -->\nlegacy block\n<!-- /dene:agent -->\n",
+        )?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--uninstall"], "")
+        assert dene.test_support.Out.success(out.clone())
+        let legacy: str = dene.test_support.read(p.clone(), ".github/muse-instructions.md") ?? ""
+        assert !legacy.contains("dene:agent")
+        assert legacy.contains("# Mine")
+
+        dene.test_support.write(
+            p.clone(),
+            ".github/muse-instructions.md",
+            "<!-- dene:agent -->\nlegacy block\n<!-- /dene:agent -->\n",
+        )?
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--uninstall"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        assert !dene.test_support.exists(p.clone(), ".github/muse-instructions.md")
+
+        let out3: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--uninstall"], "")
+        assert dene.test_support.Out.success(out3.clone())
+        dene.test_support.write(p.clone(), ".github/muse-instructions.md", "# Only mine\n")?
+        let out4: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--uninstall"], "")
+        assert dene.test_support.Out.success(out4.clone())
+        assert dene.test_support.read(p.clone(), ".github/muse-instructions.md") == .Some("# Only mine\n")
+    }
+}
+
+test "init_cursor_empty_existing_file_gets_frontmatter" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-cursor-empty")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), ".cursor/rules/dene.mdc", "")?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--cursor"], "")
+        assert dene.test_support.Out.success(out.clone())
+        let rule: str = dene.test_support.read(p.clone(), ".cursor/rules/dene.mdc") ?? ""
+        assert rule.starts_with("---\ndescription:")
+    }
+}
+
+test "init_shared_agents_md_uninstalls_independently" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-shared-agents")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--codex", "--opencode"], "")
+        assert dene.test_support.Out.success(out.clone())
+        let agents: str = dene.test_support.read(p.clone(), "AGENTS.md") ?? ""
+        assert agents.contains("<!-- dene:agent:codex -->")
+        assert agents.contains("<!-- dene:agent:opencode -->")
+
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--codex", "--uninstall"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        let agents2: str = dene.test_support.read(p.clone(), "AGENTS.md") ?? ""
+        assert !agents2.contains("dene:agent:codex")
+        assert agents2.contains("<!-- dene:agent:opencode -->")
+
+        let out3: dene.test_support.Out = ii_dene(p.clone(), ["init", "--opencode", "--uninstall"], "")
+        assert dene.test_support.Out.success(out3.clone())
+        assert !dene.test_support.exists(p.clone(), "AGENTS.md")
+    }
+}
+
+test "init_codex_replaces_stale_hook_path" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-codex-stale")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(
+            p.clone(),
+            ".codex/hooks.json",
+            "{\"hooks\": {\"PreToolUse\": [{\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"/old/dene hook codex\"}]}]}}\n",
+        )?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--codex", "--hook"], "")
+        assert dene.test_support.Out.success(out.clone())
+        let v = ii_read_json(p.clone(), ".codex/hooks.json")
+        let arr = ii_jget(ii_jget(v, "hooks"), "PreToolUse")
+        assert dene.json.list_len(arr.clone()) == 1u64
+        let entry = ii_jlist_get(arr, 0u64)
+        let h0 = ii_jlist_get(ii_jget(entry, "hooks"), 0u64)
+        assert ii_jstr(h0, "command") == .Some("dene hook codex")
+        assert dene.test_support.combined(out.clone()).contains("/hooks")
+    }
+}
+
+test "init_copilot_updates_stale_hook_file" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-stale")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(
+            p.clone(),
+            ".github/hooks/dene.json",
+            "{\"version\": 1, \"hooks\": {\"preToolUse\": [{\"type\": \"command\", \"exec\": \"/old/dene\", \"args\": [\"hook\", \"copilot\"]}]}}\n",
+        )?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--hook"], "")
+        assert dene.test_support.Out.success(out.clone())
+        let v = ii_read_json(p.clone(), ".github/hooks/dene.json")
+        let arr = ii_jget(ii_jget(v, "hooks"), "preToolUse")
+        let entry = ii_jlist_get(arr, 0u64)
+        let cmd: str = ii_jstr(entry, "command") ?? ""
+        assert cmd.contains("exec dene hook copilot")
+    }
+}
+
+test "init_copilot_uninstall_preserves_user_entries" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-preserve")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        assert dene.test_support.Out.success(ii_dene(p.clone(), ["init", "--copilot", "--hook"], ""))
+        let v = ii_read_json(p.clone(), ".github/hooks/dene.json")
+        let hooks = ii_jget(v.clone(), "hooks")
+        let arr = ii_jget(hooks.clone(), "preToolUse")
+        let user = ii_parse_text("{\"type\": \"command\", \"exec\": \"echo\", \"args\": [\"mine\"]}")
+        let arr2 = dene.json.list_append(arr, user)
+        let hooks2 = dene.json.set(hooks, "preToolUse", arr2)
+        let root2 = dene.json.set(v, "hooks", hooks2)
+        dene.test_support.write(p.clone(), ".github/hooks/dene.json", dene.json.pretty(root2))?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--uninstall"], "")
+        assert dene.test_support.Out.success(out.clone())
+        let v2 = ii_read_json(p.clone(), ".github/hooks/dene.json")
+        let arr_after = ii_jget(ii_jget(v2, "hooks"), "preToolUse")
+        assert dene.json.list_len(arr_after.clone()) == 1u64
+        assert ii_jstr(ii_jlist_get(arr_after, 0u64), "exec") == .Some("echo")
+    }
+}
+
+test "init_copilot_uninstall_rewrite_failure_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-rewrite-ro")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        assert dene.test_support.Out.success(ii_dene(p.clone(), ["init", "--copilot", "--hook"], ""))
+        let v = ii_read_json(p.clone(), ".github/hooks/dene.json")
+        let hooks = ii_jget(v.clone(), "hooks")
+        let arr = ii_jget(hooks.clone(), "preToolUse")
+        let user = ii_parse_text("{\"type\": \"command\", \"exec\": \"echo\", \"args\": [\"mine\"]}")
+        let arr2 = dene.json.list_append(arr, user)
+        let hooks2 = dene.json.set(hooks, "preToolUse", arr2)
+        let root2 = dene.json.set(v, "hooks", hooks2)
+        let path = dene.paths.join(p.dir.clone(), ".github/hooks/dene.json")
+        dene.test_support.write_path(path.clone(), dene.json.pretty(root2))?
+        dene.test_support.chmod_path(path.clone(), 0o444u32)
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--uninstall"], "")
+        dene.test_support.chmod_path(path, 0o644u32)
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot write")
+    }
+}
+
+test "init_project_hook_symlinks_refused" {
+    let fix1 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-cursor-symlink")
+    }
+    let p1 = fix1.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix1.vars), std.sys.Stdio.Capture } {
+        let victim = dene.paths.join(p1.tmpdir.clone(), "victim-cursor.json")
+        dene.test_support.write_path(victim.clone(), "{\"version\": 1, \"hooks\": {}}\n")?
+        dene.test_support.mkdir_path(dene.paths.join(p1.dir.clone(), ".cursor"))?
+        dene.test_support.symlink(victim.clone(), dene.paths.join(p1.dir.clone(), ".cursor/hooks.json"))
+        let out: dene.test_support.Out = ii_dene(p1.clone(), ["init", "--cursor", "--hook"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("symlinked")
+        assert dene.test_support.read_path(victim) == .Some("{\"version\": 1, \"hooks\": {}}\n")
+        assert !dene.test_support.exists(p1.clone(), ".cursor/rules/dene.mdc")
+    }
+    let fix2 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-symlink")
+    }
+    let p2 = fix2.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix2.vars), std.sys.Stdio.Capture } {
+        let victim = dene.paths.join(p2.tmpdir.clone(), "victim-copilot.json")
+        dene.test_support.write_path(victim.clone(), "{}\n")?
+        dene.test_support.mkdir_path(dene.paths.join(p2.dir.clone(), ".github/hooks"))?
+        dene.test_support.symlink(victim.clone(), dene.paths.join(p2.dir.clone(), ".github/hooks/dene.json"))
+        let out: dene.test_support.Out = ii_dene(p2.clone(), ["init", "--copilot", "--hook"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("symlinked")
+        assert dene.test_support.read_path(victim) == .Some("{}\n")
+        assert !dene.test_support.exists(p2.clone(), ".github/copilot-instructions.md")
+    }
+}
+
+test "init_uninstall_readonly_hook_file_errors" {
+    let fix1 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-uninstall-ro-claude")
+    }
+    let p1 = fix1.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix1.vars), std.sys.Stdio.Capture } {
+        assert dene.test_support.Out.success(ii_dene(p1.clone(), ["init", "--claude", "--hook"], ""))
+        let settings = dene.paths.join(p1.dir.clone(), ".claude/settings.json")
+        dene.test_support.chmod_path(settings.clone(), 0o444u32)
+        let out: dene.test_support.Out = ii_dene(p1.clone(), ["init", "--claude", "--uninstall"], "")
+        dene.test_support.chmod_path(settings, 0o644u32)
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot write")
+    }
+    let fix2 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-uninstall-ro-codex")
+    }
+    let p2 = fix2.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix2.vars), std.sys.Stdio.Capture } {
+        assert dene.test_support.Out.success(ii_dene(p2.clone(), ["init", "--codex", "--hook"], ""))
+        let hooks_path = dene.paths.join(p2.dir.clone(), ".codex/hooks.json")
+        dene.test_support.chmod_path(hooks_path.clone(), 0o444u32)
+        let out: dene.test_support.Out = ii_dene(p2.clone(), ["init", "--codex", "--uninstall"], "")
+        dene.test_support.chmod_path(hooks_path, 0o644u32)
+        assert out.code == 1i32
+        let v = ii_read_json(p2.clone(), ".codex/hooks.json")
+        let hooks = ii_jget(v, "hooks")
+        assert dene.json.is_array(ii_jget(hooks, "PreToolUse"))
+    }
+    let fix3 = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-uninstall-ro-cursor")
+    }
+    let p3 = fix3.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix3.vars), std.sys.Stdio.Capture } {
+        assert dene.test_support.Out.success(ii_dene(p3.clone(), ["init", "--cursor", "--hook"], ""))
+        let hooks_path = dene.paths.join(p3.dir.clone(), ".cursor/hooks.json")
+        dene.test_support.chmod_path(hooks_path.clone(), 0o444u32)
+        let out: dene.test_support.Out = ii_dene(p3.clone(), ["init", "--cursor", "--uninstall"], "")
+        dene.test_support.chmod_path(hooks_path, 0o644u32)
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot write")
+    }
+}
+
+test "init_uninstall_symlinked_instructions_left_alone" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-symlink-instructions")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let victim = dene.paths.join(p.tmpdir.clone(), "victim-agents.md")
+        dene.test_support.write_path(
+            victim.clone(),
+            "# Mine\n\n<!-- dene:agent:codex -->\nblock\n<!-- /dene:agent:codex -->\n",
+        )?
+        dene.test_support.mkdir_path(dene.paths.join(p.dir.clone(), "sub"))?
+        dene.test_support.symlink(victim.clone(), dene.paths.join(p.dir.clone(), "AGENTS.md"))
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--codex", "--hook"], "")
+        assert out.code == 1i32
+        assert !dene.test_support.exists(p.clone(), ".codex/hooks.json")
+        let out2: dene.test_support.Out = ii_dene(p.clone(), ["init", "--codex", "--uninstall"], "")
+        assert dene.test_support.Out.success(out2.clone())
+        assert dene.test_support.combined(out2.clone()).contains("symlink")
+        let vtext: str = dene.test_support.read_path(victim) ?? ""
+        assert vtext.contains("dene:agent:codex")
+        let out3: dene.test_support.Out = ii_dene(p.clone(), ["init", "--codex"], "")
+        assert out3.code == 1i32
+        assert dene.test_support.combined(out3.clone()).contains("symlinked")
+    }
+}
+
+test "init_claude_uninstall_without_hook_entry_is_noop" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-claude-uninstall-nohook")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), ".claude/settings.json", "{\"model\": \"opus\"}\n")?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--claude", "--uninstall"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.read(p.clone(), ".claude/settings.json") == .Some("{\"model\": \"opus\"}\n")
+    }
+}
+
+test "init_copilot_stale_update_readonly_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-stale-ro")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let path = dene.paths.join(p.dir.clone(), ".github/hooks/dene.json")
+        dene.test_support.write_path(
+            path.clone(),
+            "{\"version\": 1, \"hooks\": {\"preToolUse\": [{\"type\": \"command\", \"exec\": \"/old/dene\", \"args\": [\"hook\", \"copilot\"]}]}}\n",
+        )?
+        dene.test_support.chmod_path(path.clone(), 0o444u32)
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--hook"], "")
+        dene.test_support.chmod_path(path, 0o644u32)
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot write")
+    }
+}
+
+test "init_copilot_uninstall_symlinked_rewrite_left_alone" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-symlink-rewrite")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        assert dene.test_support.Out.success(ii_dene(p.clone(), ["init", "--copilot", "--hook"], ""))
+        let v = ii_read_json(p.clone(), ".github/hooks/dene.json")
+        let hooks = ii_jget(v.clone(), "hooks")
+        let arr = ii_jget(hooks.clone(), "preToolUse")
+        let user = ii_parse_text("{\"type\": \"command\", \"exec\": \"echo\", \"args\": [\"mine\"]}")
+        let arr2 = dene.json.list_append(arr, user)
+        let hooks2 = dene.json.set(hooks, "preToolUse", arr2)
+        let root2 = dene.json.set(v, "hooks", hooks2)
+        let victim = dene.paths.join(p.tmpdir.clone(), "victim-copilot-rewrite.json")
+        let pretty: str = dene.json.pretty(root2)
+        dene.test_support.write_path(victim.clone(), pretty)?
+        let path = dene.paths.join(p.dir.clone(), ".github/hooks/dene.json")
+        ii_remove_file(path.clone())
+        dene.test_support.symlink(victim.clone(), path)
+        let before: str = dene.test_support.read_path(victim.clone()) ?? ""
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--uninstall"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.combined(out.clone()).contains("symlink")
+        assert dene.test_support.read_path(victim) == .Some(before)
+    }
+}
+
+test "init_cursor_uninstall_symlinked_hooks_left_alone" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-cursor-symlink-uninstall")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let victim = dene.paths.join(p.tmpdir.clone(), "victim-cursor-uninstall.json")
+        dene.test_support.write_path(victim.clone(), "{\"version\": 1, \"hooks\": {}}\n")?
+        dene.test_support.mkdir_path(dene.paths.join(p.dir.clone(), ".cursor"))?
+        dene.test_support.symlink(victim.clone(), dene.paths.join(p.dir.clone(), ".cursor/hooks.json"))
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--cursor", "--uninstall"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.combined(out.clone()).contains("symlink")
+        assert dene.test_support.read_path(victim) == .Some("{\"version\": 1, \"hooks\": {}}\n")
+    }
+}
+
+test "init_opencode_symlinked_plugin_refused" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-opencode-symlink")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let victim = dene.paths.join(p.tmpdir.clone(), "victim-plugin.ts")
+        dene.test_support.write_path(victim.clone(), "// victim\n")?
+        dene.test_support.mkdir_path(dene.paths.join(p.dir.clone(), ".opencode/plugins"))?
+        dene.test_support.symlink(victim.clone(), dene.paths.join(p.dir.clone(), ".opencode/plugins/dene.ts"))
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--opencode", "--hook"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("symlinked")
+        assert dene.test_support.read_path(victim) == .Some("// victim\n")
+        assert !dene.test_support.exists(p.clone(), "AGENTS.md")
+    }
+}
+
+test "init_copilot_uninstall_legacy_symlink_left_alone" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-legacy-symlink")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let victim = dene.paths.join(p.tmpdir.clone(), "victim-legacy.md")
+        dene.test_support.write_path(
+            victim.clone(),
+            "# Mine\n\n<!-- dene:agent -->\nblock\n<!-- /dene:agent -->\n",
+        )?
+        dene.test_support.mkdir_path(dene.paths.join(p.dir.clone(), ".github"))?
+        dene.test_support.symlink(victim.clone(), dene.paths.join(p.dir.clone(), ".github/muse-instructions.md"))
+        let before: str = dene.test_support.read_path(victim.clone()) ?? ""
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--uninstall"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.read_path(victim) == .Some(before)
+    }
+}
+
+test "init_copilot_uninstall_legacy_is_directory_is_noop" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-copilot-legacy-dir")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let path = dene.paths.join(p.dir.clone(), ".github/muse-instructions.md")
+        dene.test_support.mkdir_path(path.clone())?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--copilot", "--uninstall"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert ii_is_dir(path)
+    }
+}
+
+test "init_codex_bad_sessionstart_shape_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-codex-bad-sessionstart")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), ".codex/hooks.json", "{\"hooks\": {\"SessionStart\": 42}}\n")?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--codex", "--hook"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("SessionStart")
+        assert dene.test_support.read(p.clone(), ".codex/hooks.json") == .Some("{\"hooks\": {\"SessionStart\": 42}}\n")
+        assert !dene.test_support.exists(p.clone(), "AGENTS.md")
+    }
+}
+
+test "init_codex_show_sessionstart_only_hook" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-codex-show-session")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(
+            p.clone(),
+            ".codex/hooks.json",
+            "{\"hooks\": {\"SessionStart\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"dene hook codex\"}]}]}}\n",
+        )?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--show", "--codex"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.combined(out.clone()).contains("hook: installed")
+    }
+}
+
+test "init_codex_bad_userprompt_shape_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-codex-bad-userprompt")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), ".codex/hooks.json", "{\"hooks\": {\"UserPromptSubmit\": 42}}\n")?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--codex", "--hook"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("UserPromptSubmit")
+        assert dene.test_support.read(p.clone(), ".codex/hooks.json") == .Some("{\"hooks\": {\"UserPromptSubmit\": 42}}\n")
+        assert !dene.test_support.exists(p.clone(), "AGENTS.md")
+    }
+}
+
+test "init_codex_show_userprompt_only_hook" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("init-codex-show-userprompt")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(
+            p.clone(),
+            ".codex/hooks.json",
+            "{\"hooks\": {\"UserPromptSubmit\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"dene hook codex\"}]}]}}\n",
+        )?
+        let out: dene.test_support.Out = ii_dene(p.clone(), ["init", "--show", "--codex"], "")
+        assert dene.test_support.Out.success(out.clone())
+        assert dene.test_support.combined(out.clone()).contains("hook: installed")
+    }
+}

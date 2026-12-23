@@ -1,0 +1,28 @@
+/// Contiguous chunk helper for bounded parallel-style batch loops.
+/// Blood implementation runs chunks inline (correctness/order preserved);
+/// shortcut: sequential chunking, upgrade to std.tasks.par_map if profiling
+/// shows the per-batch loops are hot.
+namespace dene.parallel
+
+pub fn map_chunks<T, R>(items: [T], workers: u64, f: ([T]) -> R) -> Vec<R> {
+    let out: Vec<R> = []
+    if items.len() == 0u64 {
+        return out
+    }
+    let w: u64 = workers
+    if w < 1u64 { w = 1u64 }
+    if w > items.len() { w = items.len() }
+    if w == 1u64 {
+        out.push(f(items))
+        return out
+    }
+    let chunk: u64 = (items.len() + w - 1u64) / w
+    let step: u64 = if chunk < 1u64 { 1u64 } else { chunk }
+    let start: u64 = 0u64
+    while start < items.len() {
+        let end: u64 = if start + step > items.len() { items.len() } else { start + step }
+        out.push(f(items[start..end]))
+        start = end
+    }
+    out
+}

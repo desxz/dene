@@ -1,0 +1,158 @@
+namespace dene.backend
+
+pub const BLOCKED_SYMLINK_TARGET: str = ".dene-blocked-symlink-target"
+
+pub struct SnapshotHandle {
+    pub path: str,
+    pub keep: bool,
+    pub base_index: Option<dene.diff_engine.Collected>,
+    pub hardlink_groups: Vec<Vec<str>>,
+    pub overlay_aux: Option<(str, str, str)>,
+}
+
+pub fn SnapshotHandle.path(h: SnapshotHandle) -> str {
+    h.path.clone()
+}
+
+pub fn SnapshotHandle.base_index(h: SnapshotHandle) -> Option<dene.diff_engine.Collected> {
+    h.base_index.clone()
+}
+
+pub fn SnapshotHandle.take_base_index(mut h: SnapshotHandle) -> Option<dene.diff_engine.Collected> {
+    std.mem.take(mut h.base_index)
+}
+
+pub fn SnapshotHandle.hardlink_groups(h: SnapshotHandle) -> Vec<Vec<str>> {
+    h.hardlink_groups.clone()
+}
+
+pub fn SnapshotHandle.keep_sandbox(mut h: SnapshotHandle) -> () {
+    h.keep = true
+}
+
+pub fn SnapshotHandle.is_overlay(h: SnapshotHandle) -> bool {
+    match h.overlay_aux {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn SnapshotHandle.verify_intact(h: SnapshotHandle) -> () needs { dene.Host } fails { dene.error.Error } {
+    let st: std.sys.Stat = dene.fs.stat(h.path.clone())?
+    if st.kind is .Symlink || !(st.kind is .Dir) {
+        fail dene.error.Error.msg("sandbox root was replaced")
+    }
+}
+
+pub fn SnapshotHandle.destroy(h: SnapshotHandle) needs { dene.Host } {
+    match h.overlay_aux {
+        .Some(aux) => {
+            let (upper, work, lower) = aux
+            if std.os.linux() {
+                linux_overlay_unmount(h.path.clone())
+            }
+            remove_tree_fast(upper)
+            remove_tree_fast(work)
+            remove_tree_fast(lower)
+        },
+        .None => (),
+    }
+    if detach_cleanup(h.path.clone()) {
+        return
+    }
+    remove_tree_fast(h.path)
+}
+
+pub fn SnapshotHandle.destroy_if_owned(h: SnapshotHandle) needs { dene.Host } {
+    if !h.keep {
+        h.destroy()
+    }
+}
+
+pub fn unique_sandbox_path() -> str needs { dene.Host } {
+    let root: str = dene.paths.join(dene.fs.temp_dir(), "dene_workspaces")
+    let pid: u32 = std.sys.Process.pid()
+    loop (n: u64 = 0u64) {
+        let nanos: u64 = std.sys.Clock.now()
+        let candidate: str = dene.paths.join(root, "dene-${pid}-${nanos}-${n}")
+        if !dene.fs.exists(candidate.clone()) {
+            break candidate
+        }
+        continue(n + 1u64)
+    }
+}
+
+pub fn canonicalize_or_self(path: str) -> str needs { dene.Host } {
+    try {
+        dene.fs.canonicalize(path.clone())?
+    } catch {
+        dene.error.Error.Io { .. } => path.clone(),
+        dene.error.Error.Msg { .. } => path.clone(),
+    }
+}
+
+pub fn warn_fallback_once() needs { dene.Host } {
+    if dene.fs.env_is_one("DENE_QUIET") {
+        return
+    }
+    if !dene.state.State.claim_fallback_warning() {
+        return
+    }
+    std.sys.Stdio.eprintln("dene: warning: this filesystem does not support CoW cloning; falling back to full copy")
+}
+
+pub fn warn_blocked_symlink_once() needs { dene.Host } {
+    if dene.fs.env_is_one("DENE_QUIET") {
+        return
+    }
+    if !dene.state.State.claim_symlink_warning() {
+        return
+    }
+    std.sys.Stdio.eprintln("dene: warning: symlink escapes the workspace and was neutralized in the sandbox (set DENE_ALLOW_EXTERNAL_SYMLINKS=1 to keep it)")
+}
+
+pub fn cow_unsupported(e: dene.error.Error) -> bool {
+    match e {
+        dene.error.Error.Io { kind, path: _ } => {
+            match kind {
+                .Invalid => true,
+                .Other { code } => {
+                    code == std.os.ENOTSUP || code == 102 || code == std.os.EXDEV
+                        || code == std.os.ENOSYS || code == std.os.ENOTTY
+                },
+                _ => false,
+            }
+        },
+        dene.error.Error.Msg { .. } => false,
+    }
+}
+
+pub fn make_fifo(path: str, mode: u32) -> () needs { dene.Host } fails { dene.error.Error } {
+    dene.sys.mkfifo(path, mode)?
+}
+
+pub fn normalize_lexically(path: str) -> str {
+    dene.paths.normalize_lexically(path)
+}
+
+pub fn clone_one_file(src: str, dst: str) -> () needs { dene.Host } fails { dene.error.Error } {
+    if std.os.macos() {
+        let cloned: Result<(), dene.error.Error> = try {
+            macos_clone_file(src.clone(), dst.clone())?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match cloned {
+            .Ok(_) => return,
+            .Err(e) => {
+                if cow_unsupported(e) {
+                    warn_fallback_once()
+                } else {
+                    fail e
+                }
+            },
+        }
+    }
+    fallback_clone_file(src, dst)?
+}

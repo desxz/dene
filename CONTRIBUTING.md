@@ -4,35 +4,30 @@ Issues and pull requests are welcome.
 
 ## Development setup
 
-- Rust **1.88+** (see `rust-version` in `Cargo.toml`); `rust-toolchain.toml`
-  selects stable + rustfmt/clippy for contributors.
-- Build: `cargo build --release`
+- Blood **0.0.19** — install from <https://github.com/anomalyco/blood>.
+- Build: `blood build --release -o .build/dene`
 
 ## Gates (must pass before opening a PR)
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+blood check --all-errors
+blood lint
+BLOOD_NO_VERDICT_CACHE=1 blood test
+blood build --release -o .build/dene
 ```
 
-CI also enforces:
-
-- **100% line coverage** on the macOS build — every new line,
-  including error paths, needs a test. Measure locally with
-  `cargo llvm-cov --lcov --output-path target/coverage.lcov`
-  (requires `cargo-llvm-cov` and LLVM tools).
-- MSRV (1.88) build on Ubuntu.
-- `cargo deny check` (licenses/advisories; see `deny.toml`).
-
-Pedantic clippy (`cargo clippy -- -W clippy::pedantic`) is advisory
-only — it currently reports style suggestions we deliberately don't
-gate on.
+CI runs these gates on macOS and Ubuntu. `blood-lint.json` allows
+`unwired_export` for the small set of parity-kept public compatibility and
+test-helper symbols; every other warning rule remains enabled. Remaining lint
+output is advisory (`needless_clone`, etc.).
 
 ## Conventions
 
 - New behaviour comes with tests first (TDD): write the failing test,
-  watch it fail, then implement.
+  watch it fail, then implement; keep original test names and behavior.
+- Write idiomatic Blood per `blood-style.md`: explicit ownership with
+  `move`/borrows, typed `needs`/`fails`, `defer`/`errdefer` cleanup,
+  state in service layers, no `let mut`, `use`, `as` casts, or block comments.
 - The JSON contract (`schema_version` in run/hammer/ci) is stable;
   breaking changes must bump it and update README + tests together.
 - README examples must work verbatim — if you change CLI behaviour,

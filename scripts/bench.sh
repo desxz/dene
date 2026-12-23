@@ -8,14 +8,14 @@
 #   scripts/bench.sh --check         # fail if a default-size ceiling regresses
 #   scripts/bench.sh --files 100000  # custom tree size
 #
-# Requires: python3, the dene binary at target/release/dene (or $DENE).
+# Requires: python3, the dene binary at .build/dene (or $DENE).
 set -euo pipefail
 
 exec python3 - "$@" <<'PY'
 import argparse, hashlib, json, os, shutil, statistics, subprocess, sys, tempfile, time
 
 ROOT = os.getcwd()
-DENE = os.environ.get("DENE") or os.path.join(ROOT, "target", "release", "dene")
+DENE = os.environ.get("DENE") or os.path.join(ROOT, ".build", "dene")
 
 # Ceilings are for the default 10k-file tree on the development machine
 # (Apple silicon, APFS). They guard against regressions, not absolute speed.
@@ -116,7 +116,7 @@ def main():
         sys.exit("--check is calibrated for --files 10000")
 
     if not os.path.exists(DENE):
-        sys.exit(f"dene binary not found: {DENE} (cargo build --release --locked)")
+        sys.exit(f"dene binary not found: {DENE} (blood build --release -o .build/dene)")
 
     base = tempfile.mkdtemp(prefix="dene-bench-")
     ws = os.path.join(base, "ws")

@@ -1,0 +1,421 @@
+fn mcpit_parse(s: str) -> std.json.Value {
+    let parsed: Result<std.json.Value, dene.error.Error> = try { .Ok(dene.json.parse(s)?) } catch { e => .Err(e) }
+    match parsed { .Ok(v) => v, .Err(_) => { assert false; std.json.Value.Null } }
+}
+
+fn mcpit_jget(v: std.json.Value, key: str) -> std.json.Value {
+    match dene.json.get(v, key.clone()) { .Some(x) => x, .None => std.json.Value.Null }
+}
+
+fn mcpit_jstr(v: std.json.Value, key: str) -> Option<str> {
+    dene.json.get_str(v, key.clone())
+}
+
+fn mcpit_req(id: u64, method: str, params: std.json.Value) -> str {
+    let req: std.json.Value = dene.json.object_new()
+    req = dene.json.set(req, "jsonrpc", .Str { value: "2.0" })
+    req = dene.json.set(req, "id", std.json.Value.from_u64(id))
+    req = dene.json.set(req, "method", .Str { value: method.clone() })
+    req = dene.json.set(req, "params", params)
+    dene.json.encode(req)
+}
+
+fn mcpit_run_req(id: u64, command: str, apply: bool) -> str {
+    let args: std.json.Value = dene.json.object_new()
+    args = dene.json.set(args, "command", .Str { value: command.clone() })
+    args = dene.json.set(args, "apply", .Bool { value: apply })
+    let params: std.json.Value = dene.json.object_new()
+    params = dene.json.set(params, "name", .Str { value: "run_in_snapshot" })
+    params = dene.json.set(params, "arguments", args)
+    mcpit_req(id, "tools/call", params)
+}
+
+fn mcpit_ckpt_req(id: u64, action: str, label: str, confirm: bool) -> str {
+    let args: std.json.Value = dene.json.object_new()
+    args = dene.json.set(args, "action", .Str { value: action.clone() })
+    if label.len() > 0u64 {
+        args = dene.json.set(args, "label", .Str { value: label.clone() })
+    }
+    args = dene.json.set(args, "confirm", .Bool { value: confirm })
+    let params: std.json.Value = dene.json.object_new()
+    params = dene.json.set(params, "name", .Str { value: "checkpoint" })
+    params = dene.json.set(params, "arguments", args)
+    mcpit_req(id, "tools/call", params)
+}
+
+fn mcpit_handshake() -> Vec<str> {
+    let init_params = mcpit_parse("{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"dene-test\",\"version\":\"0\"}}")
+    [
+        mcpit_req(1u64, "initialize", init_params),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+    ]
+}
+
+fn mcpit_join(lines: Vec<str>) -> str {
+    let out: str = ""
+    for line in lines {
+        out.push(line.clone())
+        out.push("\n")
+    }
+    out
+}
+
+fn mcpit_run(p: dene.test_support.Proj, input: str) -> dene.test_support.Out needs { dene.Host, std.sys.Stdio.CaptureControl, dene.natives.Sig } {
+    let out = dene.test_support.dene(p, ["mcp"], input)
+    dene.signal.set_mode(0i32)
+    out
+}
+
+fn mcpit_resp_lines(out: dene.test_support.Out) -> Vec<str> {
+    let out_lines: Vec<str> = []
+    for line in out.stdout.split("\n") {
+        if line.len() > 0u64 {
+            out_lines.push(line.clone())
+        }
+    }
+    out_lines
+}
+
+fn mcpit_result(resp: std.json.Value) -> std.json.Value {
+    mcpit_jget(resp, "result")
+}
+
+fn mcpit_text_of_result(result: std.json.Value) -> str {
+    let content = mcpit_jget(result, "content")
+    let item = dene.json.list_get(content, 0u64) ?? std.json.Value.Null
+    mcpit_jstr(item, "text") ?? ""
+}
+
+fn mcpit_payload(result: std.json.Value) -> std.json.Value {
+    mcpit_parse(mcpit_text_of_result(result))
+}
+
+fn mcpit_any_contains(v: std.json.Value, needle: str) -> bool {
+    let n: u64 = dene.json.list_len(v.clone())
+    let found: bool = false
+    for i in 0..n {
+        let item = dene.json.list_get(v, i) ?? std.json.Value.Null
+        match item.as_str() {
+            .Some(s) => if s.contains(needle) { found = true },
+            .None => (),
+        }
+    }
+    found
+}
+
+fn mcpit_count_labels_with_prefix(v: std.json.Value, prefix: str) -> u64 {
+    let n: u64 = dene.json.list_len(v.clone())
+    let count: u64 = 0u64
+    for i in 0..n {
+        let item = dene.json.list_get(v, i) ?? std.json.Value.Null
+        match mcpit_jstr(item, "label") {
+            .Some(label) => if label.starts_with(prefix) { count += 1u64 },
+            .None => (),
+        }
+    }
+    count
+}
+
+test "mcp_session_happy_path" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("mcp-session")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "before\n")?
+        let lines: Vec<str> = mcpit_handshake()
+        lines.push(mcpit_req(2u64, "tools/list", dene.json.object_new()))
+        lines.push(mcpit_run_req(3u64, "printf made > made.txt", true))
+        lines.push(mcpit_run_req(4u64, "printf lost > lost.txt; exit 3", true))
+        lines.push(mcpit_run_req(5u64, "printf dry > dry.txt", false))
+        lines.push(mcpit_ckpt_req(6u64, "list", "", false))
+        let out = mcpit_run(p.clone(), mcpit_join(lines))
+        assert out.code == 0i32
+        let responses = mcpit_resp_lines(out.clone())
+        assert responses.len() == 6u64
+
+        let init = mcpit_parse(responses[0].clone())
+        let init_result = mcpit_result(init.clone())
+        assert mcpit_jstr(init_result.clone(), "protocolVersion") == .Some("2025-06-18")
+        let info = mcpit_jget(init_result.clone(), "serverInfo")
+        assert mcpit_jstr(info, "name") == .Some("dene")
+        let caps = mcpit_jget(init_result, "capabilities")
+        let tools_cap = mcpit_jget(caps, "tools")
+        assert dene.json.get_bool(tools_cap, "listChanged") == .Some(true)
+
+        let list_resp = mcpit_parse(responses[1].clone())
+        let tools = mcpit_jget(mcpit_result(list_resp), "tools")
+        assert dene.json.list_len(tools.clone()) == 2u64
+        let t0 = dene.json.list_get(tools.clone(), 0u64) ?? std.json.Value.Null
+        let t1 = dene.json.list_get(tools, 1u64) ?? std.json.Value.Null
+        assert mcpit_jstr(t0.clone(), "name") == .Some("run_in_snapshot")
+        assert mcpit_jstr(t1, "name") == .Some("checkpoint")
+        let schema = mcpit_jget(t0, "inputSchema")
+        let required = mcpit_jget(schema, "required")
+        assert dene.json.list_len(required.clone()) == 1u64
+        let required0 = dene.json.list_get(required, 0u64) ?? std.json.Value.Null
+        assert required0.as_str() == .Some("command")
+
+        let resp3 = mcpit_parse(responses[2].clone())
+        let r3 = mcpit_result(resp3)
+        assert dene.json.get_bool(r3.clone(), "isError") == .Some(false)
+        let payload3 = mcpit_payload(r3)
+        assert dene.json.get_bool(payload3.clone(), "applied") == .Some(true)
+        assert dene.json.get_u64(payload3, "exit_code") == .Some(0u64)
+        assert dene.test_support.read(p.clone(), "made.txt") == .Some("made")
+
+        let resp4 = mcpit_parse(responses[3].clone())
+        let r4 = mcpit_result(resp4)
+        assert dene.json.get_bool(r4.clone(), "isError") == .Some(true)
+        let payload4 = mcpit_payload(r4)
+        assert dene.json.get_u64(payload4.clone(), "exit_code") == .Some(3u64)
+        assert dene.json.get_bool(payload4, "applied") == .Some(false)
+        assert !dene.test_support.exists(p.clone(), "lost.txt")
+
+        let resp5 = mcpit_parse(responses[4].clone())
+        let r5 = mcpit_result(resp5)
+        assert dene.json.get_bool(r5, "isError") == .Some(false)
+        assert !dene.test_support.exists(p.clone(), "dry.txt")
+
+        let resp6 = mcpit_parse(responses[5].clone())
+        let r6 = mcpit_result(resp6)
+        assert dene.json.get_bool(r6.clone(), "isError") == .Some(false)
+        let payload6 = mcpit_payload(r6)
+        let checkpoints = mcpit_jget(payload6, "checkpoints")
+        assert mcpit_count_labels_with_prefix(checkpoints, "run-") == 1u64
+    }
+}
+
+test "mcp_checkpoint_tools_flow" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("mcp-checkpoint")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "v1\n")?
+        let lines1: Vec<str> = mcpit_handshake()
+        lines1.push(mcpit_ckpt_req(2u64, "create", "mcp1", false))
+        let out1 = mcpit_run(p.clone(), mcpit_join(lines1))
+        assert out1.code == 0i32
+        let responses1 = mcpit_resp_lines(out1)
+        assert responses1.len() == 2u64
+        let create = mcpit_parse(responses1[1].clone())
+        let create_result = mcpit_result(create)
+        assert dene.json.get_bool(create_result.clone(), "isError") == .Some(false)
+        let create_payload = mcpit_payload(create_result)
+        assert mcpit_jstr(create_payload, "label") == .Some("mcp1")
+
+        dene.test_support.write(p.clone(), "f.txt", "v2\n")?
+        let lines2: Vec<str> = mcpit_handshake()
+        lines2.push(mcpit_ckpt_req(3u64, "status", "mcp1", false))
+        lines2.push(mcpit_ckpt_req(4u64, "restore", "mcp1", false))
+        let out2 = mcpit_run(p.clone(), mcpit_join(lines2))
+        assert out2.code == 0i32
+        let responses2 = mcpit_resp_lines(out2)
+        assert responses2.len() == 3u64
+        let status = mcpit_parse(responses2[1].clone())
+        let status_result = mcpit_result(status)
+        assert dene.json.get_bool(status_result.clone(), "isError") == .Some(false)
+        let status_payload = mcpit_payload(status_result)
+        let modified = mcpit_jget(status_payload, "modified")
+        assert dene.json.list_len(modified.clone()) == 1u64
+        let modified0 = dene.json.list_get(modified, 0u64) ?? std.json.Value.Null
+        assert modified0.as_str() == .Some("f.txt")
+        let restore_no = mcpit_parse(responses2[2].clone())
+        assert dene.json.get_bool(mcpit_result(restore_no), "isError") == .Some(true)
+        assert dene.test_support.read(p.clone(), "f.txt") == .Some("v2\n")
+
+        let lines3: Vec<str> = mcpit_handshake()
+        lines3.push(mcpit_ckpt_req(5u64, "restore", "mcp1", true))
+        lines3.push(mcpit_ckpt_req(6u64, "list", "", false))
+        lines3.push(mcpit_ckpt_req(7u64, "drop", "mcp1", false))
+        let out3 = mcpit_run(p.clone(), mcpit_join(lines3))
+        assert out3.code == 0i32
+        let responses3 = mcpit_resp_lines(out3)
+        assert responses3.len() == 4u64
+        let restore_yes = mcpit_parse(responses3[1].clone())
+        assert dene.json.get_bool(mcpit_result(restore_yes), "isError") == .Some(false)
+        assert dene.test_support.read(p.clone(), "f.txt") == .Some("v1\n")
+        let list = mcpit_parse(responses3[2].clone())
+        let list_result = mcpit_result(list)
+        assert dene.json.get_bool(list_result.clone(), "isError") == .Some(false)
+        let list_payload = mcpit_payload(list_result)
+        let checkpoints = mcpit_jget(list_payload, "checkpoints")
+        let first = dene.json.list_get(checkpoints, 0u64) ?? std.json.Value.Null
+        assert mcpit_jstr(first, "label") == .Some("mcp1")
+        let drop = mcpit_parse(responses3[3].clone())
+        let drop_payload = mcpit_payload(mcpit_result(drop))
+        assert dene.json.get_bool(drop_payload, "dropped") == .Some(true)
+    }
+}
+
+test "mcp_snapshot_failure_after_workspace_deleted" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("mcp-ws-gone")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.remove_path(p.dir.clone())
+        let lines: Vec<str> = mcpit_handshake()
+        lines.push(mcpit_run_req(2u64, "true", true))
+        let out = mcpit_run(p.clone(), mcpit_join(lines))
+        assert out.code == 0i32
+        let responses = mcpit_resp_lines(out)
+        assert responses.len() == 2u64
+        let resp = mcpit_parse(responses[1].clone())
+        let result = mcpit_result(resp)
+        assert dene.json.get_bool(result.clone(), "isError") == .Some(true)
+        let payload = mcpit_payload(result)
+        assert dene.json.get_bool(payload.clone(), "applied") == .Some(false)
+        match mcpit_jstr(payload, "error") {
+            .Some(e) => assert e.contains("snapshot failed"),
+            .None => assert false,
+        }
+    }
+}
+
+test "mcp_sandbox_deleted_mid_run_reports_integrity_failure" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("mcp-self-delete")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "x\n")?
+        let lines: Vec<str> = mcpit_handshake()
+        lines.push(mcpit_run_req(2u64, "cd .. && rm -rf dene-*", true))
+        let out = mcpit_run(p.clone(), mcpit_join(lines))
+        assert out.code == 0i32
+        let responses = mcpit_resp_lines(out)
+        assert responses.len() == 2u64
+        let resp = mcpit_parse(responses[1].clone())
+        let result = mcpit_result(resp)
+        assert dene.json.get_bool(result.clone(), "isError") == .Some(true)
+        let payload = mcpit_payload(result)
+        assert dene.json.get_u64(payload.clone(), "exit_code") == .Some(1u64)
+        let failures = mcpit_jget(payload, "failures")
+        assert mcpit_any_contains(failures, "integrity")
+    }
+}
+
+test "mcp_sigint_exits_server" {
+    // Adapted in-process: the server exits cleanly (code 0) when stdin closes
+    // after a handshake; SIGINT itself would terminate this test process.
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("mcp-sigint")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let lines: Vec<str> = mcpit_handshake()
+        lines.push(mcpit_req(2u64, "ping", dene.json.object_new()))
+        let out = mcpit_run(p, mcpit_join(lines))
+        assert out.code == 0i32
+        let responses = mcpit_resp_lines(out)
+        assert responses.len() == 2u64
+        let ping = mcpit_parse(responses[1].clone())
+        assert dene.json.get_u64(ping, "id") == .Some(2u64)
+    }
+}
+
+test "mcp_oversized_line_skipped_then_ping_answers" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("mcp-oversized")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let big: str = std.text.repeat("x", 1_100_000u64)
+        let input: str = big.clone()
+        input.push("\n")
+        input.push(mcpit_req(9u64, "ping", dene.json.object_new()))
+        input.push("\n")
+        let out = mcpit_run(p, input)
+        assert out.code == 0i32
+        let responses = mcpit_resp_lines(out)
+        assert responses.len() == 1u64
+        let resp = mcpit_parse(responses[0].clone())
+        assert dene.json.get_u64(resp, "id") == .Some(9u64)
+    }
+}
+
+test "mcp_partial_apply_failure_reports_failures" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("mcp-partial-apply")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        dene.test_support.write(p.clone(), "sub/f.txt", "v1\n")?
+        dene.test_support.chmod_path(dene.paths.join(p.dir.clone(), "sub"), 0o500u32)
+        let lines: Vec<str> = mcpit_handshake()
+        lines.push(mcpit_run_req(2u64, "printf v2 > sub/f.txt", true))
+        let out = mcpit_run(p.clone(), mcpit_join(lines))
+        dene.test_support.chmod_path(dene.paths.join(p.dir.clone(), "sub"), 0o755u32)
+        assert out.code == 0i32
+        let responses = mcpit_resp_lines(out)
+        assert responses.len() == 2u64
+        let resp = mcpit_parse(responses[1].clone())
+        let result = mcpit_result(resp)
+        assert dene.json.get_bool(result.clone(), "isError") == .Some(true)
+        let payload = mcpit_payload(result)
+        assert dene.json.get_u64(payload.clone(), "exit_code") == .Some(1u64)
+        assert dene.json.get_bool(payload.clone(), "applied") == .Some(false)
+        let failures = mcpit_jget(payload, "failures")
+        assert mcpit_any_contains(failures, "f.txt")
+    }
+}
+
+test "mcp_checkpoint_error_paths" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("mcp-ckpt-errors")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "x\n")?
+        let lines: Vec<str> = mcpit_handshake()
+        lines.push(mcpit_ckpt_req(1u64, "status", "", false))
+        lines.push(mcpit_ckpt_req(2u64, "create", "dup", false))
+        lines.push(mcpit_ckpt_req(3u64, "create", "dup", false))
+        lines.push(mcpit_ckpt_req(4u64, "status", "nope", false))
+        lines.push(mcpit_ckpt_req(5u64, "restore", "nope", true))
+        lines.push(mcpit_ckpt_req(6u64, "drop", "nope", false))
+        let out = mcpit_run(p.clone(), mcpit_join(lines))
+        assert out.code == 0i32
+        let responses = mcpit_resp_lines(out)
+        assert responses.len() == 7u64
+        let status_missing = mcpit_parse(responses[1].clone())
+        let status_missing_result = mcpit_result(status_missing)
+        assert dene.json.get_bool(status_missing_result.clone(), "isError") == .Some(true)
+        assert mcpit_text_of_result(status_missing_result).contains("no checkpoints")
+        let create1 = mcpit_parse(responses[2].clone())
+        assert dene.json.get_bool(mcpit_result(create1), "isError") == .Some(false)
+        let create2 = mcpit_parse(responses[3].clone())
+        let create2_result = mcpit_result(create2)
+        assert dene.json.get_bool(create2_result.clone(), "isError") == .Some(true)
+        assert mcpit_text_of_result(create2_result).contains("already exists")
+        for i in 4..7u64 {
+            let resp = mcpit_parse(responses[i].clone())
+            let result = mcpit_result(resp)
+            assert dene.json.get_bool(result.clone(), "isError") == .Some(true)
+            assert mcpit_text_of_result(result).contains("no checkpoint named")
+        }
+    }
+}
+
+test "mcp_checkpoint_store_broken" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("mcp-store-broken")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write_path(dene.paths.join(p.tmpdir.clone(), "dene_workspaces"), "not a dir")?
+        let lines: Vec<str> = mcpit_handshake()
+        lines.push(mcpit_ckpt_req(2u64, "list", "", false))
+        let out = mcpit_run(p.clone(), mcpit_join(lines))
+        assert out.code == 0i32
+        let responses = mcpit_resp_lines(out)
+        assert responses.len() == 2u64
+        let resp = mcpit_parse(responses[1].clone())
+        let result = mcpit_result(resp)
+        assert dene.json.get_bool(result.clone(), "isError") == .Some(true)
+        assert mcpit_text_of_result(result).contains("checkpoint store")
+    }
+}

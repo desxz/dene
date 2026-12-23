@@ -1,0 +1,464 @@
+/// MCP stdio server: newline-delimited JSON-RPC 2.0 with tools
+/// `run_in_snapshot` and `checkpoint` over the shared snapshot engines.
+namespace dene.mcp
+
+const LINE_CAP: u64 = 1_048_576u64
+const DEFAULT_TIMEOUT_SECS: u64 = 120u64
+
+pub struct Ctx {
+    pub workspace: str,
+}
+
+pub fn Ctx.new(workspace: str) -> Ctx {
+    Ctx { workspace: workspace.clone() }
+}
+
+fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    dene.json.get_str(v.clone(), key.clone())
+}
+
+fn tool_result(payload: std.json.Value, is_error: bool) -> std.json.Value {
+    let text: str = dene.json.encode(payload)
+    let item: std.json.Value = dene.json.object_new()
+    item = dene.json.set(item, "type", .Str { value: "text" })
+    item = dene.json.set(item, "text", .Str { value: text })
+    let content: std.json.Value = dene.json.list_from([item])
+    let out: std.json.Value = dene.json.object_new()
+    out = dene.json.set(out, "content", content)
+    dene.json.set(out, "isError", .Bool { value: is_error })
+}
+
+pub fn tools() -> std.json.Value {
+    let parsed: Result<std.json.Value, dene.error.Error> = try {
+        .Ok(dene.json.parse(TOOLS_JSON.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => .Null,
+    }
+}
+
+const TOOLS_JSON: str = "[{\"name\":\"run_in_snapshot\",\"title\":\"Run in a dene snapshot\",\"description\":\"Run a shell command inside a Copy-on-Write snapshot of the workspace. On success the diff is applied (unless apply=false); on failure everything is discarded and the workspace is untouched. Returns exit code and bounded output.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell snippet to run, e.g. \\\"cargo test\\\" or \\\"npm run build\\\"\"},\"apply\":{\"type\":\"boolean\",\"default\":true,\"description\":\"Apply changes on success (default true); false discards even on success\"},\"timeout_seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600,\"description\":\"Kill after N seconds (default 120)\"}},\"required\":[\"command\"]}},{\"name\":\"checkpoint\",\"title\":\"Workspace checkpoints\",\"description\":\"Manage named whole-workspace checkpoints for rolling back agent file edits: create, list, status (what changed since), restore (requires confirm:true), drop.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"create\",\"list\",\"status\",\"restore\",\"drop\"]},\"label\":{\"type\":\"string\",\"description\":\"Checkpoint label (required for restore/drop; optional for create/status)\"},\"confirm\":{\"type\":\"boolean\",\"description\":\"Must be true to restore (overwrites current workspace state)\"}},\"required\":[\"action\"]}}]"
+
+fn initialize_result(params: std.json.Value) -> std.json.Value {
+    let requested: Option<str> = json_str(params.clone(), "protocolVersion")
+    let version: str = match requested {
+        .Some(v) => if v == "2024-11-05" || v == "2025-03-26" || v == "2025-06-18" { v } else { "2025-06-18" },
+        .None => "2025-06-18",
+    }
+    let tools_obj: std.json.Value = dene.json.object_new()
+    tools_obj = dene.json.set(tools_obj, "listChanged", .Bool { value: true })
+    let caps: std.json.Value = dene.json.object_new()
+    caps = dene.json.set(caps, "tools", tools_obj)
+    let info: std.json.Value = dene.json.object_new()
+    info = dene.json.set(info, "name", .Str { value: "dene" })
+    info = dene.json.set(info, "title", .Str { value: "dene — snapshot runner for coding agents" })
+    info = dene.json.set(info, "version", .Str { value: "0.1.0" })
+    let out: std.json.Value = dene.json.object_new()
+    out = dene.json.set(out, "protocolVersion", .Str { value: version })
+    out = dene.json.set(out, "capabilities", caps)
+    out = dene.json.set(out, "serverInfo", info)
+    out = dene.json.set(out, "instructions", .Str { value: "Prefer run_in_snapshot for any command that modifies files: it runs inside a CoW snapshot, applies on success, and discards on failure leaving the workspace untouched. Use checkpoint create before risky agent edits and restore (with confirm) to roll them back." })
+    out
+}
+
+fn failure_payload(error: str, duration_ms: u64) -> std.json.Value {
+    let payload: std.json.Value = dene.json.object_new()
+    payload = dene.json.set(payload, "exit_code", std.json.Value.from_u64(1u64))
+    payload = dene.json.set(payload, "applied", .Bool { value: false })
+    payload = dene.json.set(payload, "timed_out", .Bool { value: false })
+    payload = dene.json.set(payload, "duration_ms", std.json.Value.from_u64(duration_ms))
+    payload = dene.json.set(payload, "stdout", .Str { value: "" })
+    payload = dene.json.set(payload, "stderr", .Str { value: "" })
+    payload = dene.json.set(payload, "error", .Str { value: error.clone() })
+    tool_result(payload, true)
+}
+
+fn err_response(id: std.json.Value, code: i64, message: str) -> std.json.Value {
+    let err: std.json.Value = dene.json.object_new()
+    err = dene.json.set(err, "code", std.json.Value.from_i64(code))
+    err = dene.json.set(err, "message", .Str { value: message.clone() })
+    let out: std.json.Value = dene.json.object_new()
+    out = dene.json.set(out, "jsonrpc", .Str { value: "2.0" })
+    out = dene.json.set(out, "id", id)
+    dene.json.set(out, "error", err)
+}
+
+fn ok_response(id: std.json.Value, result: std.json.Value) -> std.json.Value {
+    let out: std.json.Value = dene.json.object_new()
+    out = dene.json.set(out, "jsonrpc", .Str { value: "2.0" })
+    out = dene.json.set(out, "id", id)
+    dene.json.set(out, "result", result)
+}
+
+pub fn opt_label(args: std.json.Value) -> Result<Option<str>, (i64, str)> {
+    match dene.json.get(args.clone(), "label") {
+        .None => .Ok(.None),
+        .Some(v) => match v.clone() {
+            .Str { value } => if value.len() == 0u64 { .Ok(.None) } else { .Ok(.Some(value.clone())) },
+            _ => .Err((-32602i64, "\"label\" must be a string")),
+        },
+    }
+}
+
+pub fn opt_confirm(args: std.json.Value) -> Result<bool, (i64, str)> {
+    if !dene.json.has(args.clone(), "confirm") {
+        return .Ok(false)
+    }
+    match dene.json.get_bool(args, "confirm") {
+        .Some(b) => .Ok(b),
+        .None => .Err((-32602i64, "\"confirm\" must be a boolean")),
+    }
+}
+
+fn store_err(message: str) -> std.json.Value {
+    let payload: std.json.Value = dene.json.object_new()
+    payload = dene.json.set(payload, "error", .Str { value: message.clone() })
+    tool_result(payload, true)
+}
+
+pub fn run_snapshot_command(
+    workspace: str,
+    command: str,
+    apply: bool,
+    timeout_secs: u64,
+    program: str,
+) -> Result<(std.json.Value, bool), str> needs { dene.Host } {
+    let excludes: Vec<str> = dene.cache_bypass.snapshot_excludes(workspace.clone(), true)
+    let handle_res: Result<dene.backend.SnapshotHandle, dene.error.Error> = try {
+        .Ok(dene.backend.create_snapshot(workspace.clone(), dene.backend.unique_sandbox_path(), excludes)?)
+    } catch {
+        e => .Err(e),
+    }
+    let handle: dene.backend.SnapshotHandle = match handle_res {
+        .Ok(h) => h,
+        .Err(e) => return .Err("snapshot failed: ${dene.error.Error.text(e)}"),
+    }
+    defer { dene.backend.SnapshotHandle.destroy_if_owned(handle.clone()) }
+    let env: Vec<(str, str)> = dene.runner.command_env(workspace.clone(), handle.path.clone(), true)
+    let timeout_ns: u64 = if timeout_secs > 18_446_744_073u64 { 0xffff_ffff_ffff_ffffu64 } else { timeout_secs * 1_000_000_000u64 }
+    let captured_res: Result<dene.runner.Captured, dene.error.Error> = try {
+        .Ok(dene.runner.run_shell_capture(command.clone(), program.clone(), handle.path.clone(), env, .Some(timeout_ns), false)?)
+    } catch {
+        e => .Err(e),
+    }
+    let captured: dene.runner.Captured = match captured_res {
+        .Ok(c) => c,
+        .Err(e) => return .Err("spawn failed: ${dene.error.Error.text(e)}"),
+    }
+    let applied: bool = false
+    let failures: Vec<str> = []
+    let checkpoint_label: Option<str> = .None
+    let status_ok: bool = dene.runner.exit_code(captured.status) == 0i32
+    let command_exit: i32 = dene.runner.exit_code(captured.status)
+    if status_ok && apply {
+        let intact: Result<(), dene.error.Error> = try {
+            .Ok(dene.backend.SnapshotHandle.verify_intact(handle.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        match intact {
+            .Ok(_) => {
+                let diff_excludes: Vec<str> = dene.cache_bypass.diff_excludes(workspace.clone(), true)
+                let report: dene.diff_engine.DiffReport = dene.diff_engine.compute_diff(workspace.clone(), handle.path.clone(), diff_excludes)
+                checkpoint_label = dene.checkpoint.retention.try_retain_delta(workspace.clone(), report.clone(), false, false)
+                let fails: Vec<(str, str)> = dene.diff_engine.apply_diff(handle.path.clone(), workspace.clone(), report)
+                applied = fails.len() == 0u64
+                for pair in fails {
+                    failures.push("${pair.0}: ${pair.1}")
+                }
+            },
+            .Err(_) => failures.push("sandbox integrity check failed"),
+        }
+    }
+    let has_failures: bool = failures.len() > 0u64
+    let payload: std.json.Value = dene.json.object_new()
+    payload = dene.json.set(payload, "exit_code", std.json.Value.from_i64(if status_ok && has_failures { 1i64 } else { command_exit.to_i64() }))
+    payload = dene.json.set(payload, "applied", .Bool { value: applied })
+    payload = dene.json.set(payload, "timed_out", .Bool { value: captured.timed_out })
+    payload = dene.json.set(payload, "stdout", .Str { value: captured.stdout.clone() })
+    payload = dene.json.set(payload, "stderr", .Str { value: captured.stderr.clone() })
+    if has_failures {
+        payload = dene.json.set(payload, "failures", dene.json.list_strings(failures))
+    }
+    let cp: std.json.Value = match checkpoint_label {
+        .Some(label) => {
+            let obj: std.json.Value = dene.json.object_new()
+            obj = dene.json.set(obj, "label", .Str { value: label.clone() })
+            dene.json.set(obj, "kind", .Str { value: "run" })
+        },
+        .None => .Null,
+    }
+    payload = dene.json.set(payload, "checkpoint", cp)
+    .Ok((payload, !status_ok || has_failures))
+}
+
+fn run_in_snapshot(args: std.json.Value, ctx: Ctx) -> Result<std.json.Value, (i64, str)> needs { dene.Host } {
+    let command_opt: Option<str> = match dene.json.get_str(args.clone(), "command") {
+        .Some(s) => if std.text.trim(s.clone()).len() > 0u64 { .Some(s) } else { .None },
+        .None => .None,
+    }
+    let command: str = match command_opt {
+        .Some(s) => s,
+        .None => return .Err((-32602i64, "run_in_snapshot requires a non-empty string \"command\"")),
+    }
+    let apply: bool = match dene.json.get(args.clone(), "apply") {
+        .None => true,
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => return .Err((-32602i64, "\"apply\" must be a boolean")),
+        },
+    }
+    let timeout_secs: u64 = match dene.json.get(args.clone(), "timeout_seconds") {
+        .None => DEFAULT_TIMEOUT_SECS,
+        .Some(v) => match v.as_u64() {
+            .Some(n) => std.num.clamp<u64>(n, 1u64, 3600u64),
+            .None => return .Err((-32602i64, "\"timeout_seconds\" must be an integer")),
+        },
+    }
+    let started: u64 = std.sys.Clock.now()
+    let outcome: Result<(std.json.Value, bool), str> =
+        run_snapshot_command(ctx.workspace.clone(), command, apply, timeout_secs, dene.runner.default_shell())
+    match outcome {
+        .Ok(pair) => {
+            let payload: std.json.Value = pair.0.clone()
+            let is_error: bool = pair.1
+            let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1_000_000u64
+            payload = dene.json.set(payload, "duration_ms", std.json.Value.from_u64(elapsed_ms))
+            .Ok(tool_result(payload, is_error))
+        },
+        .Err(message) => {
+            let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1_000_000u64
+            .Ok(failure_payload(message, elapsed_ms))
+        },
+    }
+}
+
+fn call_checkpoint(args: std.json.Value, ctx: Ctx) -> Result<std.json.Value, (i64, str)> needs { dene.Host } {
+    let workspace: str = ctx.workspace
+    let action_str: str = match dene.json.get_str(args.clone(), "action") {
+        .Some(s) => s,
+        .None => return .Err((-32602i64, "checkpoint requires string \"action\"")),
+    }
+    let label_arg: Option<str> = match opt_label(args.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let confirm: bool = match opt_confirm(args.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let known: bool = action_str == "create" || action_str == "list" || action_str == "status"
+        || action_str == "restore" || action_str == "drop"
+    if !known {
+        return .Err((-32602i64, "unknown checkpoint action: ${action_str}"))
+    }
+    if (action_str == "restore" || action_str == "drop") && label_arg is .None {
+        return .Err((-32602i64, "checkpoint ${action_str} requires a non-empty \"label\""))
+    }
+    let root_res: Result<str, dene.error.Error> = try {
+        .Ok(dene.checkpoint.store.ensure_store()?)
+    } catch {
+        e => .Err(e),
+    }
+    let root: str = match root_res {
+        .Ok(r) => r,
+        .Err(e) => return .Ok(store_err(dene.error.Error.text(e))),
+    }
+    if action_str == "create" {
+        let meta_res: Result<dene.checkpoint.Meta, dene.error.Error> = try {
+            .Ok(dene.checkpoint.create_default(workspace.clone(), label_arg.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        return .Ok(match meta_res {
+            .Ok(meta) => {
+                let payload: std.json.Value = dene.json.object_new()
+                payload = dene.json.set(payload, "created", .Bool { value: true })
+                payload = dene.json.set(payload, "label", .Str { value: meta.label.clone() })
+                tool_result(payload, false)
+            },
+            .Err(e) => store_err(dene.error.Error.text(e)),
+        })
+    }
+    if action_str == "list" {
+        let metas: Vec<dene.checkpoint.Meta> = dene.checkpoint.list_for(root, workspace)
+        let items: Vec<std.json.Value> = []
+        for m in metas {
+            let item: std.json.Value = dene.json.object_new()
+            item = dene.json.set(item, "label", .Str { value: m.label.clone() })
+            item = dene.json.set(item, "created", std.json.Value.from_u64(m.created))
+            items.push(item)
+        }
+        let payload: std.json.Value = dene.json.object_new()
+        payload = dene.json.set(payload, "checkpoints", dene.json.list_from(items))
+        return .Ok(tool_result(payload, false))
+    }
+    if action_str == "status" {
+        let label_res: Result<str, dene.error.Error> = try {
+            .Ok(dene.checkpoint.resolve_label(root.clone(), workspace.clone(), label_arg.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        let label: str = match label_res {
+            .Ok(v) => v,
+            .Err(e) => return .Ok(store_err(dene.error.Error.text(e))),
+        }
+        let status_res: Result<dene.diff_engine.DiffReport, dene.error.Error> = try {
+            .Ok(dene.checkpoint.status_at(root, workspace, label)?)
+        } catch {
+            e => .Err(e),
+        }
+        return .Ok(match status_res {
+            .Ok(report) => tool_result(dene.diff_engine.DiffReport.to_json_value(report), false),
+            .Err(e) => store_err(dene.error.Error.text(e)),
+        })
+    }
+    let label: str = match label_arg {
+        .Some(v) => v,
+        .None => "",
+    }
+    if action_str == "restore" {
+        if !confirm {
+            return .Ok(store_err("restore requires confirm: true"))
+        }
+        let restored: Result<dene.diff_engine.DiffReport, dene.error.Error> = try {
+            .Ok(dene.checkpoint.restore_core(root, workspace, label.clone(), true)?)
+        } catch {
+            e => .Err(e),
+        }
+        return .Ok(match restored {
+            .Ok(_) => {
+                let payload: std.json.Value = dene.json.object_new()
+                payload = dene.json.set(payload, "restored", .Bool { value: true })
+                payload = dene.json.set(payload, "label", .Str { value: label.clone() })
+                tool_result(payload, false)
+            },
+            .Err(e) => store_err(dene.error.Error.text(e)),
+        })
+    }
+    let dropped: Result<(), dene.error.Error> = try {
+        .Ok(dene.checkpoint.drop_at(root, workspace, label.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    .Ok(match dropped {
+        .Ok(_) => {
+            let payload: std.json.Value = dene.json.object_new()
+            payload = dene.json.set(payload, "dropped", .Bool { value: true })
+            payload = dene.json.set(payload, "label", .Str { value: label.clone() })
+            tool_result(payload, false)
+        },
+        .Err(e) => store_err(dene.error.Error.text(e)),
+    })
+}
+
+fn call_tool(params: std.json.Value, ctx: Ctx) -> Result<std.json.Value, (i64, str)> needs { dene.Host } {
+    let name: str = match dene.json.get_str(params.clone(), "name") {
+        .Some(v) => v,
+        .None => return .Err((-32602i64, "params.name must be a string")),
+    }
+    let args: std.json.Value = match dene.json.get(params, "arguments") {
+        .Some(v) => v,
+        .None => dene.json.object_new(),
+    }
+    if !dene.json.is_object(args.clone()) {
+        return .Err((-32602i64, "params.arguments must be an object"))
+    }
+    if name == "run_in_snapshot" {
+        return run_in_snapshot(args, ctx)
+    }
+    if name == "checkpoint" {
+        return call_checkpoint(args, ctx)
+    }
+    .Err((-32602i64, "unknown tool: ${name}"))
+}
+
+pub fn handle_line(line: str, ctx: Ctx) -> Option<str> needs { dene.Host } {
+    let parsed: Result<std.json.Value, dene.error.Error> = try {
+        .Ok(dene.json.parse(line.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let value: std.json.Value = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if !dene.json.is_object(value.clone()) {
+        return .None
+    }
+    let id: std.json.Value = match dene.json.get(value.clone(), "id") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let params: std.json.Value = match dene.json.get(value.clone(), "params") {
+        .Some(v) => v,
+        .None => .Null,
+    }
+    let method: str = match dene.json.get_str(value, "method") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let dispatched: Result<std.json.Value, (i64, str)> = if method == "initialize" {
+        .Ok(initialize_result(params))
+    } else if method == "ping" {
+        .Ok(dene.json.object_new())
+    } else if method == "tools/list" {
+        let payload: std.json.Value = dene.json.object_new()
+        payload = dene.json.set(payload, "tools", tools())
+        .Ok(payload)
+    } else if method == "tools/call" {
+        call_tool(params, ctx)
+    } else {
+        .Err((-32601i64, "method not found"))
+    }
+    let response: std.json.Value = match dispatched {
+        .Ok(result) => ok_response(id, result),
+        .Err(pair) => err_response(id, pair.0, pair.1.clone()),
+    }
+    .Some(dene.json.encode(response))
+}
+
+pub fn run() -> i32 needs { dene.Host } {
+    let ctx: Ctx = Ctx.new(dene.runner.current_workspace())
+    dene.signal.set_mode(1i32)
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    let oversized: bool = false
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Stdio.read_in_max(mut chunk, 4096u64)?)
+        } catch {
+            e => .Err(e),
+        }
+        let n: u64 = match got {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        if n == 0u64 { break }
+        let bytes: [u8] = chunk.view_of()
+        for i in 0..bytes.len() {
+            let b: u8 = bytes[i]
+            if b == '\n' {
+                if !oversized && line.len() < LINE_CAP {
+                    let text: str = std.text.from_utf8_lossy(line.view_of())
+                    match handle_line(text, ctx) {
+                        .Some(resp) => dene.ui.print_line(resp),
+                        .None => (),
+                    }
+                }
+                line.clear()
+                oversized = false
+            } else if oversized {
+                continue
+            } else if line.len() + 1u64 >= LINE_CAP {
+                oversized = true
+            } else {
+                line.push_byte(b)
+            }
+        }
+    }
+    0i32
+}

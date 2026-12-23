@@ -1,0 +1,84 @@
+test "shell_word_quotes_when_needed" {
+    assert dene.agent.files.shell_word("/usr/local/bin/dene") == "/usr/local/bin/dene"
+    assert dene.agent.files.shell_word("dene") == "dene"
+    assert dene.agent.files.shell_word("/my dir/dene") == "'/my dir/dene'"
+    assert dene.agent.files.shell_word("") == "''"
+    assert dene.agent.files.shell_word("/it's/dene") == "'/it'\\''s/dene'"
+}
+
+test "read_existing_distinguishes_missing" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("agent-files-read")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let missing = dene.paths.join(p.dir.clone(), "missing")
+        match dene.agent.files.read_existing(missing) {
+            .Ok(v) => { assert v.0 == "" && !v.1 },
+            .Err(_) => assert false,
+        }
+        dene.test_support.write(p.clone(), "f.txt", "x")?
+        match dene.agent.files.read_existing(dene.paths.join(p.dir.clone(), "f.txt")) {
+            .Ok(v) => assert v.1,
+            .Err(_) => assert false,
+        }
+        match dene.agent.files.read_existing(dene.paths.join(p.dir.clone(), "f.txt/sub")) {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+    }
+}
+
+test "atomic_write_replaces_and_cleans_tmp" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("agent-files-atomic")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let target = dene.paths.join(p.dir.clone(), "sub/f.txt")
+        assert dene.agent.files.write_text_file(target.clone(), "one").is_ok()
+        assert dene.test_support.read_path(target.clone()) == .Some("one")
+        assert dene.agent.files.write_text_file(target.clone(), "two").is_ok()
+        assert dene.test_support.read_path(target.clone()) == .Some("two")
+        assert !dene.test_support.path_exists(dene.paths.join(p.dir.clone(), "sub/f.txt.tmp"))
+        dene.test_support.mkdir(p.clone(), "adir")?
+        let dir_target = dene.paths.join(p.dir.clone(), "adir")
+        assert dene.agent.files.write_text_file(dir_target, "x").is_err()
+        assert !dene.test_support.path_exists(dene.paths.join(p.dir.clone(), "adir.tmp"))
+        assert dene.agent.files.write_text_file("/", "x").is_err()
+        assert !dene.test_support.path_exists(".tmp")
+    }
+}
+
+test "symlinked_below_detects_links_and_outside_paths" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("agent-files-links")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "real/f.txt", "x")?
+        assert !dene.agent.files.symlinked_below(dene.paths.join(p.dir.clone(), "real/f.txt"), p.dir.clone())
+        dene.test_support.symlink(dene.paths.join(p.dir.clone(), "real/f.txt"), dene.paths.join(p.dir.clone(), "link.txt"))
+        assert dene.agent.files.symlinked_below(dene.paths.join(p.dir.clone(), "link.txt"), p.dir.clone())
+        dene.test_support.symlink(dene.paths.join(p.dir.clone(), "real"), dene.paths.join(p.dir.clone(), "linkdir"))
+        assert dene.agent.files.symlinked_below(dene.paths.join(p.dir.clone(), "linkdir/f.txt"), p.dir.clone())
+        assert !dene.agent.files.symlinked_below("/elsewhere/f.txt", p.dir.clone())
+    }
+}
+
+test "write_json_file_skips_symlinked_backup" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("agent-files-bak")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let victim = dene.paths.join(p.dir.clone(), "victim.txt")
+        dene.test_support.write_path(victim.clone(), "keep")?
+        let target = dene.paths.join(p.dir.clone(), "hooks.json")
+        dene.test_support.write_path(target.clone(), "old")?
+        dene.test_support.symlink(victim.clone(), dene.paths.join(p.dir.clone(), "hooks.json.bak"))
+        assert dene.agent.files.write_json_file(target.clone(), "old", "new").is_ok()
+        assert dene.test_support.read_path(victim) == .Some("keep")
+        assert dene.test_support.read_path(target) == .Some("new")
+    }
+}

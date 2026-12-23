@@ -1,0 +1,225 @@
+/// Lexical path helpers using `/` separators.
+/// Paths are plain UTF-8 strings; project tests and the CLI use UTF-8 paths.
+namespace dene.paths
+
+pub fn is_absolute(p: str) -> bool {
+    p.len() > 0 && p.byte(0) == '/'
+}
+
+pub fn join(a: str, b: str) -> str {
+    if b.is_empty() {
+        return a.clone()
+    }
+    if is_absolute(b) {
+        return b.clone()
+    }
+    if a.is_empty() {
+        return b.clone()
+    }
+    if a.byte(a.len() - 1) == '/' {
+        let out: str = a.clone()
+        out.push(b)
+        out
+    } else {
+        let out: str = a.clone()
+        out.push("/")
+        out.push(b)
+        out
+    }
+}
+
+/// Parent directory of a non-root path, or `None` for `/` and empty paths.
+pub fn parent(p: str) -> Option<str> {
+    if p.is_empty() {
+        return .None
+    }
+    let end: u64 = p.len()
+    while end > 1 && p.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        return .None
+    }
+    let cut: Option<u64> = .None
+    let i: u64 = end
+    while i > 0 {
+        i -= 1
+        if p.byte(i) == '/' {
+            cut = .Some(i)
+            break
+        }
+    }
+    match cut {
+        .None => .Some(".")
+        .Some(0) => .Some("/")
+        .Some(idx) => {
+            let out: str = p[0..idx].clone()
+            if out.is_empty() { out = "." }
+            .Some(out)
+        },
+    }
+}
+
+pub fn file_name(p: str) -> Option<str> {
+    if p.is_empty() {
+        return .None
+    }
+    let end: u64 = p.len()
+    while end > 1 && p.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 || (end == 1 && p.byte(0) == '/') {
+        return .None
+    }
+    let start: u64 = end
+    while start > 0 {
+        if p.byte(start - 1) == '/' {
+            break
+        }
+        start -= 1
+    }
+    .Some(p[start..end].clone())
+}
+
+/// File stem: name up to (not including) the last dot unless the dot is the
+/// first name character (a dotfile has no extension).
+pub fn file_stem(p: str) -> Option<str> {
+    match file_name(p) {
+        .None => .None,
+        .Some(name) => {
+            if name == ".." || name == "." {
+                return .Some(name)
+            }
+            let dot: Option<u64> = .None
+            let i: u64 = name.len()
+            while i > 0 {
+                i -= 1
+                if name.byte(i) == '.' {
+                    dot = .Some(i)
+                    break
+                }
+            }
+            match dot {
+                .Some(idx) if idx > 0u64 => .Some(name[0..idx].clone()),
+                _ => .Some(name),
+            }
+        },
+    }
+}
+
+pub fn extension(p: str) -> Option<str> {
+    match file_name(p) {
+        .None => .None,
+        .Some(name) => {
+            if name == ".." || name == "." {
+                return .None
+            }
+            let dot: Option<u64> = .None
+            let i: u64 = name.len()
+            while i > 0 {
+                i -= 1
+                if name.byte(i) == '.' {
+                    dot = .Some(i)
+                    break
+                }
+            }
+            match dot {
+                .Some(idx) if idx > 0u64 && idx + 1 < name.len() => .Some(name[idx + 1..].clone()),
+                _ => .None,
+            }
+        },
+    }
+}
+
+/// Lexical normalization: resolve `.` and `..` without touching the filesystem.
+pub fn normalize_lexically(p: str) -> str {
+    let absolute: bool = is_absolute(p)
+    let parts: Vec<str> = []
+    for comp in p.split("/") {
+        if comp.is_empty() || comp == "." {
+            continue
+        }
+        if comp == ".." {
+            if parts.len() > 0 {
+                parts.truncate(parts.len() - 1)
+            }
+            continue
+        }
+        parts.push(comp.clone())
+    }
+    let out: str = ""
+    if absolute {
+        out.push("/")
+    }
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push("/")
+        }
+        out.push(parts[i])
+    }
+    if out.is_empty() {
+        out.push(".")
+    }
+    out
+}
+
+/// Lexically resolve `target` as a symlink written at `link_dir` inside `root`;
+/// true when the normalized result leaves `root`.
+pub fn symlink_escapes(link_dir: str, target: str, root: str) -> bool {
+    let joined: str = if is_absolute(target) { target.clone() } else { join(link_dir, target) }
+    let normalized: str = normalize_lexically(joined)
+    let normalized_root: str = normalize_lexically(root)
+    if normalized == normalized_root {
+        return false
+    }
+    normalized_root == "/" || normalized.starts_with("${normalized_root}/") == false
+}
+
+/// Prefix stripping by normalized path components. Both paths need not exist;
+/// `base` is normalized lexically first. Returns the relative joined path.
+pub fn strip_prefix(p: str, base: str) -> Option<str> {
+    let np: str = normalize_lexically(p)
+    let nb: str = normalize_lexically(base)
+    if np == nb {
+        return .Some("")
+    }
+    if nb == "/" {
+        if np.starts_with("/") {
+            return .Some(np[1..].clone())
+        }
+        return .None
+    }
+    if np.starts_with("${nb}/") {
+        .Some(np[nb.len() + 1..].clone())
+    } else {
+        .None
+    }
+}
+
+/// Absolute lexical path for `path` using the canonical parent when supplied.
+pub fn absolute_of(path: str, parent_abs: Option<str>) -> str {
+    match parent(path) {
+        .None => path.clone(),
+        .Some(par) => {
+            let resolved: str = match parent_abs {
+                .Some(v) => v.clone(),
+                .None => par.clone(),
+            }
+            match file_name(path) {
+                .Some(name) => join(resolved, name),
+                .None => resolved,
+            }
+        },
+    }
+}
+
+/// Rust `Path::components().count()` for normalized relative paths.
+pub fn component_count(p: str) -> u64 {
+    let n: u64 = 0u64
+    for comp in p.split("/") {
+        if !comp.is_empty() && comp != "." {
+            n += 1u64
+        }
+    }
+    n
+}

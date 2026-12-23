@@ -1,0 +1,111 @@
+namespace dene.backend
+
+pub fn find_binary_in(name: str, path_var: Option<str>) -> Option<str> needs { dene.Host } {
+    if dene.paths.is_absolute(name) {
+        if dene.fs.exists(name.clone()) {
+            return .Some(name.clone())
+        }
+        return .None
+    }
+    let dirs: str = match path_var {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if dirs.is_empty() {
+        return .None
+    }
+    for dir in dirs.split(":") {
+        if dir.is_empty() {
+            continue
+        }
+        let cand: str = dene.paths.join(dir, name)
+        if dene.fs.exists(cand.clone()) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+pub fn fuse_overlayfs() -> Option<str> needs { dene.Host } {
+    find_binary_in("fuse-overlayfs", dene.vars.Vars.var("PATH"))
+}
+
+fn unmount_binary() -> Option<str> needs { dene.Host } {
+    let path_var: Option<str> = dene.vars.Vars.var("PATH")
+    for name in ["fusermount3", "fusermount", "umount"] {
+        match find_binary_in(name.clone(), path_var) {
+            .Some(v) => return .Some(v),
+            .None => (),
+        }
+    }
+    .None
+}
+
+pub fn overlay_paths_safe(paths: [str]) -> bool {
+    for p in paths {
+        for i in 0..p.len() {
+            let c: u8 = p.byte(i)
+            if c == ',' || c == ':' || c == ' ' || c == '\t' || c == '\n' || c == '\r'
+                || c == '\x0b' || c == '\x0c'
+            {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn mountinfo_contains(info: str, mountpoint: str) -> bool {
+    for line in info.lines() {
+        let tokens: Vec<str> = line.split_whitespace()
+        if tokens.len() > 4u64 && tokens[4] == mountpoint {
+            return true
+        }
+    }
+    false
+}
+
+pub fn linux_overlay_try_mount(lower: str, source: str, mountpoint: str, upper: str, work: str) -> () needs { dene.Host } fails { dene.error.Error } {
+    // shortcut: no fuse-overlayfs mount path; copy snapshots preserve behavior,
+    // upgrade with a Linux runner that spawns fuse-overlayfs and polls mountinfo.
+    fail dene.error.Error.msg("overlay mount unavailable")
+}
+
+pub fn linux_overlay_unmount(mountpoint: str) needs { dene.Host } {
+    let bin: Option<str> = unmount_binary()
+    match bin {
+        .None => (),
+        .Some(prog) => {
+            let is_umount: bool = match dene.paths.file_name(prog.clone()) {
+                .Some(n) => n == "umount",
+                .None => false,
+            }
+            let argv: Vec<str> = [prog.clone()]
+            if !is_umount {
+                argv.push("-u")
+            }
+            argv.push(mountpoint.clone())
+            let cmd: std.sys.Command = std.sys.command(prog)
+            let i: u64 = 1u64
+            while i < argv.len() {
+                std.sys.arg(mut cmd, argv[i].clone())
+                i += 1u64
+            }
+            let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+                stdin: std.sys.StdinMode.Null,
+                stdout: std.sys.Stream.Null,
+                stderr: std.sys.Stream.Null,
+                own_group: false,
+                reset_sigpipe: true,
+            }
+            let child: Result<(), std.sys.IoError> = try {
+                let c: std.sys.IoChild = std.sys.spawn_io(cmd, opts)?
+                let _out: std.sys.Output = c.close()?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            let _ = child
+        },
+    }
+}

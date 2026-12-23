@@ -1,0 +1,307 @@
+namespace dene.agent.files
+
+pub fn read_existing(path: str) -> Result<(str, bool), str> needs { dene.Host } {
+    let got: Result<str, dene.error.Error> = try {
+        .Ok(dene.fs.read_text(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(content) => .Ok((content, true)),
+        .Err(e) => {
+            if dene.error.Error.is_not_found(e.clone()) {
+                .Ok(("", false))
+            } else {
+                .Err("cannot read ${path}: ${dene.error.Error.text(e)}")
+            }
+        },
+    }
+}
+
+pub fn symlinked_below(path: str, root: str) -> bool needs { dene.Host } {
+    let rel: str = match dene.paths.strip_prefix(path.clone(), root.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let cur: str = root.clone()
+    for comp in rel.split("/") {
+        if comp.is_empty() || comp == "." { continue }
+        cur = dene.paths.join(cur.clone(), comp.clone())
+        let st: Result<std.sys.Stat, dene.error.Error> = try {
+            .Ok(dene.fs.stat(cur.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        match st {
+            .Ok(info) => if info.kind is .Symlink { return true },
+            .Err(_) => (),
+        }
+    }
+    false
+}
+
+fn tmp_sibling(path: str) -> str {
+    let name: str = match dene.paths.file_name(path.clone()) {
+        .Some(n) => n,
+        .None => "",
+    }
+    match dene.paths.parent(path) {
+        .Some(parent) => dene.paths.join(parent, "${name}.tmp"),
+        .None => "${name}.tmp",
+    }
+}
+
+pub fn atomic_write(path: str, content: str) -> Result<(), str> needs { dene.Host } {
+    let read_only: bool = {
+        let st: Result<std.sys.Stat, dene.error.Error> = try {
+            .Ok(dene.fs.stat(path.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        match st {
+            .Ok(info) => (info.mode.to_u32() & 0o222u32) == 0u32,
+            .Err(_) => false,
+        }
+    }
+    if read_only {
+        return .Err("cannot write ${path}: permission denied (read-only file)")
+    }
+    let parent: str = match dene.paths.parent(path.clone()) {
+        .Some(p) => p,
+        .None => ".",
+    }
+    let made: Result<(), dene.error.Error> = try {
+        .Ok(dene.fs.make_dir_all(parent.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match made {
+        .Err(e) => return .Err("cannot create ${parent}: ${dene.error.Error.text(e)}"),
+        .Ok(_) => (),
+    }
+    let tmp: str = tmp_sibling(path.clone())
+    let wrote: Result<(), dene.error.Error> = try {
+        .Ok(dene.fs.write_str(tmp.clone(), content)?)
+    } catch {
+        e => .Err(e),
+    }
+    match wrote {
+        .Err(e) => return .Err("cannot write ${path}: ${dene.error.Error.text(e)}"),
+        .Ok(_) => (),
+    }
+    let renamed: Result<(), dene.error.Error> = try {
+        .Ok(dene.fs.rename(tmp.clone(), path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match renamed {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            dene.fs.remove_quiet(tmp)
+            .Err("cannot write ${path}: ${dene.error.Error.text(e)}")
+        },
+    }
+}
+
+pub fn write_text_file(path: str, content: str) -> Result<(), str> needs { dene.Host } {
+    atomic_write(path, content)
+}
+
+pub fn write_json_file(path: str, old: str, new: str) -> Result<(), str> needs { dene.Host } {
+    let name: str = match dene.paths.file_name(path.clone()) {
+        .Some(n) => n,
+        .None => "",
+    }
+    let backup: str = match dene.paths.parent(path.clone()) {
+        .Some(p) => dene.paths.join(p, "${name}.bak"),
+        .None => "${name}.bak",
+    }
+    let backup_is_link: bool = {
+        let st: Result<std.sys.Stat, dene.error.Error> = try {
+            .Ok(dene.fs.stat(backup.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        match st {
+            .Ok(info) => info.kind is .Symlink,
+            .Err(_) => false,
+        }
+    }
+    if dene.fs.exists(path.clone()) && !backup_is_link {
+        let _ = dene.fs.write_str(backup, old) ?? ()
+    }
+    atomic_write(path, new)
+}
+
+pub fn parse_root(content: str, label: str) -> Result<std.json.Value, str> {
+    if std.text.trim(content.clone()).len() == 0u64 {
+        return .Ok(dene.json.object_new())
+    }
+    let parsed: Result<std.json.Value, dene.error.Error> = try {
+        .Ok(dene.json.parse(content.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let value: std.json.Value = match parsed {
+        .Ok(v) => v,
+        .Err(e) => return .Err("${label} is not valid JSON: ${dene.error.Error.text(e)}"),
+    }
+    if !dene.json.is_object(value.clone()) {
+        return .Err("${label} is not a JSON object")
+    }
+    .Ok(value)
+}
+
+pub fn group_has(
+    root: std.json.Value,
+    event: str,
+    matches: (std.json.Value) -> bool,
+) -> bool {
+    let hooks: std.json.Value = match dene.json.get(root, "hooks") {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let arr: std.json.Value = match dene.json.get(hooks, event) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if !dene.json.is_array(arr.clone()) { return false }
+    let n: u64 = dene.json.list_len(arr.clone())
+    for i in 0..n {
+        match dene.json.list_get(arr, i) {
+            .Some(item) => if matches(item.clone()) { return true },
+            .None => (),
+        }
+    }
+    false
+}
+
+pub fn merge_group_entry(
+    content: str,
+    event: str,
+    entry: std.json.Value,
+    matches: (std.json.Value) -> bool,
+    label: str,
+) -> Result<str, str> {
+    let parsed: Result<std.json.Value, str> = parse_root(content, label.clone())
+    let root: std.json.Value = match parsed {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let hooks: std.json.Value = match dene.json.get(root.clone(), "hooks") {
+        .Some(v) => v,
+        .None => dene.json.object_new(),
+    }
+    if !dene.json.is_object(hooks.clone()) {
+        return .Err("${label} hooks is not an object")
+    }
+    let arr: std.json.Value = match dene.json.get(hooks.clone(), event.clone()) {
+        .Some(v) => v,
+        .None => dene.json.list_new(),
+    }
+    if !dene.json.is_array(arr.clone()) {
+        return .Err("${label} hooks.${event} is not an array")
+    }
+    let kept: Vec<std.json.Value> = []
+    for i in 0..dene.json.list_len(arr.clone()) {
+        match dene.json.list_get(arr, i) {
+            .Some(item) => if !matches(item.clone()) { kept.push(item.clone()) },
+            .None => (),
+        }
+    }
+    kept.push(entry.clone())
+    let new_arr: std.json.Value = dene.json.list_from(kept)
+    let new_hooks: std.json.Value = dene.json.set(hooks, event.clone(), new_arr)
+    let new_root: std.json.Value = dene.json.set(root, "hooks", new_hooks)
+    let text: str = dene.json.pretty(new_root)
+    text.push("\n")
+    .Ok(text)
+}
+
+pub fn remove_group_entry(
+    content: str,
+    event: str,
+    matches: (std.json.Value) -> bool,
+    label: str,
+) -> Result<str, str> {
+    let parsed: Result<std.json.Value, str> = parse_root(content.clone(), label.clone())
+    let root: std.json.Value = match parsed {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if !group_has(root.clone(), event.clone(), { x => matches(x.clone()) }) {
+        return .Ok(content.clone())
+    }
+    let hooks_opt: Option<std.json.Value> = dene.json.get(root.clone(), "hooks")
+    let hooks: std.json.Value = match hooks_opt {
+        .Some(v) => v,
+        .None => dene.json.object_new(),
+    }
+    let pre: std.json.Value = match dene.json.get(hooks.clone(), event.clone()) {
+        .Some(v) => v,
+        .None => dene.json.list_new(),
+    }
+    let kept: Vec<std.json.Value> = []
+    if dene.json.is_array(pre.clone()) {
+        for i in 0..dene.json.list_len(pre.clone()) {
+            match dene.json.list_get(pre, i) {
+                .Some(item) => if !matches(item.clone()) { kept.push(item.clone()) },
+                .None => (),
+            }
+        }
+    }
+    let pre_empty: bool = kept.len() == 0u64
+    let new_hooks: std.json.Value = if pre_empty {
+        dene.json.remove(hooks, event.clone())
+    } else {
+        dene.json.set(hooks, event.clone(), dene.json.list_from(kept))
+    }
+    let hooks_empty: bool = dene.json.object_len(new_hooks.clone()) == 0u64
+    let new_root: std.json.Value = if hooks_empty {
+        dene.json.remove(root, "hooks")
+    } else {
+        dene.json.set(root, "hooks", new_hooks)
+    }
+    let text: str = dene.json.pretty(new_root)
+    text.push("\n")
+    .Ok(text)
+}
+
+fn shell_safe_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '_' || b == '-' || b == '.' || b == '/' || b == ':' || b == '@' || b == '%' || b == '+' || b == '='
+}
+
+pub fn shell_word(s: str) -> str {
+    if s.len() > 0u64 {
+        let safe: bool = true
+        for i in 0..s.len() {
+            if !shell_safe_byte(s.byte(i)) { safe = false; break }
+        }
+        if safe { return s.clone() }
+    }
+    std.os.shell_quote(s)
+}
+pub fn read_text_opt(path: str) -> Option<str> needs { dene.Host } {
+    let got: Result<str, dene.error.Error> = try {
+        .Ok(dene.fs.read_text(path)?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+pub fn current_exe() -> str needs { dene.Host } {
+    let got: Result<str, std.sys.IoError> = try {
+        .Ok(std.sys.Process.self_path()?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+}

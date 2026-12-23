@@ -1,0 +1,575 @@
+/// Agent command hooks: `dene hook <agent>` decides mutation wrapping and
+/// rewrites shell commands to run inside `dene run --apply` snapshots.
+namespace dene.agent.hook
+
+const WRAP_VERBS: [str; 43] = [
+    "cargo", "npm", "pnpm", "yarn", "bun", "deno", "go", "pytest", "python", "python3",
+    "node", "make", "gcc", "cc", "clang", "rustc", "gradle", "mvn", "rm", "mv", "cp",
+    "mkdir", "touch", "tee", "patch", "prettier", "eslint", "ruff", "black", "isort",
+    "clang-format", "npx", "uv", "poetry", "pip", "pip3", "cmake", "ninja", "gradlew",
+    "xcodebuild", "dotnet", "swift", "bazel",
+]
+
+const FIND_WRITE_FLAGS: [str; 8] = [
+    "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls",
+]
+
+fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        while i < s.len() && is_ws(s.byte(i)) { i += 1u64 }
+        if i >= s.len() { break }
+        let start: u64 = i
+        while i < s.len() && !is_ws(s.byte(i)) { i += 1u64 }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+fn verb_base(token: str) -> str {
+    let base: str = token.clone()
+    for i in 0..token.len() {
+        if token.byte(i) == '/' {
+            base = token[i + 1u64..].clone()
+        }
+    }
+    std.text.trim_matches(base, "'\"")
+}
+
+fn verb_index(tokens: Vec<str>) -> Option<u64> {
+    let skip_next: bool = false
+    let in_stdbuf: bool = false
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let token: str = tokens[i].clone()
+        if skip_next {
+            skip_next = false
+            i += 1u64
+            continue
+        }
+        if token.contains("=") && !token.starts_with("-") {
+            i += 1u64
+            continue
+        }
+        if token == "env" || token == "time" || token == "nohup" || token == "command" {
+            i += 1u64
+            continue
+        }
+        if token == "timeout" {
+            skip_next = true
+            i += 1u64
+            continue
+        }
+        if token == "stdbuf" {
+            in_stdbuf = true
+            i += 1u64
+            continue
+        }
+        if in_stdbuf && token.starts_with("-") {
+            i += 1u64
+            continue
+        }
+        return .Some(i)
+    }
+    .None
+}
+
+fn segments(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '&' || b == ';' || b == '|' {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+fn segment_verbs(command: str) -> Vec<str> {
+    let verbs: Vec<str> = []
+    for part in segments(command) {
+        let tokens: Vec<str> = split_ws(part)
+        match verb_index(tokens.clone()) {
+            .Some(idx) => verbs.push(verb_base(tokens[idx])),
+            .None => (),
+        }
+    }
+    verbs
+}
+
+fn substitution_verbs(command: str) -> Vec<str> {
+    let verbs: Vec<str> = []
+    let idx: u64 = 0u64
+    while idx < command.len() {
+        let from: str = command[idx..].clone()
+        let p1: Option<u64> = std.text.find_sub_in(from, 0u64, from.len(), "$(")
+        let p2: Option<u64> = std.text.find_sub_in(from, 0u64, from.len(), "`")
+        let pos: u64 = match (p1, p2) {
+            (.Some(a), .Some(b)) => if a < b { a } else { b },
+            (.Some(a), .None) => a,
+            (.None, .Some(b)) => b,
+            (.None, .None) => break,
+        }
+        let offset: u64 = if from[pos..].starts_with("$(") { 2u64 } else { 1u64 }
+        let start: u64 = idx + pos + offset
+        let tokens: Vec<str> = []
+        for raw in split_ws(command[start..].clone()) {
+            let k: u64 = 0u64
+            while k < raw.len() && (raw.byte(k) == '(' || raw.byte(k) == '$') { k += 1u64 }
+            tokens.push(raw[k..].clone())
+        }
+        match verb_index(tokens.clone()) {
+            .Some(vidx) => {
+                let base: str = verb_base(tokens[vidx].clone())
+                let verb: str = ""
+                for j in 0..base.len() {
+                    let b: u8 = base.byte(j)
+                    if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+                        || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '[') { break }
+                    verb.push_byte(b)
+                }
+                if verb.len() > 0u64 {
+                    verbs.push(verb)
+                }
+            },
+            .None => (),
+        }
+        idx = start
+    }
+    verbs
+}
+
+fn verbs_contain(verbs: Vec<str>, name: str) -> bool {
+    for v in verbs {
+        if v == name { return true }
+    }
+    false
+}
+
+fn find_writes(verbs: Vec<str>, tokens: Vec<str>) -> bool {
+    if !verbs_contain(verbs, "find") { return false }
+    for t in tokens {
+        for f in FIND_WRITE_FLAGS {
+            if t.starts_with(f.clone()) { return true }
+        }
+    }
+    false
+}
+
+fn curl_writes(verbs: Vec<str>, tokens: Vec<str>) -> bool {
+    if !verbs_contain(verbs, "curl") { return false }
+    for t in tokens {
+        if t.starts_with("-") && t.len() >= 2u64 && t.byte(1) != '-' {
+            let rest: str = t[1..].clone()
+            for i in 0..rest.len() {
+                let b: u8 = rest.byte(i)
+                if b == 'o' || b == 'O' || b == 'J' || b == 'T' || b == 'D' || b == 'K' {
+                    return true
+                }
+            }
+        } else if t.starts_with("--output") || t.starts_with("--remote-name")
+            || t.starts_with("--remote-header-name") || t.starts_with("--upload-file")
+            || t.starts_with("--dump-header") || t.starts_with("--trace")
+            || t.starts_with("--trace-ascii") || t.starts_with("--trace-config")
+            || t.starts_with("--config") {
+            return true
+        }
+    }
+    false
+}
+
+fn segment_has_inplace(command: str) -> bool {
+    for seg in segments(command) {
+        let tokens: Vec<str> = split_ws(seg)
+        let verb_opt: Option<str> = match verb_index(tokens.clone()) {
+            .Some(idx) => .Some(verb_base(tokens[idx])),
+            .None => .None,
+        };
+        match verb_opt {
+            .Some(v) => {
+                if v == "sed" {
+                    for t in tokens.clone() {
+                        if t.starts_with("-i") || t == "--in-place" { return true }
+                    }
+                } else if v == "perl" {
+                    for t in tokens.clone() {
+                        if t.starts_with("-pi") { return true }
+                    }
+                } else if v == "gofmt" {
+                    for t in tokens.clone() {
+                        if t == "-w" { return true }
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+pub fn has_file_redirect(command: str) -> bool {
+    let bytes: [u8] = command
+    let quote: i32 = -1i32
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let c: u8 = bytes[i]
+        if quote >= 0i32 {
+            let q: u8 = quote.to_u8()
+            if c == '\\' && q == '"' {
+                i += 2u64
+                continue
+            }
+            if c == q { quote = -1i32 }
+        } else {
+            if c == '\'' || c == '"' {
+                quote = c.to_i32()
+            } else if c == '\\' {
+                i += 2u64
+                continue
+            } else if c == '>' {
+                if i + 1u64 < bytes.len() {
+                    let next: u8 = bytes[i + 1u64]
+                    if next == '&' || next == '(' {
+                        i += 2u64
+                        continue
+                    }
+                }
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn is_wrap_verb(v: str) -> bool {
+    for w in WRAP_VERBS {
+        if v == w { return true }
+    }
+    false
+}
+
+pub fn should_wrap(command: str) -> bool {
+    if command.contains("DENE_NO_HOOK=1") { return false }
+    let verbs: Vec<str> = []
+    for v in segment_verbs(command.clone()) { verbs.push(v.clone()) }
+    for v in substitution_verbs(command.clone()) { verbs.push(v.clone()) }
+    for v in verbs.clone() {
+        if v == "git" { return false }
+    }
+    if command.contains("<(") || command.contains(">(") { return false }
+    if has_file_redirect(command.clone()) { return true }
+    if segment_has_inplace(command.clone()) { return true }
+    for v in verbs.clone() {
+        if is_wrap_verb(v) { return true }
+    }
+    let tokens: Vec<str> = split_ws(command)
+    find_writes(verbs.clone(), tokens.clone()) || curl_writes(verbs, tokens)
+}
+
+pub fn rewritten_command(command: str, dene_path: str) -> Option<str> {
+    if !should_wrap(command.clone()) { return .None }
+    .Some("DENE_QUIET=1 ${dene.agent.files.shell_word(dene_path)} run --apply -- sh -c ${std.os.shell_quote(command)}")
+}
+
+pub fn command_of(tool_input: std.json.Value) -> Option<str> {
+    dene.json.get_str(tool_input, "command")
+}
+
+pub fn hook_transform(input: std.json.Value, dene_path: str, permission_decision: str) -> Option<std.json.Value> {
+    match dene.json.get_str(input.clone(), "tool_name") {
+        .Some(n) => if n != "Bash" { return .None },
+        .None => return .None,
+    }
+    let tool_input: std.json.Value = match dene.json.get(input, "tool_input") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let command: str = match command_of(tool_input.clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !should_wrap(command.clone()) { return .None }
+    let rewritten: str = match rewritten_command(command, dene_path) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let updated: std.json.Value = dene.json.set(tool_input, "command", .Str { value: rewritten })
+    let specific: std.json.Value = dene.json.object_new()
+    specific = dene.json.set(specific, "hookEventName", .Str { value: "PreToolUse" })
+    specific = dene.json.set(specific, "permissionDecision", .Str { value: permission_decision.clone() })
+    specific = dene.json.set(specific, "permissionDecisionReason", .Str { value: "dene: running in a CoW snapshot; failures roll back" })
+    specific = dene.json.set(specific, "updatedInput", updated)
+    let out: std.json.Value = dene.json.object_new()
+    out = dene.json.set(out, "hookSpecificOutput", specific)
+    .Some(out)
+}
+
+pub fn parse_maybe_json(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        .Str { value: s } => {
+            let parsed: Result<std.json.Value, dene.error.Error> = try {
+                .Ok(dene.json.parse(s.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match parsed {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        },
+        other => .Some(other.clone()),
+    }
+}
+
+pub fn copilot_transform(input: std.json.Value, dene_path: str) -> Option<std.json.Value> {
+    match dene.json.get_str(input.clone(), "tool_name") {
+        .Some(tool_name) => {
+            if tool_name != "Bash" { return .None }
+            let tool_input_val: std.json.Value = match dene.json.get(input, "tool_input") {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let tool_input: std.json.Value = match parse_maybe_json(tool_input_val) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let command: str = match command_of(tool_input.clone()) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let rewritten: str = match rewritten_command(command, dene_path) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let updated: std.json.Value = dene.json.set(tool_input, "command", .Str { value: rewritten })
+            let specific: std.json.Value = dene.json.object_new()
+            specific = dene.json.set(specific, "hookEventName", .Str { value: "PreToolUse" })
+            specific = dene.json.set(specific, "permissionDecision", .Str { value: "ask" })
+            specific = dene.json.set(specific, "permissionDecisionReason", .Str { value: "dene: running in a CoW snapshot; failures roll back" })
+            specific = dene.json.set(specific, "updatedInput", updated)
+            let out: std.json.Value = dene.json.object_new()
+            out = dene.json.set(out, "hookSpecificOutput", specific)
+            return .Some(out)
+        },
+        .None => (),
+    }
+    let tool_name: str = match dene.json.get_str(input.clone(), "toolName") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if tool_name != "bash" && tool_name != "run_in_terminal" { return .None }
+    let tool_args_val: std.json.Value = match dene.json.get(input, "toolArgs") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let tool_args: std.json.Value = match parse_maybe_json(tool_args_val) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let command: str = match command_of(tool_args.clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let rewritten: str = match rewritten_command(command, dene_path) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let updated: std.json.Value = dene.json.set(tool_args, "command", .Str { value: rewritten })
+    let out: std.json.Value = dene.json.object_new()
+    out = dene.json.set(out, "modifiedArgs", updated)
+    .Some(out)
+}
+
+pub fn cursor_transform(input: std.json.Value, dene_path: str) -> Option<std.json.Value> {
+    match dene.json.get_str(input.clone(), "tool_name") {
+        .Some(n) => if n != "Shell" { return .None },
+        .None => return .None,
+    }
+    let tool_input: std.json.Value = match dene.json.get(input, "tool_input") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let command: str = match command_of(tool_input.clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let rewritten: str = match rewritten_command(command, dene_path) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let updated: std.json.Value = dene.json.set(tool_input, "command", .Str { value: rewritten })
+    let out: std.json.Value = dene.json.object_new()
+    out = dene.json.set(out, "permission", .Str { value: "allow" })
+    out = dene.json.set(out, "updated_input", updated)
+    .Some(out)
+}
+
+pub fn hook_workspace(value: std.json.Value) -> str needs { dene.Host } {
+    match dene.json.get_str(value, "cwd") {
+        .Some(v) => if v.len() > 0u64 { v } else { dene.runner.current_workspace() },
+        .None => dene.runner.current_workspace(),
+    }
+}
+
+pub fn sanitize_id(s: str, max: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    while i < s.len() && count < max {
+        let b: u8 = s.byte(i)
+        if b < 0x80u8 {
+            let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+                || (b >= '0' && b <= '9') || b == '-' || b == '_'
+            if ok { out.push_byte(b) } else { out.push_byte('-') }
+            i += 1u64
+        } else {
+            out.push_byte('-')
+            i += 1u64
+            while i < s.len() && (s.byte(i) & 0xc0u8) == 0x80u8 { i += 1u64 }
+        }
+        count += 1u64
+    }
+    out
+}
+
+pub fn session_label(session_id: str) -> str {
+    let cleaned: str = sanitize_id(session_id, 48u64)
+    if cleaned.len() == 0u64 { "session" } else { "session-${cleaned}" }
+}
+
+pub fn turn_prefix(session_id: str) -> str {
+    "turn-${sanitize_id(session_id, 32u64)}-"
+}
+
+pub fn turn_label(session_id: str) -> str needs { dene.Host } {
+    "${turn_prefix(session_id.clone())}${dene.checkpoint.now_nanos()}"
+}
+
+fn read_stdin_capped() -> Option<str> needs { dene.Host } {
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Stdio.read_in_max(mut chunk, 4096u64)?)
+        } catch {
+            e => .Err(e),
+        }
+        let n: u64 = match got {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        if n == 0u64 { break }
+        let bytes: [u8] = chunk.view_of()
+        for i in 0..bytes.len() {
+            data.push_byte(bytes[i])
+        }
+        if data.len() > 1_048_576u64 {
+            return .None
+        }
+    }
+    let bytes: [u8] = data.view_of()
+    try {
+        .Some(std.bytes.to_str(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn run(args: dene.cli.HookArgs) -> i32 needs { dene.Host } {
+    let exe: str = dene.agent.files.current_exe()
+    if args.agent == "opencode" {
+        let command: str = ""
+        for i in 0..args.command.len() {
+            if i > 0u64 { command.push(" ") }
+            command.push(args.command[i].clone())
+        }
+        let answer: std.json.Value = dene.json.object_new()
+        if !dene.fs.env_is_one("DENE_NO_HOOK") {
+            match rewritten_command(command, exe) {
+                .Some(c) => {
+                    answer = dene.json.set(answer, "command", .Str { value: c })
+                },
+                .None => (),
+            }
+        }
+        dene.ui.print_line(dene.json.encode(answer))
+        return 0i32
+    }
+    if !(args.agent == "claude" || args.agent == "codex" || args.agent == "copilot" || args.agent == "cursor") {
+        return 2i32
+    }
+    if dene.fs.env_is_one("DENE_NO_HOOK") {
+        return 0i32
+    }
+    let input_text: str = match read_stdin_capped() {
+        .Some(v) => v,
+        .None => return 0i32,
+    }
+    let parsed: Result<std.json.Value, dene.error.Error> = try {
+        .Ok(dene.json.parse(input_text)?)
+    } catch {
+        e => .Err(e),
+    }
+    let value: std.json.Value = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return 0i32,
+    }
+    let event_name: str = match dene.json.get_str(value.clone(), "hook_event_name") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let is_ckpt_agent: bool = args.agent == "claude" || args.agent == "codex"
+    if is_ckpt_agent && event_name == "SessionStart" {
+        let session_id: str = match dene.json.get_str(value.clone(), "session_id") {
+            .Some(v) => v,
+            .None => "",
+        }
+        let label: str = session_label(session_id)
+        let workspace: str = hook_workspace(value)
+        let created: Result<dene.checkpoint.Meta, dene.error.Error> = try {
+            .Ok(dene.checkpoint.create_for(workspace, label)?)
+        } catch {
+            e => .Err(e),
+        }
+        let _ = created
+        return 0i32
+    }
+    if is_ckpt_agent && event_name == "UserPromptSubmit" {
+        let session_id: str = match dene.json.get_str(value.clone(), "session_id") {
+            .Some(v) => v,
+            .None => "",
+        }
+        let workspace: str = hook_workspace(value)
+        let _ = dene.checkpoint.create_turn_checkpoint(
+            workspace,
+            turn_label(session_id.clone()),
+            turn_prefix(session_id),
+        )
+        return 0i32
+    }
+    let transformed: Option<std.json.Value> = if args.agent == "copilot" {
+        copilot_transform(value, exe)
+    } else if args.agent == "cursor" {
+        cursor_transform(value, exe)
+    } else if args.agent == "codex" {
+        hook_transform(value, exe, "allow")
+    } else if dene.fs.env_is_one("DENE_HOOK_ALLOW") {
+        hook_transform(value, exe, "allow")
+    } else {
+        hook_transform(value, exe, "ask")
+    }
+    match transformed {
+        .Some(out) => dene.ui.print_line(dene.json.encode(out)),
+        .None => (),
+    }
+    0i32
+}

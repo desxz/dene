@@ -1,0 +1,30 @@
+namespace dene.sha256
+
+pub fn hash_bytes_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn hash_open_file(move fd: std.os.Fd) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close_quiet(move fd)
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        chunk.clear()
+        let got: u64 = std.sys.Fs.read_some(fd, mut chunk)?
+        if got == 0u64 {
+            break
+        }
+        h.update(chunk.view_of())
+    }
+    std.enc.hex_32(h.finish())
+}
+
+pub fn hash_file_hex(path: str) -> Option<str> needs { std.sys.Fs } {
+    let got: Option<str> = try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+        .Some(hash_open_file(move fd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    got
+}

@@ -1,0 +1,85 @@
+fn codex_unwrap_s(r: Result<str, str>) -> str {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false; "".clone() },
+    }
+}
+
+fn codex_jparse(s: str) -> std.json.Value {
+    let parsed: Result<std.json.Value, dene.error.Error> = try {
+        .Ok(dene.json.parse(s)?)
+    } catch {
+        e => .Err(e),
+    }
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => { assert false; .Null },
+    }
+}
+
+test "is_ours_requires_hook_array" {
+    assert !dene.agent.codex.is_ours(codex_jparse("{}"))
+    assert !dene.agent.codex.is_ours(codex_jparse("{\"matcher\": \"Bash\"}"))
+    assert dene.agent.codex.is_ours(codex_jparse("{\"hooks\": [{\"command\": \"/x/dene hook codex\"}]}"))
+}
+
+fn codex_ctx_home(codex_home: Option<str>) -> dene.agent.Ctx {
+    dene.agent.Ctx {
+        cwd: "/work/proj", global: true, home: .Some("/home/u"),
+        xdg: .None, codex_home: codex_home.clone(), copilot_home: .None,
+    }
+}
+
+fn copilot_ctx_home(copilot_home: Option<str>) -> dene.agent.Ctx {
+    dene.agent.Ctx {
+        cwd: "/work/proj", global: true, home: .Some("/home/u"),
+        xdg: .None, codex_home: .None, copilot_home: copilot_home.clone(),
+    }
+}
+
+test "codex_home_resolution" {
+    let home = "/home/u"
+    assert codex_unwrap_s(dene.agent.codex.hooks_path(codex_ctx_home(.Some("/c")))) == "/c/hooks.json"
+    assert codex_unwrap_s(dene.agent.codex.hooks_path(codex_ctx_home(.Some("relative")))) == "/home/u/.codex/hooks.json"
+    assert codex_unwrap_s(dene.agent.codex.hooks_path(codex_ctx_home(.None))) == "/home/u/.codex/hooks.json"
+    let no_home = dene.agent.Ctx {
+        cwd: "/work/proj", global: true, home: .None, xdg: .None, codex_home: .None, copilot_home: .None,
+    }
+    assert dene.agent.codex.hooks_path(no_home).is_err()
+    let proj = dene.agent.Ctx {
+        cwd: "/work/proj", global: false, home: .Some("${home}"), xdg: .None, codex_home: .None, copilot_home: .None,
+    }
+    assert codex_unwrap_s(dene.agent.codex.hooks_path(proj)) == "/work/proj/.codex/hooks.json"
+}
+
+test "copilot_home_resolution" {
+    let home = "/home/u"
+    assert codex_unwrap_s(dene.agent.copilot.hook_path(copilot_ctx_home(.Some("/c")))) == "/c/hooks/dene.json"
+    assert codex_unwrap_s(dene.agent.copilot.hook_path(copilot_ctx_home(.Some("relative")))) == "/home/u/.copilot/hooks/dene.json"
+    assert codex_unwrap_s(dene.agent.copilot.hook_path(copilot_ctx_home(.None))) == "/home/u/.copilot/hooks/dene.json"
+    let no_home = dene.agent.Ctx {
+        cwd: "/work/proj", global: true, home: .None, xdg: .None, codex_home: .None, copilot_home: .None,
+    }
+    assert dene.agent.copilot.hook_path(no_home).is_err()
+    let proj = dene.agent.Ctx {
+        cwd: "/work/proj", global: false, home: .Some("${home}"), xdg: .None, codex_home: .None, copilot_home: .None,
+    }
+    assert codex_unwrap_s(dene.agent.copilot.hook_path(proj)) == "/work/proj/.github/hooks/dene.json"
+}
+
+test "shipped_content_shape" {
+    let content = dene.agent.copilot.shipped_content("dene")
+    let v = codex_jparse(content)
+    assert v.as_u64() is .None
+    assert dene.json.get_u64(v.clone(), "version") == .Some(1u64)
+    let hooks = dene.json.get(v, "hooks") ?? .Null
+    let arr = dene.json.get(hooks, "preToolUse") ?? .Null
+    let entry = dene.json.list_get(arr, 0u64) ?? .Null
+    let cmd = dene.json.get_str(entry.clone(), "command") ?? ""
+    assert cmd.contains("exec dene hook copilot")
+    assert cmd.contains("|| exit 0")
+    assert dene.json.get_str(entry.clone(), "matcher") == .Some("bash|run_in_terminal")
+    assert dene.json.get(entry, "exec").is_none()
+    let abs = dene.agent.copilot.shipped_content("/my dir/dene")
+    assert abs.contains("exec '/my dir/dene' hook copilot")
+}

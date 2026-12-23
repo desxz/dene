@@ -1,0 +1,226 @@
+/// Claude Code integration: PreToolUse + SessionStart/UserPromptSubmit
+/// hook registration in settings.json (exec form, backed up, idempotent).
+namespace dene.agent.claude
+
+fn list_is(v: std.json.Value, want: [str]) -> bool {
+    if !dene.json.is_array(v.clone()) { return false }
+    if dene.json.list_len(v.clone()) != want.len() { return false }
+    for i in 0..want.len() {
+        match dene.json.list_get(v, i) {
+            .Some(item) => match item.as_str() {
+                .Some(s) => if s != want[i] { return false },
+                .None => return false,
+            },
+            .None => return false,
+        }
+    }
+    true
+}
+
+fn entry_matches(entry: std.json.Value) -> bool {
+    let hooks: std.json.Value = match dene.json.get(entry, "hooks") {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if !dene.json.is_array(hooks.clone()) { return false }
+    for i in 0..dene.json.list_len(hooks.clone()) {
+        match dene.json.list_get(hooks, i) {
+            .Some(h) => {
+                match dene.json.get(h.clone(), "args") {
+                    .Some(a) => if list_is(a, ["hook", "claude"]) { return true },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+fn entry_matches_exact(entry: std.json.Value, exe: str) -> bool {
+    let hooks: std.json.Value = match dene.json.get(entry, "hooks") {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if !dene.json.is_array(hooks.clone()) { return false }
+    for i in 0..dene.json.list_len(hooks.clone()) {
+        match dene.json.list_get(hooks, i) {
+            .Some(h) => {
+                let args_ok: bool = match dene.json.get(h.clone(), "args") {
+                    .Some(a) => list_is(a, ["hook", "claude"]),
+                    .None => false,
+                }
+                let cmd_ok: bool = match dene.json.get_str(h.clone(), "command") {
+                    .Some(c) => c == exe,
+                    .None => false,
+                }
+                if args_ok && cmd_ok { return true }
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+pub fn settings_hook_present(root: std.json.Value) -> bool {
+    dene.agent.files.group_has(root.clone(), "PreToolUse", { e => entry_matches(e.clone()) })
+        || dene.agent.files.group_has(root.clone(), "SessionStart", { e => entry_matches(e.clone()) })
+        || dene.agent.files.group_has(root, "UserPromptSubmit", { e => entry_matches(e.clone()) })
+}
+
+fn settings_hook_present_exact(root: std.json.Value, event: str, exe: str) -> bool {
+    let hooks: std.json.Value = match dene.json.get(root.clone(), "hooks") {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let arr: std.json.Value = match dene.json.get(hooks, event) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if !dene.json.is_array(arr.clone()) { return false }
+    for i in 0..dene.json.list_len(arr.clone()) {
+        match dene.json.list_get(arr, i) {
+            .Some(entry) => if entry_matches_exact(entry, exe) { return true },
+            .None => (),
+        }
+    }
+    false
+}
+
+fn hook_entry(command: str) -> std.json.Value {
+    let inner: std.json.Value = dene.json.object_new()
+    inner = dene.json.set(inner, "type", .Str { value: "command" })
+    inner = dene.json.set(inner, "command", .Str { value: command.clone() })
+    inner = dene.json.set(inner, "args", dene.json.list_strings(["hook", "claude"]))
+    let entry: std.json.Value = dene.json.object_new()
+    entry = dene.json.set(entry, "matcher", .Str { value: "Bash" })
+    dene.json.set(entry, "hooks", dene.json.list_from([inner]))
+}
+
+fn no_matcher_entry(command: str) -> std.json.Value {
+    let inner: std.json.Value = dene.json.object_new()
+    inner = dene.json.set(inner, "type", .Str { value: "command" })
+    inner = dene.json.set(inner, "command", .Str { value: command.clone() })
+    inner = dene.json.set(inner, "args", dene.json.list_strings(["hook", "claude"]))
+    let entry: std.json.Value = dene.json.object_new()
+    dene.json.set(entry, "hooks", dene.json.list_from([inner]))
+}
+
+pub fn settings_path(global: bool, cwd: str, home: Option<str>) -> Result<str, str> {
+    if global {
+        let h: str = match home {
+            .Some(v) => v,
+            .None => return .Err("HOME is not set; cannot resolve ~/.claude/settings.json"),
+        }
+        .Ok(dene.paths.join(h, ".claude/settings.json"))
+    } else {
+        .Ok(dene.paths.join(cwd, ".claude/settings.json"))
+    }
+}
+
+pub fn merge_hook_settings(content: str, exe: str, global: bool) -> Result<str, str> {
+    let root: std.json.Value = match dene.agent.files.parse_root(content.clone(), "settings.json") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if settings_hook_present_exact(root.clone(), "PreToolUse", exe.clone())
+        && settings_hook_present_exact(root.clone(), "SessionStart", exe.clone())
+        && settings_hook_present_exact(root, "UserPromptSubmit", exe)
+    {
+        return .Ok(content.clone())
+    }
+    let command: str = if global { exe } else { "dene" }
+    let merged: str = match dene.agent.files.merge_group_entry(
+        content, "PreToolUse", hook_entry(command.clone()),
+        { e => entry_matches(e.clone()) }, "settings.json",
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let merged2: str = match dene.agent.files.merge_group_entry(
+        merged, "SessionStart", no_matcher_entry(command.clone()),
+        { e => entry_matches(e.clone()) }, "settings.json",
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    dene.agent.files.merge_group_entry(
+        merged2, "UserPromptSubmit", no_matcher_entry(command),
+        { e => entry_matches(e.clone()) }, "settings.json",
+    )
+}
+
+pub fn remove_hook_settings(content: str) -> Result<str, str> {
+    let cleaned: str = match dene.agent.files.remove_group_entry(
+        content, "PreToolUse", { e => entry_matches(e.clone()) }, "settings.json",
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let cleaned2: str = match dene.agent.files.remove_group_entry(
+        cleaned, "SessionStart", { e => entry_matches(e.clone()) }, "settings.json",
+    ) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    dene.agent.files.remove_group_entry(
+        cleaned2, "UserPromptSubmit", { e => entry_matches(e.clone()) }, "settings.json",
+    )
+}
+
+pub fn install_hook(spath: str, global: bool) -> i32 needs { dene.Host } {
+    let (existing, _existed): (str, bool) = match dene.agent.files.read_existing(spath.clone()) {
+        .Ok(v) => v,
+        .Err(m) => return dene.runner.report_error("init", false, 1, m),
+    }
+    let exe: str = dene.agent.files.current_exe()
+    let merged_res: Result<str, str> = merge_hook_settings(existing.clone(), exe, global)
+    let merged: str = match merged_res {
+        .Ok(v) => v,
+        .Err(m) => return dene.runner.report_error("init", false, 1, m),
+    }
+    if merged == existing {
+        dene.ui.print_line("dene: Claude hook already registered in ${spath}")
+        return 0i32
+    }
+    match dene.agent.files.write_json_file(spath.clone(), existing, merged) {
+        .Ok(_) => {
+            dene.ui.print_line("${dene.ui.green("✔")} dene: Claude hook registered in ${spath}")
+            0i32
+        },
+        .Err(m) => dene.runner.report_error("init", false, 1, m),
+    }
+}
+
+pub fn remove_hook(spath: str) -> i32 needs { dene.Host } {
+    let read: Result<(str, bool), str> = dene.agent.files.read_existing(spath.clone())
+    let (existing, existed): (str, bool) = match read {
+        .Ok(v) => v,
+        .Err(_) => return 0i32,
+    }
+    if !existed { return 0i32 }
+    let cleaned: str = match remove_hook_settings(existing.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return 0i32,
+    }
+    if cleaned == existing { return 0i32 }
+    match dene.agent.files.write_json_file(spath.clone(), existing, cleaned) {
+        .Ok(_) => {
+            dene.ui.print_line("${dene.ui.green("✔")} dene: Claude hook removed from ${spath}")
+            0i32
+        },
+        .Err(m) => dene.runner.report_error("init", false, 1, m),
+    }
+}
+
+pub fn hook_present_in_file(path: str) -> bool needs { dene.Host } {
+    let content: str = match dene.agent.files.read_text_opt(path) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let root: std.json.Value = match dene.agent.files.parse_root(content, "settings.json") {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    settings_hook_present(root)
+}

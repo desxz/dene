@@ -1,0 +1,178 @@
+namespace dene.state
+
+pub struct StateData {
+    pub counter: u64,
+    pub interrupted: bool,
+    pub cancelled: bool,
+    pub pids: Vec<u32>,
+    pub workspace: Option<str>,
+    pub test_capture_io: bool,
+    pub fallback_warned: bool,
+    pub symlink_warned: bool,
+}
+
+pub shareable service State {
+    fn next_counter() -> u64;
+    fn interrupted() -> bool;
+    fn set_interrupted();
+    fn cancelled() -> bool;
+    fn set_cancelled();
+    fn register_pid(pid: u32);
+    fn unregister_pid(pid: u32);
+    fn active_pids() -> Vec<u32>;
+    fn clear_pids();
+    fn workspace_override() -> Option<str>;
+    fn set_workspace(path: str);
+    fn test_capture_io() -> bool;
+    fn set_test_capture_io(on: bool);
+    fn claim_fallback_warning() -> bool;
+    fn claim_symlink_warning() -> bool;
+    fn reset_for_test(path: str);
+}
+
+pub layer Live: State {
+    let data: std.sync.Shared<std.sync.Mutex<StateData>> =
+        std.sync.Shared.new_mutex<StateData>(StateData {
+            counter: 0u64,
+            interrupted: false,
+            cancelled: false,
+            pids: Vec.new<u32>(),
+            workspace: .None,
+            test_capture_io: false,
+            fallback_warned: false,
+            symlink_warned: false,
+        })
+
+    fn next_counter() -> u64 {
+        let out: u64 = 0u64
+        std.sync.Shared.with_mutex<StateData, ()>(data, |mut d| {
+            out = d.counter
+            d.counter += 1u64
+        })
+        out
+    }
+
+    fn interrupted() -> bool {
+        let out: bool = false
+        std.sync.Shared.with_mutex<StateData, ()>(data, |mut d| {
+            out = d.interrupted
+        })
+        out
+    }
+
+    fn set_interrupted() {
+        std.sync.Shared.with_mutex<StateData, ()>(data, |mut d| {
+            d.interrupted = true
+        })
+    }
+
+    fn cancelled() -> bool {
+        let out: bool = false
+        std.sync.Shared.with_mutex<StateData, ()>(data, |mut d| {
+            out = d.cancelled
+        })
+        out
+    }
+
+    fn set_cancelled() {
+        std.sync.Shared.with_mutex<StateData, ()>(data, |mut d| {
+            d.cancelled = true
+        })
+    }
+
+    fn register_pid(pid: u32) {
+        std.sync.Shared.with_mutex<StateData, ()>(data, |mut d| {
+            d.pids.push(pid)
+        })
+    }
+
+    fn unregister_pid(pid: u32) {
+        std.sync.Shared.with_mutex<StateData, ()>(data, |mut d| {
+            let kept: Vec<u32> = Vec.new<u32>()
+            for p in d.pids.clone() {
+                if p != pid {
+                    kept.push(p)
+                }
+            }
+            d.pids = kept
+        })
+    }
+
+    fn active_pids() -> Vec<u32> {
+        let out: Vec<u32> = Vec.new<u32>()
+        std.sync.Shared.with_mutex<StateData, ()>(data, |mut d| {
+            for p in d.pids.clone() {
+                out.push(p)
+            }
+        })
+        out
+    }
+
+    fn clear_pids() {
+        std.sync.Shared.with_mutex<StateData, ()>(data, |mut d| {
+            d.pids = Vec.new<u32>()
+        })
+    }
+
+    fn workspace_override() -> Option<str> {
+        let out: Option<str> = .None
+        std.sync.Shared.with_mutex<StateData, ()>(data, |mut d| {
+            out = d.workspace.clone()
+        })
+        out
+    }
+
+    fn set_workspace(path: str) {
+        std.sync.Shared.with_mutex<StateData, ()>(data, |mut d| {
+            d.workspace = .Some(path.clone())
+        })
+    }
+
+    fn test_capture_io() -> bool {
+        let out: bool = false
+        std.sync.Shared.with_mutex<StateData, ()>(data, |mut d| {
+            out = d.test_capture_io
+        })
+        out
+    }
+
+    fn set_test_capture_io(on: bool) {
+        std.sync.Shared.with_mutex<StateData, ()>(data, |mut d| {
+            d.test_capture_io = on
+        })
+    }
+
+    fn claim_fallback_warning() -> bool {
+        let out: bool = false
+        std.sync.Shared.with_mutex<StateData, ()>(data, |mut d| {
+            if !d.fallback_warned {
+                d.fallback_warned = true
+                out = true
+            }
+        })
+        out
+    }
+
+    fn claim_symlink_warning() -> bool {
+        let out: bool = false
+        std.sync.Shared.with_mutex<StateData, ()>(data, |mut d| {
+            if !d.symlink_warned {
+                d.symlink_warned = true
+                out = true
+            }
+        })
+        out
+    }
+
+    fn reset_for_test(path: str) {
+        std.sync.Shared.with_mutex<StateData, ()>(data, |mut d| {
+            d.interrupted = false
+            d.cancelled = false
+            d.pids = Vec.new<u32>()
+            d.workspace = .Some(path.clone())
+            d.test_capture_io = true
+            d.fallback_warned = false
+            d.symlink_warned = false
+        })
+    }
+}

@@ -4,8 +4,9 @@
 
 ## Verification
 
-- [ ] `cargo fmt --check` passes
-- [ ] `cargo clippy --all-targets -- -D warnings` passes
-- [ ] `cargo test` passes (new behaviour has tests; coverage gate stays at 100% lines on macOS)
+- [ ] `blood check --all-errors` passes
+- [ ] `blood lint` passes
+- [ ] `BLOOD_NO_VERDICT_CACHE=1 blood test` passes (all tests preserved)
+- [ ] `blood build --release -o .build/dene` succeeds
 - [ ] README updated if CLI behaviour or output changed (examples verified verbatim)
 - [ ] JSON `schema_version` bumped if the envelope changed

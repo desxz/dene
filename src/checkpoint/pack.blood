@@ -1,0 +1,253 @@
+/// Packed small-file blob store: LZ4-compressed or raw records with a 4-byte
+/// header in bounded `.pack` files.
+namespace dene.checkpoint.pack
+
+pub const PACK_MAX_FILE: u64 = 512
+pub const PACK_MIN_SMALL_FILES: u64 = 512
+priv const PACK_TARGET_BYTES: u64 = 524_288
+
+pub fn packs_dir(root: str) -> str {
+    dene.paths.join(dene.paths.join(root, "blobs"), "packs")
+}
+
+pub fn pack_path(root: str, id: u64) -> str {
+    dene.paths.join(packs_dir(root), "${std.text.fmt_hex_u64(id, 16u64)}.pack")
+}
+
+pub fn pack_files(root: str) -> Vec<str> needs { dene.Host } {
+    let out: Vec<str> = []
+    let listed: Result<Vec<std.sys.DirEntry>, dene.error.Error> = try {
+        .Ok(dene.fs.list(packs_dir(root.clone()))?)
+    } catch {
+        e => .Err(e),
+    }
+    match listed {
+        .Err(_) => (),
+        .Ok(entries) => {
+            for entry in entries {
+                let name: str = entry.name.clone()
+                if name.starts_with(".tmp-") {
+                    continue
+                }
+                out.push(dene.paths.join(packs_dir(root), name))
+            }
+        },
+    }
+    out
+}
+
+priv fn new_pack_id() -> u64 needs { dene.Host } {
+    let nanos: u64 = std.sys.Clock.now()
+    let pid: u32 = std.sys.Process.pid()
+    let mixed: u64 = nanos ^ (pid.to_u64() << 40)
+    if mixed == 0u64 { 1u64 } else { mixed }
+}
+
+pub fn encode_record(data: [u8]) -> Vec<u8> fails { dene.error.Error } {
+    let block: Vec<u8> = try {
+        lz4.compress_block(data)?
+    } catch {
+        e => fail dene.error.Error.msg("cannot compress blob: ${std.text.show(e)}"),
+    }
+    let payload: Vec<u8> = Vec.with_capacity<u8>(block.len() + 4u64)
+    let n: u32 = data.len().to_u32()
+    payload.push((n & 0xffu32).to_u8())
+    payload.push(((n >> 8u32) & 0xffu32).to_u8())
+    payload.push(((n >> 16u32) & 0xffu32).to_u8())
+    payload.push(((n >> 24u32) & 0xffu32).to_u8())
+    payload.push_bytes(block.view_of())
+    let use_compressed: bool = payload.len() < data.len()
+    let body: [u8] = if use_compressed { payload.view_of() } else { data }
+    let len: u32 = body.len().to_u32()
+    let flag: u32 = if use_compressed { 1u32 << 31 } else { 0u32 }
+    let word: u32 = flag | len
+    let out: Vec<u8> = Vec.with_capacity<u8>(4u64 + body.len())
+    out.push((word & 0xffu32).to_u8())
+    out.push(((word >> 8u32) & 0xffu32).to_u8())
+    out.push(((word >> 16u32) & 0xffu32).to_u8())
+    out.push(((word >> 24u32) & 0xffu32).to_u8())
+    out.push_bytes(body)
+    out
+}
+
+pub struct PackBuilder {
+    priv root: str,
+    priv pack_id: u64,
+    priv tmp: Option<str>,
+    priv len: u64,
+    priv file_open: bool,
+}
+
+pub fn PackBuilder.new(root: str) -> PackBuilder needs { dene.Host } {
+    PackBuilder {
+        root: root.clone(),
+        pack_id: new_pack_id(),
+        tmp: .None,
+        len: 0u64,
+        file_open: false,
+    }
+}
+
+pub fn PackBuilder.tmp_path(b: PackBuilder) -> Option<str> {
+    b.tmp.clone()
+}
+
+priv fn PackBuilder.open_new(mut b: PackBuilder) -> () needs { dene.Host } fails { dene.error.Error } {
+    let dir: str = packs_dir(b.root.clone())
+    try {
+        dene.fs.make_dir_all(dir.clone())?
+    } catch {
+        e => fail dene.error.Error.msg("cannot create pack dir: ${dene.error.Error.text(e)}"),
+    }
+    b.pack_id = new_pack_id()
+    let pid: u32 = std.sys.Process.pid()
+    let tmp: str = dene.paths.join(dir, ".tmp-${pid}-${b.pack_id}")
+    b.tmp = .Some(tmp)
+    b.len = 0u64
+    b.file_open = false
+    ()
+}
+
+priv fn PackBuilder.finish_current(mut b: PackBuilder) -> () needs { dene.Host } fails { dene.error.Error } {
+    let tmp: str = match b.tmp_path() {
+        .None => return,
+        .Some(v) => v,
+    }
+    b.tmp = .None
+    b.file_open = false
+    b.len = 0u64
+    let dst: str = pack_path(b.root.clone(), b.pack_id)
+    try {
+        dene.fs.rename(tmp.clone(), dst)?
+    } catch {
+        e => {
+            dene.fs.remove_quiet(tmp.clone())
+            fail dene.error.Error.msg("cannot finalize pack: ${dene.error.Error.text(e)}")
+        },
+    }
+}
+
+pub fn PackBuilder.append(mut b: PackBuilder, data: [u8]) -> (u64, u64) needs { dene.Host } fails { dene.error.Error } {
+    let record: Vec<u8> = encode_record(data)?
+    let rec_len: u64 = record.len()
+    let has_tmp: bool = match b.tmp { .Some(_) => true, .None => false }
+    if !has_tmp || (b.len > 0u64 && b.len + rec_len > PACK_TARGET_BYTES) {
+        if has_tmp {
+            finish_current(mut b)?
+        }
+        open_new(mut b)?
+    }
+    let offset: u64 = b.len
+    let pack_id: u64 = b.pack_id
+    let tmp: str = match b.tmp {
+        .Some(v) => v,
+        .None => fail dene.error.Error.msg("cannot create pack: no temp path"),
+    }
+    let was_open: bool = b.file_open
+    let fd_res: Result<std.os.Fd, dene.error.Error> = try {
+        .Ok(dene.fs.open(tmp.clone(), std.sys.OpenHow.Append)?)
+    } catch {
+        e => .Err(e),
+    }
+    let fd: std.os.Fd = match fd_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            dene.fs.remove_quiet(tmp.clone())
+            b.tmp = .None
+            b.file_open = false
+            b.len = 0u64
+            if was_open {
+                fail dene.error.Error.msg("cannot write pack: ${dene.error.Error.text(e)}")
+            } else {
+                fail dene.error.Error.msg("cannot create pack: ${dene.error.Error.text(e)}")
+            }
+        },
+    }
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, record.view_of())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match wrote {
+        .Err(e) => {
+            dene.fs.remove_quiet(tmp.clone())
+            b.tmp = .None
+            b.file_open = false
+            b.len = 0u64
+            fail dene.error.Error.msg("cannot write pack: ${std.text.show(e)}")
+        },
+        .Ok(_) => {
+            b.file_open = true
+            b.len += rec_len
+            (pack_id, offset)
+        },
+    }
+}
+pub fn PackBuilder.finish(mut b: PackBuilder) -> () needs { dene.Host } fails { dene.error.Error } {
+    finish_current(mut b)?
+}
+
+pub fn PackBuilder.abort(mut b: PackBuilder) needs { dene.Host } {
+    match b.tmp {
+        .Some(t) => dene.fs.remove_quiet(t),
+        .None => (),
+    }
+    b.tmp = .None
+    b.file_open = false
+    b.len = 0u64
+}
+
+pub fn read_packed_path(path: str, offset: u64, len: u64) -> Vec<u8> needs { dene.Host } fails { dene.error.Error } {
+    let st: std.sys.Stat = dene.fs.stat(path.clone())?
+    if st.kind is .Symlink || !(st.kind is .File) {
+        fail dene.error.Error.msg("pack is not a regular file")
+    }
+    if offset > st.len || st.len - offset < 4u64 {
+        fail dene.error.Error.msg("pack record header out of bounds")
+    }
+    let fd: std.os.Fd = dene.fs.open(path.clone(), std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let header: Vec<u8> = dene.fs.read_exact_at(fd, offset, 4u64)?
+    let word: u32 = header[0].to_u32() | (header[1].to_u32() << 8u32)
+        | (header[2].to_u32() << 16u32) | (header[3].to_u32() << 24u32)
+    let compressed: bool = (word >> 31u32) == 1u32
+    let payload_len: u64 = (word & 0x7fff_ffffu32).to_u64()
+    let after_header: u64 = offset + 4u64
+    if payload_len > st.len - after_header {
+        fail dene.error.Error.msg("pack record payload out of bounds")
+    }
+    let payload: Vec<u8> = dene.fs.read_exact_at(fd, after_header, payload_len)?
+    let bytes: Vec<u8> = if compressed {
+        if payload.len() < 4u64 {
+            fail dene.error.Error.msg("corrupt packed blob: missing size prefix")
+        }
+        let expect: u32 = payload[0].to_u32() | (payload[1].to_u32() << 8u32)
+            | (payload[2].to_u32() << 16u32) | (payload[3].to_u32() << 24u32)
+        let body: [u8] = payload[4..]
+        let got: Result<Vec<u8>, dene.error.Error> = try {
+            .Ok(lz4.decompress_block(body, expect.to_u64())?)
+        } catch {
+            e => .Err(dene.error.Error.msg("corrupt packed blob: ${std.text.show(e)}")),
+        }
+        let out: Vec<u8> = match got {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        if out.len() != expect.to_u64() {
+            fail dene.error.Error.msg("corrupt packed blob: size mismatch")
+        }
+        out
+    } else {
+        payload
+    }
+    if bytes.len() != len {
+        fail dene.error.Error.msg("packed blob length mismatch")
+    }
+    bytes
+}
+
+pub fn read_packed(root: str, pack: u64, offset: u64, len: u64) -> Vec<u8> needs { dene.Host } fails { dene.error.Error } {
+    read_packed_path(pack_path(root, pack), offset, len)?
+}

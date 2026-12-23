@@ -1,0 +1,6 @@
+/// APFS clonefile(2): instant CoW copy of a file or directory tree.
+namespace dene.backend
+
+pub fn macos_clone_file(src: str, dst: str) -> () needs { dene.Host } fails { dene.error.Error } {
+    dene.sys.clone_file_raw(src, dst)?
+}

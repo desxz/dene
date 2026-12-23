@@ -1,0 +1,341 @@
+/// In-process integration test support: fixture creation, captured stdio,
+/// fixed environment snapshot, and CLI dispatch through the same command
+/// runners as `main`.
+namespace dene.test_support
+
+pub layer TestBase = {
+    std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks,
+    std.os.Libc, dene.state.Live, dene.natives.RawSys, dene.natives.Sig,
+}
+
+pub struct Proj {
+    pub dir: str,
+    pub tmpdir: str,
+}
+
+pub struct Fixture {
+    pub p: Proj,
+    pub vars: Vec<(str, str)>,
+}
+
+pub struct Out {
+    pub code: i32,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+pub fn Out.success(o: Out) -> bool {
+    o.code == 0i32
+}
+
+pub fn combined(out: Out) -> str {
+    let s: str = out.stdout.clone()
+    s.push(out.stderr.clone())
+    s
+}
+
+fn set_or_push(base: Vec<(str, str)>, key: str, value: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let replaced: bool = false
+    for pair in base {
+        let (k, v) = pair
+        if k == key {
+            out.push((k.clone(), value.clone()))
+            replaced = true
+        } else {
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    if !replaced { out.push((key.clone(), value.clone())) }
+    out
+}
+
+fn env_vars_for(p: Proj, extra: [(str, str)]) -> Vec<(str, str)> needs { std.sys.Env } {
+    let real: Vec<(str, str)> = std.sys.Env.vars()
+    let filtered: Vec<(str, str)> = []
+    for pair in real {
+        let (k, v) = pair
+        if k.starts_with("DENE_") || k == "SNAP_NO_OVERLAY" {
+            continue
+        }
+        filtered.push((k.clone(), v.clone()))
+    }
+    let with_tmp: Vec<(str, str)> = set_or_push(filtered, "TMPDIR", p.tmpdir.clone())
+    let out: Vec<(str, str)> = apply_extra(with_tmp, extra)
+    out
+}
+
+fn apply_extra(base: Vec<(str, str)>, extra: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = base.clone()
+    for pair in extra {
+        let (k, v) = pair
+        out = set_or_push(out, k.clone(), v)
+    }
+    out
+}
+
+/// Create the test project directory and return its paths plus the
+/// fixed environment snapshot (ambient DENE_* stripped, TMPDIR overridden).
+pub fn fixture(name: str) -> Fixture needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tmp_root: str = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if v.len() > 0u64 { v } else { "/tmp" },
+        .None => "/tmp",
+    }
+    let pid: u32 = std.sys.Process.pid()
+    let now: u64 = std.sys.Clock.now()
+    let base: str = dene.paths.join(tmp_root, "denetest-${pid}-${name}-${now}")
+    let _: bool = try { std.sys.Fs.remove_tree(base.clone())?; true } catch { std.sys.IoError { .. } => false }
+    let dir: str = dene.paths.join(base.clone(), "proj")
+    let tmpdir: str = dene.paths.join(base, "tmp")
+    let _: bool = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+    let _: bool = try { std.sys.Fs.make_dir_all(tmpdir.clone())?; true } catch { std.sys.IoError { .. } => false }
+    let p: Proj = Proj { dir, tmpdir }
+    let vars: Vec<(str, str)> = env_vars_for(p.clone(), [])
+    Fixture { p, vars }
+}
+
+fn direct_write(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = match dene.paths.parent(path.clone()) {
+        .Some(v) => v,
+        .None => ".",
+    }
+    std.sys.Fs.make_dir_all(parent)?
+    let fd: std.os.Fd = std.sys.Fs.open(path.clone(), std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+}
+
+pub fn write(p: Proj, rel: str, contents: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    direct_write(dene.paths.join(p.dir, rel), std.bytes.of_str(contents))?
+}
+
+pub fn write_bytes(p: Proj, rel: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    direct_write(dene.paths.join(p.dir, rel), bytes)?
+}
+
+pub fn write_path(path: str, contents: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    direct_write(path, std.bytes.of_str(contents))?
+}
+
+pub fn read(p: Proj, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let path: str = dene.paths.join(p.dir, rel)
+    let res: Result<str, ()> = try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .Err(()),
+        std.Malformed { .. } => .Err(()),
+    }
+    match res { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+pub fn read_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res: Result<str, ()> = try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .Err(()),
+        std.Malformed { .. } => .Err(()),
+    }
+    match res { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+pub fn read_bytes(p: Proj, rel: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let path: str = dene.paths.join(p.dir, rel)
+    let res: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match res { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+pub fn exists(p: Proj, rel: str) -> bool needs { std.sys.Fs } {
+    let path: str = dene.paths.join(p.dir, rel)
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn remove(p: Proj, rel: str) needs { std.sys.Fs } {
+    let path: str = dene.paths.join(p.dir, rel)
+    let _: bool = try { std.sys.Fs.remove_tree(path.clone())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn remove_path(path: str) needs { std.sys.Fs } {
+    let _: bool = try { std.sys.Fs.remove_tree(path.clone())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn mkdir(p: Proj, rel: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dene.paths.join(p.dir, rel))?
+}
+
+pub fn mkdir_path(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+}
+
+pub fn list(p: Proj, rel: str) -> Vec<str> needs { std.sys.Fs } {
+    let path: str = dene.paths.join(p.dir, rel)
+    let out: Vec<str> = []
+    let res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.list(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(entries) => {
+            for e in entries { out.push(e.name.clone()) }
+        },
+        .Err(_) => (),
+    }
+    out
+}
+
+pub fn read_link_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res: Result<str, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_link(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match res { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+pub fn symlink(target: str, link: str) needs { std.sys.Fs } {
+    let _: bool = try { std.sys.Fs.symlink(target.clone(), link.clone())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn chmod_path(path: str, mode: u32) needs { dene.natives.RawSys } {
+    let r: Result<(), dene.error.Error> = try {
+        .Ok(dene.sys.chmod(path.clone(), mode)?)
+    } catch {
+        e => .Err(e),
+    }
+    let _ = r
+}
+
+pub fn lock_dir(p: Proj, rel: str) needs { dene.natives.RawSys } {
+    chmod_path(dene.paths.join(p.dir, rel), 0u32)
+}
+
+pub fn unlock_dir(p: Proj, rel: str) needs { dene.natives.RawSys } {
+    chmod_path(dene.paths.join(p.dir, rel), 0o755u32)
+}
+
+pub fn running_as_root() -> bool needs { dene.natives.RawSys } {
+    dene.sys.geteuid() == 0u32
+}
+
+pub fn workspace_entries(tmpdir: str) -> Vec<str> needs { std.sys.Fs } {
+    let root: str = dene.paths.join(tmpdir, "dene_workspaces")
+    let out: Vec<str> = []
+    let res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.list(root.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(entries) => {
+            for e in entries { out.push(e.name.clone()) }
+        },
+        .Err(_) => (),
+    }
+    out
+}
+
+fn dispatch(p: Proj, args: [str], stdin: str) -> Out needs { dene.Host, std.sys.Stdio.CaptureControl } {
+    dene.state.State.reset_for_test(p.dir.clone())
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    if stdin.len() > 0u64 {
+        std.sys.Stdio.Capture.feed_text(stdin)
+    }
+    let parsed: Result<dene.cli.Command, dene.cli.Usage> = try {
+        .Ok(dene.cli.parse(args)?)
+    } catch {
+        e => .Err(e),
+    }
+    let code: i32 = match parsed {
+        .Err(e) => {
+            dene.ui.eprintln_quiet("error: ${e.message}")
+            2i32
+        },
+        .Ok(cmd) => match cmd {
+            .Run(a) => dene.runner.single.run(a),
+            .Hammer(a) => dene.runner.hammer.run(a),
+            .Ci(a) => dene.runner.ci_yaml.run(a),
+            .Init(a) => dene.agent.run(a),
+            .Hook(a) => dene.agent.hook.run(a),
+            .Checkpoint(a) => dene.checkpoint.run(a),
+            .Undo(a) => dene.checkpoint.run_undo(a),
+            .Mcp => dene.mcp.run(),
+            .Help => 0i32,
+            .Version => {
+                dene.ui.print_line("dene 0.1.0")
+                0i32
+            },
+        },
+    }
+    let out_bytes: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+    let err_bytes: Vec<u8> = std.sys.Stdio.Capture.stderr_bytes()
+    Out { code, stdout: std.text.from_utf8_lossy(out_bytes.view_of()), stderr: std.text.from_utf8_lossy(err_bytes.view_of()) }
+}
+
+pub fn dene(p: Proj, args: [str], stdin: str) -> Out needs { dene.Host, std.sys.Stdio.CaptureControl } {
+    dispatch(p, args, stdin)
+}
+
+pub fn dene_env(p: Proj, args: [str], extra: [(str, str)], stdin: str) -> Out needs { dene.Host, std.sys.Stdio.CaptureControl } {
+    let vars: Vec<(str, str)> = apply_extra(dene.vars.Vars.all(), extra)
+    provide { dene.vars.Fixed(move vars) } {
+        dispatch(p, args, stdin)
+    }
+}
+
+pub fn set_interrupted() needs { dene.state.State } {
+    dene.state.State.set_interrupted()
+}
+
+pub fn write_path_bytes(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    direct_write(path, bytes)?
+}
+
+pub fn read_path_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let res: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match res { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+pub fn set_mtime(path: str, ns: i64) needs { std.sys.Fs } {
+    let ft: std.sys.FileTime = .At { value: std.time.Timestamp { ns: ns } }
+    let _: bool = try { std.sys.Fs.set_times(path.clone(), std.sys.FileTime.Omit, ft)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn file_mode(path: str) -> Option<u32> needs { std.sys.Fs } {
+    let res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match res { .Ok(st) => .Some(st.mode.to_u32()), .Err(_) => .None }
+}
+
+pub fn is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match res { .Ok(st) => st.kind is .Symlink, .Err(_) => false }
+}
+
+pub fn is_fifo(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match res { .Ok(st) => (st.mode.to_u32() & 0o170000u32) == 0o010000u32, .Err(_) => false }
+}

@@ -1,0 +1,41 @@
+test "snippet_append_is_idempotent_and_preserves_content" {
+    let empty = dene.agent.instructions.append_snippet("", .Claude)
+    assert empty.starts_with("<!-- dene:agent:claude -->\n")
+    assert empty.ends_with("<!-- /dene:agent:claude -->\n")
+    let with_text = dene.agent.instructions.append_snippet("# Mine\n", .Claude)
+    assert with_text.starts_with("# Mine\n\n")
+    assert dene.agent.instructions.append_snippet(with_text.clone(), .Claude) == with_text
+    let no_newline = dene.agent.instructions.append_snippet("# Mine", .Claude)
+    assert no_newline.starts_with("# Mine\n\n")
+}
+
+test "snippet_removal_roundtrips" {
+    let original = "# Mine\n\nkeep this\n"
+    let installed = dene.agent.instructions.append_snippet(original.clone(), .Claude)
+    assert dene.agent.instructions.remove_snippet(installed, .Claude) == original
+    assert dene.agent.instructions.remove_snippet("no markers here\n", .Claude) == "no markers here\n"
+    let only = dene.agent.instructions.append_snippet("", .Claude)
+    assert dene.agent.instructions.remove_snippet(only, .Claude) == ""
+    let broken = "<!-- dene:agent:claude -->\nforever\n"
+    assert dene.agent.instructions.remove_snippet(broken, .Claude) == broken
+}
+
+test "per_agent_markers_remove_independently_and_legacy_still_works" {
+    let both = dene.agent.instructions.append_snippet(dene.agent.instructions.append_snippet("# Mine\n", .Codex), .OpenCode)
+    assert dene.agent.instructions.contains_snippet(.Codex, both.clone())
+    assert dene.agent.instructions.contains_snippet(.OpenCode, both.clone())
+    assert !dene.agent.instructions.contains_snippet(.Copilot, both.clone())
+    let without_codex = dene.agent.instructions.remove_snippet(both, .Codex)
+    assert !dene.agent.instructions.contains_snippet(.Codex, without_codex.clone())
+    assert dene.agent.instructions.contains_snippet(.OpenCode, without_codex)
+    let legacy = "# Mine\n\n<!-- dene:agent -->\nold\n<!-- /dene:agent -->\n"
+    assert dene.agent.instructions.remove_snippet(legacy.clone(), .Cursor) == "# Mine\n"
+    assert dene.agent.instructions.contains_snippet(.Claude, legacy)
+}
+
+test "effectively_empty_detects_cursor_frontmatter" {
+    assert dene.agent.instructions.is_effectively_empty(.Claude, "")
+    assert dene.agent.instructions.is_effectively_empty(.Claude, "  \n")
+    assert dene.agent.instructions.is_effectively_empty(.Cursor, dene.agent.instructions.CURSOR_FRONTMATTER.clone())
+    assert !dene.agent.instructions.is_effectively_empty(.Cursor, "text")
+}

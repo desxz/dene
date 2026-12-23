@@ -1,0 +1,258 @@
+namespace dene.json
+
+pub fn parse(text: str) -> std.json.Value fails { dene.error.Error } {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        e => fail dene.error.Error.msg("invalid JSON: ${std.json.Bad.format(e)}"),
+    }
+}
+
+pub fn encode(v: std.json.Value) -> str {
+    std.json.Value.encode(v)
+}
+
+pub fn pretty(v: std.json.Value) -> str {
+    let compact: str = std.json.Value.encode(v)
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact,
+    }
+}
+
+pub fn pretty_line(v: std.json.Value) -> str {
+    let out: str = pretty(v)
+    out.push("\n")
+    out
+}
+
+pub fn object_new() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+pub fn list_new() -> std.json.Value {
+    .List { items: std.buf.new<std.json.Value>() }
+}
+
+pub fn object_from(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for pair in pairs {
+        let (k, v) = pair
+        keys.push(k.clone())
+        values.push(v.clone())
+    }
+    .Object { keys, values }
+}
+
+pub fn list_from(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items {
+        b.push(item.clone())
+    }
+    .List { items: b }
+}
+
+pub fn get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = n
+            while i > 0u64 {
+                i -= 1u64
+                if keys.get(i) == key {
+                    return .Some(values.get(i).clone())
+                }
+            }
+            .None
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => .None,
+    }
+}
+
+pub fn get_view(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    std.json.Value.get_view(v, key)
+}
+
+pub fn get_str(v: std.json.Value, key: str) -> Option<str> {
+    match get(v, key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match get(v, key) {
+        .Some(x) => x.as_bool(),
+        .None => .None,
+    }
+}
+
+pub fn get_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match get(v, key) {
+        .Some(x) => x.as_u64(),
+        .None => .None,
+    }
+}
+
+pub fn has(v: std.json.Value, key: str) -> bool {
+    match get(v, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let nk: buf<str> = std.buf.new<str>()
+            let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let placed: bool = false
+            for i in 0..n {
+                let k: str = keys.get(i)
+                if k == key {
+                    nk.push(key.clone())
+                    nv.push(value.clone())
+                    placed = true
+                } else {
+                    nk.push(k.clone())
+                    nv.push(values.get(i).clone())
+                }
+            }
+            if !placed {
+                nk.push(key.clone())
+                nv.push(value.clone())
+            }
+            .Object { keys: nk, values: nv }
+        },
+        _ => {
+            let keys: buf<str> = std.buf.new<str>()
+            let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            keys.push(key.clone())
+            values.push(value.clone())
+            .Object { keys, values }
+        },
+    }
+}
+
+pub fn remove(v: std.json.Value, key: str) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let nk: buf<str> = std.buf.new<str>()
+            let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..n {
+                let k: str = keys.get(i)
+                if k != key {
+                    nk.push(k.clone())
+                    nv.push(values.get(i).clone())
+                }
+            }
+            .Object { keys: nk, values: nv }
+        },
+        _ => v,
+    }
+}
+
+pub fn object_len(v: std.json.Value) -> u64 {
+    match v {
+        .Object { keys, values } => std.num.min<u64>(keys.len(), values.len()),
+        _ => 0u64,
+    }
+}
+
+pub fn list_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        _ => 0u64,
+    }
+}
+
+pub fn list_get(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    match v {
+        .List { items } => {
+            if i < items.len() {
+                .Some(items.get(i).clone())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn list_filter(v: std.json.Value, keep: (std.json.Value) -> bool) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                let item: std.json.Value = items.get(i).clone()
+                if keep(item.clone()) {
+                    out.push(item)
+                }
+            }
+            .List { items: out }
+        },
+        _ => v,
+    }
+}
+
+pub fn list_append(v: std.json.Value, item: std.json.Value) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(items.get(i).clone())
+            }
+        },
+        _ => (),
+    }
+    out.push(item.clone())
+    .List { items: out }
+}
+
+pub fn is_object(v: std.json.Value) -> bool {
+    match v {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn is_array(v: std.json.Value) -> bool {
+    match v {
+        .List { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn list_strings(items: Vec<str>) -> std.json.Value {
+    let vals: Vec<std.json.Value> = []
+    for s in items {
+        vals.push(.Str { value: s.clone() })
+    }
+    list_from(vals)
+}
+
+pub fn object_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Object { keys, values: _ } => {
+            for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+        },
+        _ => (),
+    }
+    out
+}
+
+pub fn object_values(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .Object { keys: _, values } => {
+            for i in 0..values.len() { out.push(values.get(i).clone()) }
+        },
+        _ => (),
+    }
+    out
+}

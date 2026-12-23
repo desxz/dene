@@ -1,0 +1,215 @@
+/// OpenCode integration: managed TypeScript plugin that delegates to
+/// `dene hook opencode`, with version detection and fail-safe uninstall.
+namespace dene.agent.opencode
+
+const PLUGIN_TS: str = "// dene opencode plugin (managed by `dene init --opencode`)\nimport { execFile } from \"node:child_process\";\nimport { existsSync, statSync } from \"node:fs\";\nimport { homedir } from \"node:os\";\nimport { basename, delimiter, dirname, isAbsolute, join } from \"node:path\";\n\ntype Answer = { command?: string };\n\nlet cachedDenePath: string | null = null;\nlet probedBin: { bin: string; capable: boolean } | null = null;\n\nfunction probeDirs(dirs: string[]): string | null {\n  for (const dir of dirs) {\n    const fullPath = join(dir, \"dene\");\n    try {\n      if (existsSync(fullPath) && !statSync(fullPath).isDirectory()) return fullPath;\n    } catch {\n      continue;\n    }\n  }\n  return null;\n}\n\nfunction candidateDirs(): string[] {\n  const home = homedir();\n  return [\n    join(home, \".cargo\", \"bin\"),\n    join(home, \".local\", \"bin\"),\n    \"/opt/homebrew/bin\",\n    \"/usr/local/bin\",\n    \"/usr/bin\",\n  ];\n}\n\n/**\n * Resolves the dene binary: PATH first (it is the `dene` every\n * rewritten command will run), then $$DENE_BIN when it is an absolute\n * path to a file named dene, then the standard install directories.\n * A directory named `dene` is skipped rather than returned.\n */\nexport function resolveDenePath(): string | null {\n  if (cachedDenePath && existsSync(cachedDenePath)) return cachedDenePath;\n  const fromPath = probeDirs((process.env.PATH ?? \"\").split(delimiter).filter(Boolean));\n  if (fromPath) return (cachedDenePath = fromPath);\n  const deneBinEnv = process.env.DENE_BIN;\n  if (deneBinEnv && isAbsolute(deneBinEnv) && basename(deneBinEnv) === \"dene\") {\n    try {\n      if (existsSync(deneBinEnv) && !statSync(deneBinEnv).isDirectory()) {\n        return (cachedDenePath = deneBinEnv);\n      }\n    } catch {\n      // fall through to the candidate directories\n    }\n  }\n  return (cachedDenePath = probeDirs(candidateDirs()));\n}\n\n/**\n * Probes for the `dene hook opencode` subcommand specifically:\n * `hook opencode --help` exits 0 with it and 2 without (clap usage\n * error), which separates capable binaries from older ones that a\n * version banner cannot distinguish. Cached per binary.\n */\nexport function probeDeneHook(deneBin: string): Promise<boolean> {\n  if (probedBin?.bin === deneBin) return Promise.resolve(probedBin.capable);\n  return new Promise((resolve) => {\n    execFile(\n      deneBin,\n      [\"hook\", \"opencode\", \"--help\"],\n      { encoding: \"utf8\", timeout: 3000, windowsHide: true },\n      (error) => {\n        probedBin = { bin: deneBin, capable: !error };\n        resolve(!error);\n      }\n    );\n  });\n}\n\n/**\n * Invokes `dene hook opencode <command>` and returns\n * the rewritten command, or null to pass the original through.\n * Any failure (non-zero exit, timeout, non-JSON stdout) resolves to\n * null: a broken dene never blocks the tool call.\n */\nexport function runHookOpencode(\n  deneBin: string,\n  command: string,\n  timeoutMs = 3000\n): Promise<string | null> {\n  const argv = [\"hook\", \"opencode\", command];\n  return new Promise((resolve) => {\n    execFile(deneBin, argv, { encoding: \"utf8\", timeout: timeoutMs, windowsHide: true }, (error, stdout) => {\n      if (error) return resolve(null);\n      let answer: Answer;\n      try {\n        answer = JSON.parse(String(stdout ?? \"\").trim() || \"{}\");\n      } catch {\n        return resolve(null);\n      }\n      const rewritten = typeof answer?.command === \"string\" ? answer.command.trim() : \"\";\n      resolve(rewritten && rewritten !== command ? rewritten : null);\n    });\n  });\n}\n\nexport async function tryRewriteCommand(\n  toolName: string,\n  command: unknown\n): Promise<string | null> {\n  const tool = String(toolName ?? \"\").toLowerCase();\n  if ((tool !== \"bash\" && tool !== \"shell\") || typeof command !== \"string\" || !command.trim()) {\n    return null;\n  }\n  // Session-wide off switch (the per-command DENE_NO_HOOK=1 prefix is\n  // handled inside dene itself, like rtk's RTK_DISABLED dual semantics).\n  if (process.env.DENE_NO_HOOK === \"1\") return null;\n  const deneBin = resolveDenePath();\n  if (!deneBin) return null;\n  if (!(await probeDeneHook(deneBin))) return null;\n  try {\n    return await runHookOpencode(deneBin, command);\n  } catch {\n    return null;\n  }\n}\n\nasync function handleToolHook(tool: unknown, container: any) {\n  if (!container || typeof container !== \"object\") return;\n  const rewritten = await tryRewriteCommand(String(tool ?? \"\"), container.command);\n  if (rewritten) container.command = rewritten;\n}\n\n/**\n * Appends dene's directory to the spawned shell's PATH if absent, so\n * the bare `dene` in rewritten commands resolves to the same binary\n * that judged them. Appending (not prepending) keeps existing PATH\n * resolution unchanged.\n */\nexport function appendDeneDirToPath(env: Record<string, any>, deneDir: string): void {\n  const currentPath = env.PATH ?? process.env.PATH ?? \"\";\n  if (currentPath) {\n    if (!currentPath.split(delimiter).includes(deneDir)) {\n      env.PATH = `$${currentPath}$${delimiter}$${deneDir}`;\n    }\n  } else {\n    env.PATH = deneDir;\n  }\n}\n\nasync function ensureDeneUsable(): Promise<string | null> {\n  const deneBin = resolveDenePath();\n  if (!deneBin) {\n    console.warn(\"[dene] dene binary not found (checked PATH, DENE_BIN and the standard install directories) — plugin disabled\");\n    return null;\n  }\n  if (!(await probeDeneHook(deneBin))) {\n    console.warn(`[dene] $${deneBin} has no \\`dene hook opencode\\` subcommand — plugin disabled`);\n    return null;\n  }\n  return deneBin;\n}\n\n/**\n * dene OpenCode plugin. OpenCode 2.x loads the object form via\n * `setup(ctx)`; OpenCode 1.x (>= 1.18.29) calls `server()`. Both\n * entrypoints register the same in-place command rewrite.\n */\nconst DeneOpenCodePlugin = {\n  id: \"dene\",\n\n  async setup(ctx: any) {\n    const deneBin = await ensureDeneUsable();\n    if (!deneBin) return;\n    const deneDir = dirname(deneBin);\n    await ctx?.shell?.hook?.(\"create.before\", (e: any) => {\n      if (!e) return;\n      if (!e.env) e.env = {};\n      appendDeneDirToPath(e.env, deneDir);\n    });\n    await ctx?.tool?.hook?.(\"execute.before\", (e: any) =>\n      handleToolHook(e?.tool, e?.input)\n    );\n  },\n\n  async server() {\n    const deneBin = await ensureDeneUsable();\n    if (!deneBin) return {};\n    const deneDir = dirname(deneBin);\n    return {\n      \"shell.env\": (input: any, output: any) => {\n        if (!output) return;\n        if (!output.env) output.env = {};\n        appendDeneDirToPath(output.env, deneDir);\n      },\n      \"tool.execute.before\": (input: any, output: any) =>\n        handleToolHook(input?.tool, output?.args),\n    };\n  },\n};\n\nexport default DeneOpenCodePlugin;\nexport { DeneOpenCodePlugin };\n"
+
+pub fn config_dir(home: Option<str>, xdg: Option<str>) -> Option<str> {
+    match xdg {
+        .Some(x) => {
+            if x.len() > 0u64 && dene.paths.is_absolute(x.clone()) {
+                return .Some(dene.paths.join(x, "opencode"))
+            }
+        },
+        .None => (),
+    }
+    match home {
+        .Some(h) => .Some(dene.paths.join(h, ".config/opencode")),
+        .None => .None,
+    }
+}
+
+pub fn plugin_path(global: bool, cwd: str, home: Option<str>, xdg: Option<str>) -> Result<str, str> {
+    if global {
+        let base: str = match config_dir(home, xdg) {
+            .Some(v) => v,
+            .None => return .Err("HOME is not set and XDG_CONFIG_HOME is not set; cannot resolve the OpenCode config directory"),
+        }
+        .Ok(dene.paths.join(base, "plugins/dene.ts"))
+    } else {
+        .Ok(dene.paths.join(cwd, ".opencode/plugins/dene.ts"))
+    }
+}
+
+fn parse_u32_part(s: str) -> Option<u32> {
+    if s.len() == 0u64 { return .None }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let got: Result<u64, u64> = try {
+        .Ok(std.num.parse_u64(s)?)
+    } catch {
+        _ => .Err(0u64),
+    }
+    let v: u64 = match got {
+        .Ok(x) => x,
+        .Err(_) => return .None,
+    }
+    if v > 0xffff_ffffu64 { return .None }
+    .Some(v.to_u32())
+}
+
+pub fn parse_opencode_version(output: str) -> Option<(u32, u32, u32)> {
+    let start: u64 = output.len()
+    for i in 0..output.len() {
+        let b: u8 = output.byte(i)
+        if b >= '0' && b <= '9' {
+            start = i
+            break
+        }
+    }
+    if start >= output.len() { return .None }
+    let slice: str = output[start..].clone()
+    let end: u64 = slice.len()
+    for i in 0..slice.len() {
+        let b: u8 = slice.byte(i)
+        if !((b >= '0' && b <= '9') || b == '.') {
+            end = i
+            break
+        }
+    }
+    let head: str = slice[0..end].clone()
+    let parts: Vec<str> = []
+    for p in head.split(".") { parts.push(p.clone()) }
+    if parts.len() < 3u64 { return .None }
+    let major: u32 = match parse_u32_part(parts[0].clone()) { .Some(v) => v, .None => return .None }
+    let minor: u32 = match parse_u32_part(parts[1].clone()) { .Some(v) => v, .None => return .None }
+    let patch: u32 = match parse_u32_part(parts[2].clone()) { .Some(v) => v, .None => return .None }
+    .Some((major, minor, patch))
+}
+
+pub fn opencode_supported(version: (u32, u32, u32)) -> bool {
+    let (major, minor, patch) = version
+    major > 1u32 || (major == 1u32 && (minor > 18u32 || (minor == 18u32 && patch >= 29u32)))
+}
+
+pub fn find_in_path(name: str, path_var: Option<str>) -> Option<str> needs { dene.Host } {
+    let dirs: str = match path_var {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    for dir in dirs.split(":") {
+        let cand: str = dene.paths.join(dir.clone(), name)
+        if dene.fs.exists(cand.clone()) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+pub fn version_of_binary(bin: str) -> Option<(u32, u32, u32)> needs { dene.Host } {
+    let cap: Result<dene.runner.Captured, dene.error.Error> = try {
+        .Ok(dene.runner.run_capture([bin.clone(), "--version"], "", [], .None, false)?)
+    } catch {
+        e => .Err(e),
+    }
+    let out: dene.runner.Captured = match cap {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    parse_opencode_version(out.stdout)
+}
+
+fn detect_opencode_version() -> Option<(u32, u32, u32)> needs { dene.Host } {
+    let path_var: Option<str> = dene.vars.Vars.var("PATH")
+    let bin: str = match find_in_path("opencode", path_var) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    version_of_binary(bin)
+}
+
+pub fn plugin_hook_present(path: str) -> bool needs { dene.Host } {
+    match dene.agent.files.read_text_opt(path) {
+        .Some(c) => c.contains("\"hook\", \"opencode\""),
+        .None => false,
+    }
+}
+
+pub fn install(path: str, guard_root: Option<str>) -> i32 needs { dene.Host } {
+    match guard_root {
+        .Some(root) => if dene.agent.files.symlinked_below(path.clone(), root) {
+            return dene.runner.report_error("init", false, 1, "refusing to install the plugin through a symlinked ${path}")
+        },
+        .None => (),
+    }
+    match detect_opencode_version() {
+        .Some(v) => {
+            if !opencode_supported(v) {
+                let (maj, min, pat) = v
+                return dene.runner.report_error("init", false, 1, "OpenCode ${maj}.${min}.${pat} is too old: the dene plugin needs >= 1.18.29")
+            }
+        },
+        .None => (),
+    }
+    let read_res: Result<str, dene.error.Error> = try {
+        .Ok(dene.fs.read_text(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let existing: Option<str> = match read_res {
+        .Ok(c) => .Some(c),
+        .Err(e) => {
+            if dene.error.Error.is_not_found(e.clone()) {
+                .None
+            } else {
+                return dene.runner.report_error("init", false, 1, "cannot read ${path}: ${dene.error.Error.text(e)}")
+            }
+        },
+    }
+    match existing {
+        .Some(content) => {
+            if std.text.trim(content) == std.text.trim(PLUGIN_TS.clone()) {
+                dene.ui.print_line("dene: OpenCode plugin already installed at ${path}")
+                0i32
+            } else {
+                dene.runner.report_error("init", false, 1, "refusing to overwrite modified plugin file at ${path}")
+            }
+        },
+        .None => match dene.agent.files.write_text_file(path.clone(), PLUGIN_TS.clone()) {
+            .Ok(_) => {
+                dene.ui.print_line("${dene.ui.green("✔")} dene: installed OpenCode plugin in ${path}")
+                0i32
+            },
+            .Err(m) => dene.runner.report_error("init", false, 1, m),
+        },
+    }
+}
+
+pub fn uninstall(path: str) -> i32 needs { dene.Host } {
+    let read_res: Result<str, dene.error.Error> = try {
+        .Ok(dene.fs.read_text(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match read_res {
+        .Ok(content) => {
+            if std.text.trim(content) == std.text.trim(PLUGIN_TS.clone()) {
+                let removed: Result<(), dene.error.Error> = try {
+                    .Ok(dene.fs.remove(path.clone())?)
+                } catch {
+                    e => .Err(e),
+                }
+                match removed {
+                    .Ok(_) => {
+                        dene.ui.print_line("${dene.ui.green("✔")} dene: removed OpenCode plugin from ${path}")
+                        0i32
+                    },
+                    .Err(e) => dene.runner.report_error("init", false, 1, "cannot remove ${path}: ${dene.error.Error.text(e)}"),
+                }
+            } else {
+                dene.ui.print_line("dene: OpenCode plugin file was modified; leaving it in place at ${path}")
+                0i32
+            }
+        },
+        .Err(e) => {
+            if dene.error.Error.is_not_found(e.clone()) {
+                dene.ui.print_line("dene: no OpenCode plugin found at ${path}")
+                0i32
+            } else {
+                dene.runner.report_error("init", false, 1, "cannot read ${path}: ${dene.error.Error.text(e)}")
+            }
+        },
+    }
+}

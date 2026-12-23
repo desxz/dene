@@ -1,0 +1,248 @@
+/// Copilot integration: dedicated hook file with fail-open shell
+/// wrapper, preserving user-added entries on uninstall.
+namespace dene.agent.copilot
+
+pub fn home_dir(ctx: dene.agent.Ctx) -> Option<str> {
+    match ctx.copilot_home.clone() {
+        .Some(x) => {
+            if x.len() > 0u64 && dene.paths.is_absolute(x.clone()) {
+                return .Some(x)
+            }
+        },
+        .None => (),
+    }
+    match ctx.home {
+        .Some(h) => .Some(dene.paths.join(h, ".copilot")),
+        .None => .None,
+    }
+}
+
+pub fn hook_path(ctx: dene.agent.Ctx) -> Result<str, str> {
+    if ctx.global {
+        let base: str = match home_dir(ctx.clone()) {
+            .Some(v) => v,
+            .None => return .Err("HOME is not set and COPILOT_HOME is not set; cannot resolve ~/.copilot"),
+        }
+        .Ok(dene.paths.join(base, "hooks/dene.json"))
+    } else {
+        .Ok(dene.paths.join(ctx.cwd, ".github/hooks/dene.json"))
+    }
+}
+
+pub fn shipped_content(command: str) -> str {
+    let bin: str = dene.agent.files.shell_word(command)
+    let wrapper: str = "command -v ${bin} >/dev/null 2>&1 && exec ${bin} hook copilot || exit 0"
+    let entry: std.json.Value = dene.json.object_new()
+    entry = dene.json.set(entry, "type", .Str { value: "command" })
+    entry = dene.json.set(entry, "command", .Str { value: wrapper })
+    entry = dene.json.set(entry, "matcher", .Str { value: "bash|run_in_terminal" })
+    entry = dene.json.set(entry, "timeoutSec", std.json.Value.from_u64(10u64))
+    let hooks: std.json.Value = dene.json.object_new()
+    hooks = dene.json.set(hooks, "preToolUse", dene.json.list_from([entry]))
+    let root: std.json.Value = dene.json.object_new()
+    root = dene.json.set(root, "version", std.json.Value.from_u64(1u64))
+    root = dene.json.set(root, "hooks", hooks)
+    let text: str = dene.json.pretty(root)
+    text.push("\n")
+    text
+}
+
+fn args_copilot(entry: std.json.Value) -> bool {
+    match dene.json.get(entry, "args") {
+        .Some(a) => {
+            if !dene.json.is_array(a.clone()) || dene.json.list_len(a.clone()) != 2u64 { return false }
+            let a0: bool = match dene.json.list_get(a.clone(), 0u64) {
+                .Some(v) => match v.as_str() { .Some(s) => s == "hook", .None => false },
+                .None => false,
+            }
+            let a1: bool = match dene.json.list_get(a.clone(), 1u64) {
+                .Some(v) => match v.as_str() { .Some(s) => s == "copilot", .None => false },
+                .None => false,
+            }
+            a0 && a1
+        },
+        .None => false,
+    }
+}
+
+pub fn entry_is_ours(entry: std.json.Value) -> bool {
+    if args_copilot(entry.clone()) { return true }
+    match dene.json.get_str(entry, "command") {
+        .Some(c) => c.contains("hook copilot"),
+        .None => false,
+    }
+}
+
+pub fn is_ours_content(content: str) -> bool {
+    let parsed: Result<std.json.Value, dene.error.Error> = try {
+        .Ok(dene.json.parse(content.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let v: std.json.Value = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let hooks: std.json.Value = match dene.json.get(v, "hooks") {
+        .Some(x) => x,
+        .None => return false,
+    }
+    let arr: std.json.Value = match dene.json.get(hooks, "preToolUse") {
+        .Some(x) => x,
+        .None => return false,
+    }
+    if !dene.json.is_array(arr.clone()) { return false }
+    for i in 0..dene.json.list_len(arr.clone()) {
+        match dene.json.list_get(arr, i) {
+            .Some(e) => if entry_is_ours(e.clone()) { return true },
+            .None => (),
+        }
+    }
+    false
+}
+
+fn strip_ours(content: str) -> Option<std.json.Value> {
+    let root: std.json.Value = match dene.agent.files.parse_root(content, "hooks.json") {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let hooks: std.json.Value = match dene.json.get(root.clone(), "hooks") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !dene.json.is_object(hooks.clone()) { return .None }
+    let arr: std.json.Value = match dene.json.get(hooks.clone(), "preToolUse") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !dene.json.is_array(arr.clone()) { return .None }
+    let before: u64 = dene.json.list_len(arr.clone())
+    let kept: Vec<std.json.Value> = []
+    for i in 0..before {
+        match dene.json.list_get(arr, i) {
+            .Some(e) => if !entry_is_ours(e.clone()) { kept.push(e.clone()) },
+            .None => (),
+        }
+    }
+    if kept.len() == before { return .None }
+    let new_hooks: std.json.Value = if kept.len() == 0u64 {
+        dene.json.remove(hooks, "preToolUse")
+    } else {
+        dene.json.set(hooks, "preToolUse", dene.json.list_from(kept))
+    }
+    if dene.json.object_len(new_hooks.clone()) == 0u64 {
+        .Some(dene.json.remove(root, "hooks"))
+    } else {
+        .Some(dene.json.set(root, "hooks", new_hooks))
+    }
+}
+
+fn has_any_hooks(root: std.json.Value) -> bool {
+    let hooks: std.json.Value = match dene.json.get(root, "hooks") {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if !dene.json.is_object(hooks.clone()) { return false }
+    for v in dene.json.object_values(hooks) {
+        if dene.json.is_array(v.clone()) && dene.json.list_len(v) > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn install_hook(path: str, command: str, guard_root: Option<str>) -> i32 needs { dene.Host } {
+    match guard_root {
+        .Some(root) => if dene.agent.files.symlinked_below(path.clone(), root) {
+            return dene.runner.report_error("init", false, 1, "refusing to register a hook through a symlinked ${path}")
+        },
+        .None => (),
+    }
+    let shipped: str = shipped_content(command)
+    let read: Result<(str, bool), str> = dene.agent.files.read_existing(path.clone())
+    let (existing, existed): (str, bool) = match read {
+        .Ok(v) => v,
+        .Err(m) => return dene.runner.report_error("init", false, 1, m),
+    }
+    if existed && std.text.trim(existing.clone()) == std.text.trim(shipped.clone()) {
+        dene.ui.print_line("dene: Copilot hook already installed at ${path}")
+        return 0i32
+    }
+    if existed && is_ours_content(existing.clone()) {
+        return match dene.agent.files.write_text_file(path.clone(), shipped) {
+            .Ok(_) => {
+                dene.ui.print_line("${dene.ui.green("✔")} dene: Copilot hook updated at ${path}")
+                0i32
+            },
+            .Err(m) => dene.runner.report_error("init", false, 1, m),
+        }
+    }
+    if existed {
+        return dene.runner.report_error("init", false, 1, "refusing to overwrite modified hook file at ${path}")
+    }
+    match dene.agent.files.write_text_file(path.clone(), shipped) {
+        .Ok(_) => {
+            dene.ui.print_line("${dene.ui.green("✔")} dene: Copilot hook installed at ${path}")
+            0i32
+        },
+        .Err(m) => dene.runner.report_error("init", false, 1, m),
+    }
+}
+
+pub fn remove_hook(path: str, guard_root: Option<str>) -> i32 needs { dene.Host } {
+    let read: Result<(str, bool), str> = dene.agent.files.read_existing(path.clone())
+    let (content, existed): (str, bool) = match read {
+        .Ok(v) => v,
+        .Err(m) => return dene.runner.report_error("init", false, 1, m),
+    }
+    if !existed {
+        dene.ui.print_line("dene: no Copilot hook found at ${path}")
+        return 0i32
+    }
+    let stripped: Option<std.json.Value> = strip_ours(content)
+    match stripped {
+        .None => {
+            dene.ui.print_line("dene: ${path} was modified; leaving the Copilot hook file in place")
+            0i32
+        },
+        .Some(root) => {
+            if has_any_hooks(root.clone()) {
+                match guard_root {
+                    .Some(r) => if dene.agent.files.symlinked_below(path.clone(), r) {
+                        dene.ui.print_line("dene: ${path} resolves through a symlink; leaving the Copilot hook file in place")
+                        return 0i32
+                    },
+                    .None => (),
+                }
+                let cleaned: str = dene.json.pretty(root)
+                cleaned.push("\n")
+                return match dene.agent.files.write_text_file(path.clone(), cleaned) {
+                    .Ok(_) => {
+                        dene.ui.print_line("${dene.ui.green("✔")} dene: Copilot hook removed from ${path}")
+                        0i32
+                    },
+                    .Err(m) => dene.runner.report_error("init", false, 1, m),
+                }
+            }
+            let removed: Result<(), dene.error.Error> = try {
+                .Ok(dene.fs.remove(path.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match removed {
+                .Ok(_) => {
+                    dene.ui.print_line("${dene.ui.green("✔")} dene: Copilot hook removed from ${path}")
+                    0i32
+                },
+                .Err(e) => dene.runner.report_error("init", false, 1, "cannot remove ${path}: ${dene.error.Error.text(e)}"),
+            }
+        },
+    }
+}
+
+pub fn hook_present(path: str) -> bool needs { dene.Host } {
+    match dene.agent.files.read_text_opt(path) {
+        .Some(content) => is_ours_content(content),
+        .None => false,
+    }
+}

@@ -1,0 +1,166 @@
+fn mcp_ctx(ws: str) -> dene.mcp.Ctx {
+    dene.mcp.Ctx.new(ws.clone())
+}
+
+fn mcp_parse(s: str) -> std.json.Value {
+    let parsed: Result<std.json.Value, dene.error.Error> = try { .Ok(dene.json.parse(s)?) } catch { e => .Err(e) }
+    match parsed { .Ok(v) => v, .Err(_) => { assert false; std.json.Value.Null } }
+}
+
+fn mcp_jparse_resp(r: Option<str>) -> std.json.Value {
+    let line: str = match r { .Some(v) => v, .None => { assert false; return std.json.Value.Null } }
+    let parsed: Result<std.json.Value, dene.error.Error> = try { .Ok(dene.json.parse(line)?) } catch { e => .Err(e) }
+    match parsed { .Ok(v) => v, .Err(_) => { assert false; std.json.Value.Null } }
+}
+
+fn mcp_jget(v: std.json.Value, key: str) -> std.json.Value {
+    match dene.json.get(v, key.clone()) { .Some(x) => x, .None => std.json.Value.Null }
+}
+
+fn mcp_jstr(v: std.json.Value, key: str) -> Option<str> {
+    dene.json.get_str(v, key.clone())
+}
+
+fn mcp_call(ctx: dene.mcp.Ctx, tool: str, args: std.json.Value) -> std.json.Value needs { dene.Host } {
+    mcp_jparse_resp(dene.mcp.handle_line(mcp_call_line(tool, args), ctx))
+}
+
+fn mcp_call_line(tool: str, args: std.json.Value) -> str {
+    let req: std.json.Value = dene.json.object_new()
+    req = dene.json.set(req, "jsonrpc", .Str { value: "2.0" })
+    req = dene.json.set(req, "id", std.json.Value.from_u64(1u64))
+    req = dene.json.set(req, "method", .Str { value: "tools/call" })
+    let params: std.json.Value = dene.json.object_new()
+    params = dene.json.set(params, "name", .Str { value: tool.clone() })
+    params = dene.json.set(params, "arguments", args)
+    req = dene.json.set(req, "params", params)
+    dene.json.encode(req)
+}
+
+test "initialize_negotiates_versions" {
+    let ctx = mcp_ctx("/tmp/dene-mcp-unit-ws")
+    provide { dene.test_support.TestBase, dene.vars.Fixed([]), std.sys.Stdio.Capture } {
+        let known = mcp_jparse_resp(dene.mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", ctx.clone()))
+        let kres = mcp_jget(known, "result")
+        assert mcp_jstr(kres.clone(), "protocolVersion") == .Some("2025-03-26")
+        let info = mcp_jget(kres, "serverInfo")
+        assert mcp_jstr(info, "name") == .Some("dene")
+        let unknown = mcp_jparse_resp(dene.mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}", ctx.clone()))
+        assert mcp_jstr(mcp_jget(unknown.clone(), "result"), "protocolVersion") == .Some("2025-06-18")
+        assert mcp_jstr(unknown, "id") == .Some("abc")
+        let missing = mcp_jparse_resp(dene.mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}", ctx.clone()))
+        assert mcp_jstr(mcp_jget(missing, "result"), "protocolVersion") == .Some("2025-06-18")
+    }
+}
+
+test "dispatch_edges" {
+    let ctx = mcp_ctx("/tmp/dene-mcp-unit-ws")
+    provide { dene.test_support.TestBase, dene.vars.Fixed([]), std.sys.Stdio.Capture } {
+        assert dene.mcp.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}", ctx.clone()) is .None
+        assert dene.mcp.handle_line("not json", ctx.clone()) is .None
+        assert dene.mcp.handle_line("[1,2]", ctx.clone()) is .None
+        let v = mcp_jparse_resp(dene.mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}", ctx.clone()))
+        let res = mcp_jget(v, "result")
+        assert dene.json.object_len(res) == 0u64
+        let v = mcp_jparse_resp(dene.mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"nope\"}", ctx.clone()))
+        let err = mcp_jget(v, "error")
+        assert dene.json.get_u64(err, "code") == .None
+        assert (dene.json.get(err, "code") ?? std.json.Value.Null).as_i64() == .Some(-32601i64)
+        let v = mcp_jparse_resp(dene.mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":9}", ctx.clone()))
+        assert (dene.json.get(mcp_jget(v, "error"), "code") ?? std.json.Value.Null).as_i64() == .Some(-32601i64)
+        let v = mcp_jparse_resp(dene.mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\"}", ctx.clone()))
+        let tools = mcp_jget(mcp_jget(v, "result"), "tools")
+        assert dene.json.list_len(tools.clone()) == 2u64
+        let t0 = dene.json.list_get(tools.clone(), 0u64) ?? std.json.Value.Null
+        let t1 = dene.json.list_get(tools, 1u64) ?? std.json.Value.Null
+        assert mcp_jstr(t0, "name") == .Some("run_in_snapshot")
+        assert mcp_jstr(t1, "name") == .Some("checkpoint")
+    }
+}
+
+test "call_validation_errors" {
+    let ctx = mcp_ctx("/tmp/dene-mcp-unit-ws")
+    provide { dene.test_support.TestBase, dene.vars.Fixed([]), std.sys.Stdio.Capture } {
+        let v = mcp_call(ctx.clone(), "run_in_snapshot", std.json.Value.parse("{}") ?? std.json.Value.Null)
+        assert (dene.json.get(mcp_jget(v, "error"), "code") ?? std.json.Value.Null).as_i64() == .Some(-32602i64)
+        let v = mcp_call(ctx.clone(), "run_in_snapshot", std.json.Value.parse("{\"command\": 42}") ?? std.json.Value.Null)
+        assert (dene.json.get(mcp_jget(v, "error"), "code") ?? std.json.Value.Null).as_i64() == .Some(-32602i64)
+        let v = mcp_call(ctx.clone(), "run_in_snapshot", std.json.Value.parse("{\"command\": \"  \"}") ?? std.json.Value.Null)
+        assert (dene.json.get(mcp_jget(v, "error"), "code") ?? std.json.Value.Null).as_i64() == .Some(-32602i64)
+        let v = mcp_call(ctx.clone(), "run_in_snapshot", std.json.Value.parse("{\"command\": \"true\", \"apply\": \"yes\"}") ?? std.json.Value.Null)
+        assert (dene.json.get(mcp_jget(v, "error"), "code") ?? std.json.Value.Null).as_i64() == .Some(-32602i64)
+        let v = mcp_call(ctx.clone(), "run_in_snapshot", std.json.Value.parse("{\"command\": \"true\", \"timeout_seconds\": 1.5}") ?? std.json.Value.Null)
+        assert (dene.json.get(mcp_jget(v, "error"), "code") ?? std.json.Value.Null).as_i64() == .Some(-32602i64)
+        let v = mcp_call(ctx.clone(), "run_in_snapshot", std.json.Value.parse("{\"command\": \"true\", \"timeout_seconds\": -5}") ?? std.json.Value.Null)
+        assert (dene.json.get(mcp_jget(v, "error"), "code") ?? std.json.Value.Null).as_i64() == .Some(-32602i64)
+        let v = mcp_call(ctx.clone(), "run_in_snapshot", std.json.Value.parse("{\"command\": \"true\", \"timeout_seconds\": 5}") ?? std.json.Value.Null)
+        assert dene.json.get_bool(mcp_jget(v, "result"), "isError") == .Some(true)
+        let v = mcp_jparse_resp(dene.mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"run_in_snapshot\"}}", ctx.clone()))
+        assert (dene.json.get(mcp_jget(v, "error"), "code") ?? std.json.Value.Null).as_i64() == .Some(-32602i64)
+        let v = mcp_jparse_resp(dene.mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bogus\",\"arguments\":{}}}", ctx.clone()))
+        assert (dene.json.get(mcp_jget(v, "error"), "code") ?? std.json.Value.Null).as_i64() == .Some(-32602i64)
+        let v = mcp_jparse_resp(dene.mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"arguments\":{}}}", ctx.clone()))
+        assert (dene.json.get(mcp_jget(v, "error"), "code") ?? std.json.Value.Null).as_i64() == .Some(-32602i64)
+        let v = mcp_jparse_resp(dene.mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"run_in_snapshot\",\"arguments\":[]}}", ctx.clone()))
+        assert (dene.json.get(mcp_jget(v, "error"), "code") ?? std.json.Value.Null).as_i64() == .Some(-32602i64)
+        let v = mcp_jparse_resp(dene.mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\"}", ctx.clone()))
+        assert (dene.json.get(mcp_jget(v, "error"), "code") ?? std.json.Value.Null).as_i64() == .Some(-32602i64)
+    }
+}
+
+test "checkpoint_validation_and_confirm_gate" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("mcp-ckpt-gate")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let ctx = mcp_ctx(p.dir.clone())
+        let v = mcp_call(ctx.clone(), "checkpoint", std.json.Value.parse("{\"action\": \"explode\"}") ?? std.json.Value.Null)
+        assert (dene.json.get(mcp_jget(v, "error"), "code") ?? std.json.Value.Null).as_i64() == .Some(-32602i64)
+        let v = mcp_call(ctx.clone(), "checkpoint", std.json.Value.parse("{}") ?? std.json.Value.Null)
+        assert (dene.json.get(mcp_jget(v, "error"), "code") ?? std.json.Value.Null).as_i64() == .Some(-32602i64)
+        let v = mcp_call(ctx.clone(), "checkpoint", std.json.Value.parse("{\"action\": \"restore\", \"label\": 42, \"confirm\": true}") ?? std.json.Value.Null)
+        assert (dene.json.get(mcp_jget(v, "error"), "code") ?? std.json.Value.Null).as_i64() == .Some(-32602i64)
+        let v = mcp_call(ctx.clone(), "checkpoint", std.json.Value.parse("{\"action\": \"restore\", \"label\": \"x\", \"confirm\": \"yes\"}") ?? std.json.Value.Null)
+        assert (dene.json.get(mcp_jget(v, "error"), "code") ?? std.json.Value.Null).as_i64() == .Some(-32602i64)
+        let v = mcp_call(ctx.clone(), "checkpoint", std.json.Value.parse("{\"action\": \"restore\", \"confirm\": true}") ?? std.json.Value.Null)
+        assert (dene.json.get(mcp_jget(v, "error"), "code") ?? std.json.Value.Null).as_i64() == .Some(-32602i64)
+        let v = mcp_call(ctx.clone(), "checkpoint", std.json.Value.parse("{\"action\": \"restore\", \"label\": \"x\"}") ?? std.json.Value.Null)
+        let res = mcp_jget(v, "result")
+        assert dene.json.get_bool(res.clone(), "isError") == .Some(true)
+        let content = mcp_jget(res, "content")
+        let item = dene.json.list_get(content, 0u64) ?? std.json.Value.Null
+        assert (mcp_jstr(item, "text") ?? "").contains("confirm")
+    }
+}
+
+test "spawn_failure_surfaces_as_error" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("mcp-spawn-fail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "x")?
+        let err = dene.mcp.run_snapshot_command(p.dir.clone(), "true", true, 5u64, "/nonexistent-shell-xyz")
+        match err {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg.contains("spawn failed"),
+        }
+    }
+}
+
+test "arg_helpers" {
+    assert dene.mcp.opt_label(mcp_parse("{}")) == .Ok(.None)
+    assert dene.mcp.opt_label(mcp_parse("{\"label\": \"\"}")) == .Ok(.None)
+    match dene.mcp.opt_label(mcp_parse("{\"label\": \"x\"}")) {
+        .Ok(.Some(v)) => assert v == "x",
+        _ => assert false,
+    }
+    match dene.mcp.opt_label(mcp_parse("{\"label\": 1}")) {
+        .Err(pair) => assert pair.0 == -32602i64,
+        .Ok(_) => assert false,
+    }
+    match dene.mcp.opt_confirm(mcp_parse("{}")) { .Ok(v) => assert !v, .Err(_) => assert false }
+    match dene.mcp.opt_confirm(mcp_parse("{\"confirm\": true}")) { .Ok(v) => assert v, .Err(_) => assert false }
+    match dene.mcp.opt_confirm(mcp_parse("{\"confirm\": 1}")) { .Err(_) => (), .Ok(_) => assert false }
+}

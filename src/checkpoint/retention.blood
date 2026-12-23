@@ -1,0 +1,260 @@
+namespace dene.checkpoint.retention
+
+@derive(Copy)
+pub struct RetentionPolicy {
+    pub keep_run: u64,
+    pub keep_turn: u64,
+    pub budget_bytes: u64,
+}
+
+pub fn remove_tree_guarded(path: str) -> () needs { dene.Host } {
+    let st: Result<std.sys.Stat, dene.error.Error> = try {
+        .Ok(dene.fs.stat(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match st {
+        .Err(_) => (),
+        .Ok(info) => {
+            if info.kind is .Symlink {
+                dene.fs.remove_quiet(path)
+            } else if info.kind is .Dir {
+                let removed: Result<(), dene.error.Error> = try {
+                    .Ok(dene.fs.remove_tree(path.clone())?)
+                } catch {
+                    e => .Err(e),
+                }
+                match removed { .Ok(_) => (), .Err(_) => () }
+            }
+        },
+    }
+}
+
+pub fn prune_labeled_at(root: str, key: str, prefix: str, keep: u64, origin: str) -> u64 needs { dene.Host } {
+    let turns: Vec<(str, dene.checkpoint.Meta)> = []
+    for pair in dene.checkpoint.read_metas(root.clone()) {
+        let (id, meta) = pair
+        if meta.workspace != key || meta.origin != origin { continue }
+        if !meta.label.starts_with(prefix) { continue }
+        let rest: str = meta.label[prefix.len()..].clone()
+        if rest.len() == 0u64 || !is_digits(rest.clone()) { continue }
+        turns.push((id.clone(), meta.clone()))
+    }
+    turns.sort_by { a, b => dene.checkpoint.pair_cmp(a.clone(), b.clone()) }
+    let excess: u64 = if turns.len() > keep { turns.len() - keep } else { 0u64 }
+    let pruned: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < excess && idx < turns.len() {
+        let (id, meta) = turns[idx].clone()
+        if meta.kind == "full" {
+            let dropped: Result<(), dene.error.Error> = try {
+                .Ok(dene.checkpoint.manifest.drop_full(root, key, id.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match dropped { .Ok(_) => (), .Err(_) => () }
+        } else {
+            dene.checkpoint.manifest.remove_meta_files(root, id.clone())
+        }
+        pruned += 1u64
+        idx += 1u64
+    }
+    let listed: Result<Vec<std.sys.DirEntry>, dene.error.Error> = try {
+        .Ok(dene.fs.list(root.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match listed {
+        .Err(_) => (),
+        .Ok(entries) => {
+            for entry in entries {
+                let name: str = entry.name.clone()
+                if !dene.checkpoint.valid_checkpoint_id(name.clone()) { continue }
+                let sidecar: str = dene.paths.join(root, "${name}.json")
+                if dene.fs.exists(sidecar) { continue }
+                let path: str = dene.paths.join(root, name.clone())
+                let modified: Option<i64> = try {
+                    let st: std.sys.Stat = dene.fs.stat(path.clone())?
+                    .Some(st.modified.ns)
+                } catch {
+                    dene.error.Error.Io { .. } => .None,
+                    dene.error.Error.Msg { .. } => .None,
+                }
+                match modified {
+                    .None => (),
+                    .Some(mt) => {
+                        let now: i64 = std.sys.Clock.wall().ns
+                        if now > mt && (now - mt) > 3_600_000_000_000i64 {
+                            remove_tree_guarded(path)
+                        }
+                    },
+                }
+            }
+        },
+    }
+    pruned
+}
+
+fn is_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+fn env_num(name: str) -> Option<u64> needs { dene.vars.Vars } {
+    match dene.vars.Vars.var(name.clone()) {
+        .None => .None,
+        .Some(v) => try {
+            .Some(std.num.parse_u64(v)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        },
+    }
+}
+
+pub fn retention_policy() -> RetentionPolicy needs { dene.Host } {
+    let keep_run: u64 = match env_num("DENE_CHECKPOINT_KEEP_RUN") {
+        .Some(v) => v,
+        .None => 20u64,
+    }
+    let keep_turn: u64 = match env_num("DENE_CHECKPOINT_KEEP_TURN") {
+        .Some(v) => v,
+        .None => 20u64,
+    }
+    let default_budget: u64 = 1024u64 * 1024u64 * 1024u64
+    let budget_bytes: u64 = match env_num("DENE_CHECKPOINT_BUDGET_MB") {
+        .Some(mb) => if mb > 0xffff_ffff_ffff_ffffu64 / (1024u64 * 1024u64) {
+            0xffff_ffff_ffff_ffffu64
+        } else {
+            mb * 1024u64 * 1024u64
+        },
+        .None => default_budget,
+    }
+    RetentionPolicy { keep_run, keep_turn, budget_bytes }
+}
+
+pub fn retention_allowed(quiet: bool, no_retain: bool) -> bool needs { dene.Host } {
+    if no_retain {
+        return false
+    }
+    match dene.vars.Vars.var("DENE_RUN_RETENTION") {
+        .Some(v) => if v == "0" {
+            false
+        } else if v == "1" {
+            true
+        } else {
+            !quiet
+        },
+        .None => !quiet,
+    }
+}
+
+pub fn surviving_label(root: str, meta: dene.checkpoint.Meta) -> Option<str> needs { dene.Host } {
+    match dene.checkpoint.find_meta(root, meta.workspace.clone(), meta.label.clone()) {
+        .Some(_) => .Some(meta.label.clone()),
+        .None => .None,
+    }
+}
+
+pub fn prune_and_gc(root: str, key: str, prefix: str, keep: u64, origin: str) -> () needs { dene.Host } {
+    let pruned: u64 = prune_labeled_at(root.clone(), key, prefix, keep, origin)
+    if pruned > 0u64 {
+        dene.checkpoint.store.gc_throttled(root, 600u64)
+    }
+}
+
+pub fn create_run_delta(
+    workspace: str,
+    report: dene.diff_engine.DiffReport,
+    label: str,
+) -> dene.checkpoint.Meta needs { dene.Host } fails { dene.error.Error } {
+    let root: str = dene.checkpoint.store.ensure_store()?
+    let id: str = dene.checkpoint.new_id()
+    create_run_delta_at(root, workspace, report, label, id)?
+}
+
+pub fn create_run_delta_at(
+    root: str,
+    workspace: str,
+    report: dene.diff_engine.DiffReport,
+    label: str,
+    id: str,
+) -> dene.checkpoint.Meta needs { dene.Host } fails { dene.error.Error } {
+    let key: str = dene.checkpoint.workspace_key(workspace.clone())
+    let metas: Vec<(str, dene.checkpoint.Meta)> = dene.checkpoint.read_metas(root.clone())
+    match dene.checkpoint.find_meta_in(metas, key.clone(), label.clone()) {
+        .Some(_) => fail dene.error.Error.msg("checkpoint ${label} already exists for this workspace"),
+        .None => (),
+    }
+    let manifest: dene.checkpoint.manifest.Manifest = dene.checkpoint.manifest.Manifest.empty()
+    let pending: Vec<(str, dene.diff_engine.EntryKind, Option<str>)> = []
+    for rel in report.modified {
+        let kind: dene.diff_engine.EntryKind = dene.checkpoint.manifest.preimage_kind(workspace, rel.clone())?
+        match kind {
+            .File { .. } => pending.push((rel.clone(), kind, .None)),
+            _ => manifest.upserts.push(dene.checkpoint.manifest.entry_to_manifest(rel.clone(), kind, "")),
+        }
+    }
+    for rel in report.deleted {
+        let kind: dene.diff_engine.EntryKind = dene.checkpoint.manifest.preimage_kind(workspace, rel.clone())?
+        match kind {
+            .File { .. } => pending.push((rel.clone(), kind, .None)),
+            _ => manifest.upserts.push(dene.checkpoint.manifest.entry_to_manifest(rel.clone(), kind, "")),
+        }
+    }
+    let captured: Vec<dene.checkpoint.manifest.ManifestEntry> = dene.checkpoint.manifest.capture_entries(root.clone(), workspace, pending)?
+    for me in captured {
+        manifest.upserts.push(me.clone())
+    }
+    dene.checkpoint.manifest.write_manifest(root.clone(), id.clone(), manifest)?
+    let meta: dene.checkpoint.Meta = dene.checkpoint.Meta {
+        label: label.clone(),
+        workspace: key.clone(),
+        created: dene.checkpoint.now_secs(),
+        origin: "run",
+        kind: "delta",
+        added: dene.checkpoint.manifest.path_strings(report.added),
+        added_dirs: dene.checkpoint.manifest.path_strings(report.added_dirs),
+        deleted_dirs: dene.checkpoint.manifest.path_strings(report.deleted_dirs),
+    }
+    dene.checkpoint.manifest.write_sidecar(root.clone(), id, meta.clone())?
+    let policy: RetentionPolicy = retention_policy()
+    prune_and_gc(root.clone(), key, "run-", policy.keep_run, "run")
+    dene.checkpoint.store.evict_to_budget(root, policy.budget_bytes)
+    meta
+}
+
+pub fn try_retain_delta(
+    workspace: str,
+    report: dene.diff_engine.DiffReport,
+    quiet: bool,
+    no_retain: bool,
+) -> Option<str> needs { dene.Host } {
+    if !retention_allowed(quiet, no_retain) || dene.diff_engine.DiffReport.is_empty(report) {
+        return .None
+    }
+    let label: str = "run-${dene.checkpoint.now_nanos()}"
+    let created: Result<dene.checkpoint.Meta, dene.error.Error> = try {
+        .Ok(create_run_delta(workspace, report, label.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match created {
+        .Err(_) => .None,
+        .Ok(meta) => {
+            let root_res: Result<str, dene.error.Error> = try {
+                .Ok(dene.checkpoint.store.ensure_store()?)
+            } catch {
+                e => .Err(e),
+            }
+            match root_res {
+                .Err(_) => .None,
+                .Ok(root) => surviving_label(root, meta),
+            }
+        },
+    }
+}

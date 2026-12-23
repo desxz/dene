@@ -1,0 +1,181 @@
+namespace dene.fs
+
+pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { dene.error.Error } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { dene.error.Error } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+        std.Malformed { .. } => fail dene.error.Error.Msg { text: "stream did not contain valid UTF-8" },
+    }
+}
+
+pub fn write(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { dene.error.Error } {
+    // Create/truncate in place: replaces content without changing the inode,
+    // unlike std.sys.Fs.write's atomic temp+rename path.
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path.clone(), std.sys.OpenHow.Truncate)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+    ()
+}
+
+pub fn write_str(path: str, text: str) -> () needs { std.sys.Fs } fails { dene.error.Error } {
+    write(path, text)?
+}
+
+pub fn write_atomic(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { dene.error.Error } {
+    try { std.sys.Fs.write_atomic(path, bytes)? } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+}
+
+pub fn list(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { dene.error.Error } {
+    try { std.sys.Fs.list(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+}
+
+pub fn stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { dene.error.Error } {
+    try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn read_link(path: str) -> str needs { std.sys.Fs } fails { dene.error.Error } {
+    try { std.sys.Fs.read_link(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+}
+
+pub fn symlink(target: str, link: str) -> () needs { std.sys.Fs } fails { dene.error.Error } {
+    try { std.sys.Fs.symlink(target, link)? } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+}
+
+pub fn rename(from: str, to: str) -> () needs { std.sys.Fs } fails { dene.error.Error } {
+    try { std.sys.Fs.rename(from, to)? } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+}
+
+pub fn remove(path: str) -> () needs { std.sys.Fs } fails { dene.error.Error } {
+    let st: std.sys.Stat = stat(path.clone())?
+    if st.kind is .Dir {
+        fail dene.error.Error.io_code(std.os.EISDIR, path)
+    }
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+}
+
+pub fn remove_dir(path: str) -> () needs { std.sys.Fs } fails { dene.error.Error } {
+    let st: std.sys.Stat = stat(path.clone())?
+    if !(st.kind is .Dir) {
+        fail dene.error.Error.io_code(std.os.ENOTDIR, path)
+    }
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+}
+
+pub fn remove_tree(path: str) -> () needs { std.sys.Fs } fails { dene.error.Error } {
+    try { std.sys.Fs.remove_tree(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+}
+
+pub fn create_dir(path: str) -> () needs { std.sys.Fs } fails { dene.error.Error } {
+    try { std.sys.Fs.create_dir(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+}
+
+pub fn create_dir_mode(path: str, mode: u32) -> () needs { std.sys.Fs } fails { dene.error.Error } {
+    try { std.sys.Fs.create_dir_mode(path, mode)? } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+}
+
+pub fn make_dir_all(path: str) -> () needs { std.sys.Fs } fails { dene.error.Error } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+}
+
+pub fn resolve(path: str) -> str needs { std.sys.Fs } fails { dene.error.Error } {
+    try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+}
+
+pub fn remove_quiet(path: str) -> () needs { std.sys.Fs } {
+    let _: bool = try {
+        remove(path)?
+        true
+    } catch {
+        dene.error.Error.Io { .. } => false,
+        dene.error.Error.Msg { .. } => false,
+    }
+    ()
+}
+
+pub fn canonicalize(path: str) -> str needs { std.sys.Fs } fails { dene.error.Error } {
+    // Require existence first: Fs.resolve still folds missing trailing components.
+    let _ = stat(path.clone())?
+    resolve(path)?
+}
+
+/// Non-empty `TMPDIR` on Unix, else `/tmp`.
+pub fn temp_dir() -> str needs { dene.vars.Vars } {
+    dene.vars.Vars.temp_dir()
+}
+
+pub fn env_is_set(name: str) -> bool needs { dene.vars.Vars } {
+    match dene.vars.Vars.var(name) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn env_is_one(name: str) -> bool needs { dene.vars.Vars } {
+    match dene.vars.Vars.var(name) {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+}
+
+pub fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { dene.error.Error } {
+    try {
+        std.sys.Fs.open(path, how)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+}
+
+pub fn read_exact_at(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { dene.error.Error } {
+    try {
+        std.sys.Fs.read_exact_at(fd, at, len)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail dene.error.Error.Io { kind, path: p.clone() },
+    }
+}

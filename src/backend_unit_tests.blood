@@ -1,0 +1,1188 @@
+fn bu_pad3(i: u64) -> str {
+    if i < 10u64 { "00${i}" }
+    else if i < 100u64 { "0${i}" }
+    else { "${i}" }
+}
+
+fn bu_with_env(base: Vec<(str, str)>, key: str, value: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let replaced: bool = false
+    for pair in base {
+        let (k, v) = pair
+        if k == key {
+            out.push((k.clone(), value.clone()))
+            replaced = true
+        } else {
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    if !replaced { out.push((key.clone(), value.clone())) }
+    out
+}
+
+fn bu_nul_path() -> str {
+    let raw: Vec<u8> = [97u8, 0u8, 98u8]
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+fn bu_stderr_text() -> str needs { std.sys.Stdio.CaptureControl } {
+    let bytes: Vec<u8> = std.sys.Stdio.Capture.stderr_bytes()
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+fn bu_lstat_exists(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(path.clone())?) } catch { e => .Err(e) }
+    match res { .Ok(_) => true, .Err(_) => false }
+}
+
+fn bu_write_in_place(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+}
+
+test "only_unsupported_errors_fall_back" {
+    assert dene.backend.cow_unsupported(dene.error.Error.io_code(std.os.ENOTSUP, "x"))
+    assert dene.backend.cow_unsupported(dene.error.Error.io_code(std.os.EXDEV, "x"))
+    assert !dene.backend.cow_unsupported(dene.error.Error.io_code(std.os.EACCES, "x"))
+    assert !dene.backend.cow_unsupported(dene.error.Error.io_code(std.os.ENOSPC, "x"))
+    assert !dene.backend.cow_unsupported(dene.error.Error.io_code(std.os.ENOENT, "x"))
+}
+
+test "collect_excluded_stops_at_first_match" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-excl") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        dene.test_support.mkdir_path(dene.paths.join(root.clone(), "target/debug"))?
+        dene.test_support.mkdir_path(dene.paths.join(root.clone(), "src"))?
+        dene.test_support.write_path(dene.paths.join(root.clone(), "src/main.rs"), "fn main(){}")?
+        dene.test_support.write_path(dene.paths.join(root.clone(), "target/debug/app"), "bin")?
+        let out: Vec<str> = []
+        let matcher = dene.cache_bypass.ExcludeMatcher.new(["target"])
+        dene.backend.collect_excluded(root.clone(), "", matcher, mut out)
+        assert out == ["target"]
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "sandbox_root_is_made_private" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-perm") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let base = dene.paths.join(p.dir.clone(), "b")
+        let root = dene.paths.join(base.clone(), "dene_workspaces")
+        dene.test_support.mkdir_path(root.clone())?
+        dene.test_support.chmod_path(root.clone(), 0o755u32)
+        dene.backend.ensure_private_sandbox_root(root.clone())?
+        match dene.test_support.file_mode(root) {
+            .Some(mode) => assert (mode & 0o777u32) == 0o700u32,
+            .None => assert false,
+        }
+        dene.test_support.remove_path(base)
+    }
+}
+
+test "excluded_links_mirror_only_excluded_entries" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-links") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let base = dene.paths.join(p.dir.clone(), "b")
+        let source = dene.paths.join(base.clone(), "src")
+        let links = dene.paths.join(base.clone(), "links")
+        dene.test_support.mkdir_path(dene.paths.join(source.clone(), "target/debug"))?
+        dene.test_support.mkdir_path(dene.paths.join(source.clone(), "src"))?
+        dene.test_support.write_path(dene.paths.join(source.clone(), "src/main.rs"), "fn main(){}")?
+        dene.backend.build_excluded_links(source.clone(), links.clone(), ["target"])?
+        let target_link = dene.paths.join(links.clone(), "target")
+        assert dene.test_support.is_symlink(target_link.clone())
+        assert dene.test_support.read_link_path(target_link) == .Some(dene.paths.join(source.clone(), "target"))
+        assert !dene.test_support.path_exists(dene.paths.join(links.clone(), "src"))
+        let entries = std.sys.Fs.list(links.clone())?
+        assert entries.len() == 1u64
+        assert entries[0].name == "target"
+        dene.test_support.remove_path(base)
+    }
+}
+
+test "cross_volume_clone_uses_fallback_copy" {
+    assert dene.backend.cow_unsupported(dene.error.Error.io_code(std.os.EXDEV, "x"))
+    if std.os.macos() {
+        let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-xvol") }
+        let p = fix.p.clone()
+        let base_vars: Vec<(str, str)> = fix.vars.clone()
+        provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+            let src = "/System/Library/CoreServices/SystemVersion.plist"
+            assert dene.test_support.path_exists(src)
+            let root = dene.paths.join(p.dir.clone(), "r")
+            dene.test_support.mkdir_path(root.clone())?
+            let dst = dene.paths.join(root.clone(), "copy.plist")
+            let quiet: Vec<(str, str)> = bu_with_env(base_vars.clone(), "DENE_QUIET", "1")
+            std.sys.Stdio.Capture.clear_stderr()
+            provide { dene.vars.Fixed(move quiet) } {
+                dene.backend.clone_one_file(src.clone(), dst.clone())?
+            }
+            assert bu_stderr_text() == ""
+            let src_bytes: Vec<u8> = std.sys.Fs.read(src.clone())?
+            let dst_bytes: Vec<u8> = std.sys.Fs.read(dst.clone())?
+            assert std.bytes.eq(src_bytes.view_of(), dst_bytes.view_of())
+            let quiet2: Vec<(str, str)> = bu_with_env(base_vars.clone(), "DENE_QUIET", "1")
+            std.sys.Stdio.Capture.clear_stderr()
+            provide { dene.vars.Fixed(move quiet2) } {
+                dene.backend.warn_fallback_once()
+            }
+            assert bu_stderr_text() == ""
+            std.sys.Stdio.Capture.clear_stderr()
+            dene.backend.warn_fallback_once()
+            dene.backend.warn_fallback_once()
+            assert bu_stderr_text().contains("does not support CoW cloning")
+            assert bu_stderr_text().split("does not support CoW cloning").len() == 2u64
+            dene.test_support.remove_path(root)
+        }
+    }
+}
+
+test "destroy_removes_overlay_aux_dirs" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-destroy") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let upper = dene.paths.join(root.clone(), "u")
+        let work = dene.paths.join(root.clone(), "w")
+        let lower = dene.paths.join(root.clone(), "l")
+        let path = dene.paths.join(root.clone(), "mnt")
+        dene.test_support.mkdir_path(upper.clone())?
+        dene.test_support.mkdir_path(work.clone())?
+        dene.test_support.mkdir_path(lower.clone())?
+        dene.test_support.mkdir_path(path.clone())?
+        let handle = dene.backend.SnapshotHandle {
+            path: path.clone(),
+            keep: false,
+            base_index: .None,
+            hardlink_groups: [],
+            overlay_aux: .Some((upper.clone(), work.clone(), lower.clone())),
+        }
+        dene.backend.SnapshotHandle.destroy(handle)
+        assert !dene.test_support.path_exists(upper)
+        assert !dene.test_support.path_exists(work)
+        assert !dene.test_support.path_exists(lower)
+        assert !dene.test_support.path_exists(path)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "snapshot_inside_source_skips_itself" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-self") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        dene.test_support.mkdir_path(dene.paths.join(root.clone(), "child"))?
+        dene.test_support.write_path(dene.paths.join(root.clone(), "ok.txt"), "x")?
+        let target = dene.paths.join(root.clone(), "child")
+        let handle = dene.backend.create_snapshot(root.clone(), target.clone(), [])?
+        assert dene.test_support.read_path(dene.paths.join(target.clone(), "ok.txt")) == .Some("x")
+        assert !dene.test_support.path_exists(dene.paths.join(target, "child"))
+        dene.backend.SnapshotHandle.destroy_if_owned(handle)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "blocked_symlink_warning_fires_once" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-symwarn") }
+    let base_vars: Vec<(str, str)> = fix.vars.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let quiet: Vec<(str, str)> = bu_with_env(base_vars, "DENE_QUIET", "1")
+        std.sys.Stdio.Capture.clear_stderr()
+        provide { dene.vars.Fixed(move quiet) } {
+            dene.backend.warn_blocked_symlink_once()
+        }
+        assert bu_stderr_text() == ""
+        std.sys.Stdio.Capture.clear_stderr()
+        dene.backend.warn_blocked_symlink_once()
+        dene.backend.warn_blocked_symlink_once()
+        assert bu_stderr_text().contains("symlink escapes the workspace")
+        assert bu_stderr_text().split("symlink escapes the workspace").len() == 2u64
+    }
+}
+
+test "ensure_root_permission_error_propagates" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-rootperm") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let parent_dir = dene.paths.join(root.clone(), "ro")
+        dene.test_support.mkdir_path(parent_dir.clone())?
+        dene.test_support.chmod_path(parent_dir.clone(), 0u32)
+        let res: Result<(), dene.error.Error> = try {
+            .Ok(dene.backend.ensure_private_sandbox_root(dene.paths.join(parent_dir.clone(), "snap_workspaces"))?)
+        } catch {
+            e => .Err(e),
+        }
+        dene.test_support.chmod_path(parent_dir, 0o755u32)
+        match res { .Err(_) => (), .Ok(_) => assert false }
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "create_snapshot_in_readonly_parent_fails" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-crero") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let src = dene.paths.join(root.clone(), "src")
+        let parent_dir = dene.paths.join(root.clone(), "ro")
+        dene.test_support.mkdir_path(src.clone())?
+        dene.test_support.mkdir_path(parent_dir.clone())?
+        dene.test_support.write_path(dene.paths.join(src.clone(), "ok.txt"), "x")?
+        dene.test_support.chmod_path(parent_dir.clone(), 0o555u32)
+        let res: Result<dene.backend.SnapshotHandle, dene.error.Error> = try {
+            .Ok(dene.backend.create_snapshot(src.clone(), dene.paths.join(parent_dir.clone(), "dst"), [])?)
+        } catch {
+            e => .Err(e),
+        }
+        dene.test_support.chmod_path(parent_dir, 0o755u32)
+        match res {
+            .Ok(h) => { dene.backend.SnapshotHandle.destroy_if_owned(h); assert false },
+            .Err(_) => (),
+        }
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "sandbox_root_symlink_and_file_are_rejected" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-rootguard") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        dene.test_support.mkdir_path(root.clone())?
+        let victim = dene.paths.join(root.clone(), "victim")
+        dene.test_support.mkdir_path(victim.clone())?
+        let link_root = dene.paths.join(root.clone(), "snap_workspaces")
+        dene.test_support.symlink(victim, link_root.clone())
+        let r1: Result<(), dene.error.Error> = try { .Ok(dene.backend.ensure_private_sandbox_root(link_root.clone())?) } catch { e => .Err(e) }
+        match r1 { .Err(_) => (), .Ok(_) => assert false }
+        std.sys.Fs.remove(link_root.clone())?
+        dene.test_support.write_path(link_root.clone(), "not a dir")?
+        let r2: Result<(), dene.error.Error> = try { .Ok(dene.backend.ensure_private_sandbox_root(link_root.clone())?) } catch { e => .Err(e) }
+        match r2 { .Err(_) => (), .Ok(_) => assert false }
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "create_snapshot_rejects_symlinked_target" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-targetlink") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let src = dene.paths.join(root.clone(), "src")
+        let victim = dene.paths.join(root.clone(), "victim")
+        dene.test_support.mkdir_path(src.clone())?
+        dene.test_support.mkdir_path(victim.clone())?
+        dene.test_support.write_path(dene.paths.join(src.clone(), "ok.txt"), "x")?
+        let target = dene.paths.join(root.clone(), "snaptarget")
+        dene.test_support.symlink(victim.clone(), target.clone())
+        let res: Result<dene.backend.SnapshotHandle, dene.error.Error> = try {
+            .Ok(dene.backend.create_snapshot(src.clone(), target.clone(), [])?)
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Err(_) => (),
+            .Ok(h) => { dene.backend.SnapshotHandle.destroy_if_owned(h); assert false },
+        }
+        assert !dene.test_support.path_exists(dene.paths.join(victim, "ok.txt"))
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "escaping_symlink_detection" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-escapes") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let src = dene.paths.join(root.clone(), "src")
+        dene.test_support.mkdir_path(dene.paths.join(src.clone(), "sub"))?
+        dene.test_support.write_path(dene.paths.join(src.clone(), "main.rs"), "fn main(){}")?
+        dene.test_support.write_path(dene.paths.join(root.clone(), "outside.txt"), "x")?
+        let rel_escape = dene.paths.join(src.clone(), "sub/rel-escape")
+        dene.test_support.symlink("../../outside.txt", rel_escape.clone())
+        assert dene.backend.has_escaping_symlink(src.clone(), src.clone())
+        std.sys.Fs.remove(rel_escape)?
+        let abs_escape = dene.paths.join(src.clone(), "abs-escape")
+        dene.test_support.symlink("/etc/hosts", abs_escape.clone())
+        assert dene.backend.has_escaping_symlink(src.clone(), src.clone())
+        std.sys.Fs.remove(abs_escape)?
+        let inside = dene.paths.join(src.clone(), "inside")
+        dene.test_support.symlink("sub", inside)
+        assert !dene.backend.has_escaping_symlink(src.clone(), src.clone())
+        assert dene.backend.has_escaping_symlink(dene.paths.join(root.clone(), "missing"), src.clone())
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "normalize_lexically_resolves_dots" {
+    assert dene.backend.normalize_lexically("/../a/./b") == "/a/b"
+    assert dene.backend.normalize_lexically("a/../../b") == "b"
+    assert dene.backend.normalize_lexically("") == "."
+    assert dene.backend.normalize_lexically("./x") == "x"
+}
+
+test "destroy_on_symlink_root_removes_only_link" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-destroylink") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let victim = dene.paths.join(root.clone(), "victim")
+        dene.test_support.mkdir_path(victim.clone())?
+        dene.test_support.write_path(dene.paths.join(victim.clone(), "keep.txt"), "x")?
+        let link = dene.paths.join(root.clone(), "sandbox-link")
+        dene.test_support.symlink(victim.clone(), link.clone())
+        let handle = dene.backend.SnapshotHandle {
+            path: link.clone(),
+            keep: false,
+            base_index: .None,
+            hardlink_groups: [],
+            overlay_aux: .None,
+        }
+        dene.backend.SnapshotHandle.destroy(handle)
+        assert !dene.test_support.path_exists(link)
+        assert dene.test_support.read_path(dene.paths.join(victim.clone(), "keep.txt")) == .Some("x")
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "failed_snapshot_removes_partial_target" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-partial") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let src = dene.paths.join(root.clone(), "src")
+        let dst = dene.paths.join(root.clone(), "dst")
+        dene.test_support.mkdir_path(dene.paths.join(src.clone(), "locked"))?
+        dene.test_support.write_path(dene.paths.join(src.clone(), "ok.txt"), "x")?
+        let locked = dene.paths.join(src.clone(), "locked")
+        dene.test_support.chmod_path(locked.clone(), 0u32)
+        let res: Result<dene.backend.SnapshotHandle, dene.error.Error> = try {
+            .Ok(dene.backend.create_snapshot(src.clone(), dst.clone(), [])?)
+        } catch {
+            e => .Err(e),
+        }
+        dene.test_support.chmod_path(locked, 0o755u32)
+        match res {
+            .Ok(h) => { dene.backend.SnapshotHandle.destroy_if_owned(h); assert false },
+            .Err(_) => (),
+        }
+        assert !dene.test_support.path_exists(dst)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "snapshot_preserves_fifo_and_hardlinks" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-sf") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let src = dene.paths.join(root.clone(), "s")
+        let dst = dene.paths.join(root.clone(), "d")
+        dene.test_support.mkdir_path(src.clone())?
+        dene.test_support.write_path(dene.paths.join(src.clone(), "a.txt"), "one")?
+        dene.sys.link(dene.paths.join(src.clone(), "a.txt"), dene.paths.join(src.clone(), "b.txt"))?
+        dene.backend.make_fifo(dene.paths.join(src.clone(), "pipe"), 0o644u32)?
+        let lfd_res: Result<std.os.Fd, std.os.Errno> = try {
+            .Ok(std.os.unix_listen(dene.paths.join(src.clone(), "sock"), 1i32)?)
+        } catch {
+            e => .Err(e),
+        }
+        let lfd: std.os.Fd = match lfd_res {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        let snap_res: Result<dene.backend.SnapshotHandle, dene.error.Error> = try {
+            .Ok(dene.backend.create_snapshot(src.clone(), dst.clone(), [])?)
+        } catch {
+            e => .Err(e),
+        }
+        std.os.close_quiet(move lfd)
+        let handle = match snap_res {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return },
+        }
+        assert dene.test_support.is_fifo(dene.paths.join(dst.clone(), "pipe"))
+        assert !bu_lstat_exists(dene.paths.join(dst.clone(), "sock"))
+        let ma: std.sys.Stat = std.sys.Fs.stat(dene.paths.join(dst.clone(), "a.txt"))?
+        let mb: std.sys.Stat = std.sys.Fs.stat(dene.paths.join(dst.clone(), "b.txt"))?
+        assert ma.dev == mb.dev && ma.inode == mb.inode
+        bu_write_in_place(dene.paths.join(dst.clone(), "a.txt"), "two")?
+        assert dene.test_support.read_path(dene.paths.join(dst.clone(), "b.txt")) == .Some("two")
+        dene.backend.SnapshotHandle.destroy_if_owned(handle)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "make_fifo_errors_surface" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-mkfifo") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        dene.test_support.mkdir_path(root.clone())?
+        let pipe = dene.paths.join(root.clone(), "pipe")
+        dene.backend.make_fifo(pipe.clone(), 0o666u32)?
+        let again: Result<(), dene.error.Error> = try { .Ok(dene.backend.make_fifo(pipe.clone(), 0o666u32)?) } catch { e => .Err(e) }
+        assert again is .Err
+        let nul = bu_nul_path()
+        let nul_res: Result<(), dene.error.Error> = try { .Ok(dene.backend.make_fifo(nul, 0o666u32)?) } catch { e => .Err(e) }
+        assert nul_res is .Err
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "remove_tree_fast_removes_files_dirs_and_trees" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-rmfast") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        dene.test_support.mkdir_path(dene.paths.join(root.clone(), "a/b"))?
+        dene.test_support.write_path(dene.paths.join(root.clone(), "a/b/f.txt"), "x")?
+        dene.test_support.write_path(dene.paths.join(root.clone(), "top.txt"), "y")?
+        dene.backend.remove_tree_fast(root.clone())
+        assert !dene.test_support.path_exists(root.clone())
+        let file = dene.paths.join(p.dir.clone(), "rmfast-file.txt")
+        dene.test_support.write_path(file.clone(), "z")?
+        dene.backend.remove_tree_fast(file.clone())
+        assert !dene.test_support.path_exists(file.clone())
+        dene.backend.remove_tree_fast(dene.paths.join(root.clone(), "missing"))
+        dene.backend.remove_tree_if_real_dir(dene.paths.join(root.clone(), "missing"))
+        dene.test_support.remove_path(root)
+        dene.test_support.remove_path(file)
+    }
+}
+
+test "fast_snapshot_excludes_deep_and_blocks_escaping" {
+    if std.os.macos() {
+        let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-fastplan") }
+        let p = fix.p.clone()
+        provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+            let root = dene.paths.join(p.dir.clone(), "r")
+            let src = dene.paths.join(root.clone(), "src")
+            dene.test_support.mkdir_path(dene.paths.join(src.clone(), "a/cache"))?
+            dene.test_support.mkdir_path(dene.paths.join(src.clone(), "sub"))?
+            dene.test_support.write_path(dene.paths.join(src.clone(), "a/cache/blob"), "cached")?
+            dene.test_support.write_path(dene.paths.join(src.clone(), "a/mod.txt"), "data")?
+            dene.test_support.write_path(dene.paths.join(root.clone(), "outside.txt"), "out")?
+            dene.test_support.symlink("../../outside.txt", dene.paths.join(src.clone(), "sub/escape"))
+            dene.test_support.symlink("a/mod.txt", dene.paths.join(src.clone(), "inside-link"))
+            let dst = dene.paths.join(root.clone(), "dst")
+            let handle = dene.backend.create_snapshot(src.clone(), dst.clone(), ["a/cache"])?
+            assert dene.test_support.is_symlink(dene.paths.join(dst.clone(), "a/cache"))
+            assert dene.test_support.read_path(dene.paths.join(dst.clone(), "a/cache/blob")) == .Some("cached")
+            match dene.test_support.read_link_path(dene.paths.join(dst.clone(), "sub/escape")) {
+                .Some(target) => assert target.ends_with(dene.backend.BLOCKED_SYMLINK_TARGET.clone()),
+                .None => assert false,
+            }
+            assert dene.test_support.read_link_path(dene.paths.join(dst.clone(), "inside-link")) == .Some("a/mod.txt")
+            assert dene.test_support.read_path(dene.paths.join(dst.clone(), "a/mod.txt")) == .Some("data")
+            dene.backend.SnapshotHandle.destroy_if_owned(handle)
+            dene.test_support.remove_path(root)
+        }
+    } else {
+        assert std.os.linux()
+    }
+}
+
+test "fast_snapshot_failure_falls_back_and_errors" {
+    if std.os.macos() {
+        let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-fastfail") }
+        let p = fix.p.clone()
+        provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+            if dene.test_support.running_as_root() { return }
+            let root = dene.paths.join(p.dir.clone(), "r")
+            let src = dene.paths.join(root.clone(), "src")
+            dene.test_support.mkdir_path(src.clone())?
+            dene.test_support.write_path(dene.paths.join(src.clone(), "ok.txt"), "x")?
+            dene.test_support.write_path(dene.paths.join(src.clone(), "locked.txt"), "y")?
+            let locked = dene.paths.join(src.clone(), "locked.txt")
+            dene.test_support.chmod_path(locked.clone(), 0u32)
+            let dst = dene.paths.join(root.clone(), "dst")
+            let res: Result<dene.backend.SnapshotHandle, dene.error.Error> = try {
+                .Ok(dene.backend.create_snapshot(src.clone(), dst.clone(), [])?)
+            } catch {
+                e => .Err(e),
+            }
+            dene.test_support.chmod_path(locked, 0o644u32)
+            match res {
+                .Ok(h) => { dene.backend.SnapshotHandle.destroy_if_owned(h); assert false },
+                .Err(_) => (),
+            }
+            assert !dene.test_support.path_exists(dst)
+            dene.test_support.remove_path(root)
+        }
+    } else {
+        assert std.os.linux()
+    }
+}
+
+test "copy_tree_skips_store_subtree_below_target_parent" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-skipbelow") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let src = dene.paths.join(root.clone(), "ws")
+        let store = dene.paths.join(src.clone(), "store")
+        dene.test_support.mkdir_path(store.clone())?
+        dene.test_support.write_path(dene.paths.join(src.clone(), "real.txt"), "r")?
+        dene.test_support.write_path(dene.paths.join(store.clone(), "precious.txt"), "p")?
+        let dst = dene.paths.join(store.clone(), "id1")
+        dene.test_support.mkdir_path(dst.clone())?
+        let matcher = dene.cache_bypass.ExcludeMatcher.new([])
+        let links: std.Map<str, str> = std.Map.new<str, str>()
+        dene.backend.copy_tree(
+            src.clone(), src.clone(), dst.clone(), "", matcher, dst.clone(),
+            mut links, .Some(store.clone()),
+        )?
+        assert dene.test_support.read_path(dene.paths.join(dst.clone(), "real.txt")) == .Some("r")
+        assert !dene.test_support.path_exists(dene.paths.join(dst, "store"))
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "legacy_copy_path_via_toggle_and_store_inside_source" {
+    if std.os.macos() {
+        let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-lc") }
+        let p = fix.p.clone()
+        provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+            let root = dene.paths.join(p.dir.clone(), "r")
+            let src = dene.paths.join(root.clone(), "src")
+            dene.test_support.mkdir_path(dene.paths.join(src.clone(), "cache"))?
+            dene.test_support.mkdir_path(dene.paths.join(src.clone(), "sub"))?
+            dene.test_support.write_path(dene.paths.join(src.clone(), "cache/blob"), "cached")?
+            dene.test_support.write_path(dene.paths.join(src.clone(), "sub/a.txt"), "one")?
+            dene.sys.link(dene.paths.join(src.clone(), "sub/a.txt"), dene.paths.join(src.clone(), "sub/b.txt"))?
+            dene.test_support.symlink("../../outside.txt", dene.paths.join(src.clone(), "sub/escape"))
+            dene.test_support.symlink("a.txt", dene.paths.join(src.clone(), "sub/inside"))
+            dene.backend.make_fifo(dene.paths.join(src.clone(), "pipe"), 0o666u32)?
+            let lfd_res: Result<std.os.Fd, std.os.Errno> = try {
+                .Ok(std.os.unix_listen(dene.paths.join(src.clone(), "sock"), 1i32)?)
+            } catch {
+                e => .Err(e),
+            }
+            let lfd: std.os.Fd = match lfd_res {
+                .Ok(v) => v,
+                .Err(_) => { assert false; return },
+            }
+            let dst = dene.paths.join(root.clone(), "dst")
+            let snap_res: Result<dene.backend.SnapshotHandle, dene.error.Error> = try {
+                .Ok(dene.backend.create_snapshot_inner(src.clone(), dst.clone(), ["cache"], true)?)
+            } catch {
+                e => .Err(e),
+            }
+            std.os.close_quiet(move lfd)
+            let handle = match snap_res {
+                .Ok(h) => h,
+                .Err(_) => { assert false; return },
+            }
+            assert dene.test_support.is_symlink(dene.paths.join(dst.clone(), "cache"))
+            assert dene.test_support.read_path(dene.paths.join(dst.clone(), "cache/blob")) == .Some("cached")
+            match dene.test_support.read_link_path(dene.paths.join(dst.clone(), "sub/escape")) {
+                .Some(blocked) => assert blocked.ends_with(dene.backend.BLOCKED_SYMLINK_TARGET.clone()),
+                .None => assert false,
+            }
+            assert dene.test_support.read_link_path(dene.paths.join(dst.clone(), "sub/inside")) == .Some("a.txt")
+            assert !dene.test_support.path_exists(dene.paths.join(dst.clone(), "sock"))
+            assert dene.test_support.is_fifo(dene.paths.join(dst.clone(), "pipe"))
+            let ma: std.sys.Stat = std.sys.Fs.stat(dene.paths.join(dst.clone(), "sub/a.txt"))?
+            let mb: std.sys.Stat = std.sys.Fs.stat(dene.paths.join(dst.clone(), "sub/b.txt"))?
+            assert ma.dev == mb.dev && ma.inode == mb.inode
+            let inner = dene.paths.join(src.clone(), "child")
+            let inner_handle = dene.backend.create_snapshot_inner(src.clone(), inner.clone(), [], true)?
+            assert dene.test_support.read_path(dene.paths.join(inner.clone(), "sub/a.txt")) == .Some("one")
+            assert !dene.test_support.path_exists(dene.paths.join(inner, "child"))
+            dene.backend.SnapshotHandle.destroy_if_owned(inner_handle)
+            dene.backend.SnapshotHandle.destroy_if_owned(handle)
+            dene.test_support.remove_path(root)
+        }
+    } else {
+        assert std.os.linux()
+    }
+}
+
+test "fast_snapshot_skips_store_inside_source" {
+    if std.os.macos() {
+        let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-storein") }
+        let p = fix.p.clone()
+        provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+            let root = dene.paths.join(p.dir.clone(), "r")
+            let src = dene.paths.join(root.clone(), "ws")
+            let store = dene.paths.join(src.clone(), "store")
+            dene.test_support.mkdir_path(store.clone())?
+            dene.test_support.write_path(dene.paths.join(src.clone(), "real.txt"), "r")?
+            dene.test_support.write_path(dene.paths.join(store.clone(), "precious.txt"), "p")?
+            let dst = dene.paths.join(store.clone(), "id1")
+            let handle = dene.backend.create_snapshot(src.clone(), dst.clone(), [])?
+            assert dene.test_support.read_path(dene.paths.join(dst.clone(), "real.txt")) == .Some("r")
+            assert !dene.test_support.path_exists(dene.paths.join(dst, "store"))
+            dene.backend.SnapshotHandle.destroy_if_owned(handle)
+            dene.test_support.remove_path(root)
+        }
+    } else {
+        assert std.os.linux()
+    }
+}
+
+test "plan_index_skips_git_but_clone_and_fixups_cover_it" {
+    if std.os.macos() {
+        let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-gitindex") }
+        let p = fix.p.clone()
+        provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+            let root = dene.paths.join(p.dir.clone(), "r")
+            let src = dene.paths.join(root.clone(), "src")
+            dene.test_support.mkdir_path(dene.paths.join(src.clone(), ".git/objects/pack"))?
+            dene.test_support.write_path(dene.paths.join(src.clone(), ".git/objects/pack/p.idx"), "git data")?
+            dene.backend.make_fifo(dene.paths.join(src.clone(), ".git/pipe"), 0o644u32)?
+            dene.test_support.write_path(dene.paths.join(src.clone(), "main.rs"), "fn main(){}")?
+            dene.test_support.write_path(dene.paths.join(root.clone(), "outside.txt"), "out")?
+            dene.test_support.symlink("../../outside.txt", dene.paths.join(src.clone(), ".git/escape"))
+            let dst = dene.paths.join(root.clone(), "dst")
+            let handle = dene.backend.create_snapshot(src.clone(), dst.clone(), [])?
+            assert dene.test_support.read_path(dene.paths.join(dst.clone(), ".git/objects/pack/p.idx")) == .Some("git data")
+            match dene.test_support.read_link_path(dene.paths.join(dst.clone(), ".git/escape")) {
+                .Some(blocked) => assert blocked.ends_with(dene.backend.BLOCKED_SYMLINK_TARGET.clone()),
+                .None => assert false,
+            }
+            match handle.base_index() {
+                .Some(col) => {
+                    let fkeys: Vec<str> = col.files.keys()
+                    let f_has_git: bool = false
+                    for k in fkeys {
+                        if k.contains(".git") { f_has_git = true }
+                    }
+                    assert !f_has_git
+                    let dkeys: Vec<str> = col.dirs.keys()
+                    let d_has_git: bool = false
+                    for k in dkeys {
+                        if k.contains(".git") { d_has_git = true }
+                    }
+                    assert !d_has_git
+                    let has_main: bool = false
+                    for k in col.files.keys() {
+                        if k == "main.rs" { has_main = true }
+                    }
+                    assert has_main
+                },
+                .None => assert false,
+            }
+            dene.backend.SnapshotHandle.destroy_if_owned(handle)
+            dene.test_support.remove_path(root)
+        }
+    } else {
+        assert std.os.linux()
+    }
+}
+
+test "absolute_of_root_is_root" {
+    assert dene.paths.absolute_of("/", .None) == "/"
+}
+
+test "reset_worker_restores_tree_sockets_and_hardlinks" {
+    if std.os.macos() {
+        let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("r") }
+        let p = fix.p.clone()
+        provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+            let root = p.dir.clone()
+            let src = dene.paths.join(root.clone(), "s")
+            dene.test_support.mkdir_path(dene.paths.join(src.clone(), "sub"))?
+            dene.test_support.write_path(dene.paths.join(src.clone(), "sub/a.txt"), "one")?
+            dene.sys.link(dene.paths.join(src.clone(), "sub/a.txt"), dene.paths.join(src.clone(), "sub/b.txt"))?
+            let base = dene.backend.create_snapshot(src.clone(), dene.paths.join(root.clone(), "b"), [])?
+            let worker = dene.backend.create_snapshot(base.path(), dene.paths.join(root.clone(), "w"), [])?
+            dene.test_support.write_path(dene.paths.join(worker.path(), "sub/a.txt"), "dirty")?
+            dene.test_support.write_path(dene.paths.join(worker.path(), "junk.txt"), "junk")?
+            let lfd_res: Result<std.os.Fd, std.os.Errno> = try {
+                .Ok(std.os.unix_listen(dene.paths.join(worker.path(), "sock"), 1i32)?)
+            } catch {
+                e => .Err(e),
+            }
+            let lfd: std.os.Fd = match lfd_res {
+                .Ok(v) => v,
+                .Err(_) => { assert false; return },
+            }
+            let ok: bool = dene.backend.reset_worker(base.clone(), worker.clone(), [])
+            std.os.close_quiet(move lfd)
+            assert ok
+            assert dene.test_support.read_path(dene.paths.join(worker.path(), "sub/a.txt")) == .Some("one")
+            assert !dene.test_support.path_exists(dene.paths.join(worker.path(), "junk.txt"))
+            assert !dene.test_support.path_exists(dene.paths.join(worker.path(), "sock"))
+            let ma: std.sys.Stat = std.sys.Fs.stat(dene.paths.join(worker.path(), "sub/a.txt"))?
+            let mb: std.sys.Stat = std.sys.Fs.stat(dene.paths.join(worker.path(), "sub/b.txt"))?
+            assert ma.dev == mb.dev && ma.inode == mb.inode
+            let a_stat: std.sys.Stat = std.sys.Fs.stat(dene.paths.join(worker.path(), "sub/a.txt"))?
+            assert a_stat.kind is .File
+            dene.test_support.remove_path(worker.path())
+            dene.test_support.symlink(root.clone(), worker.path())
+            assert !dene.backend.reset_worker(base.clone(), worker.clone(), [])
+            dene.backend.SnapshotHandle.destroy_if_owned(worker)
+            dene.backend.SnapshotHandle.destroy_if_owned(base)
+            dene.test_support.remove_path(root)
+        }
+    } else {
+        assert std.os.linux()
+    }
+}
+
+test "detach_cleanup_moves_and_falls_back_safely" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-detach") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let trash = dene.paths.join(root.clone(), "trash")
+        dene.test_support.mkdir_path(trash.clone())?
+        let sandbox_a = dene.paths.join(root.clone(), "sandbox-a")
+        dene.test_support.mkdir_path(dene.paths.join(sandbox_a.clone(), "sub"))?
+        dene.test_support.write_path(dene.paths.join(sandbox_a.clone(), "sub/f.txt"), "x")?
+        assert dene.backend.detach_cleanup_with(sandbox_a.clone(), trash.clone(), "/nonexistent/dene-rm")
+        assert !dene.test_support.path_exists(sandbox_a)
+        assert std.sys.Fs.list(trash.clone())?.len() == 0u64
+        let sandbox_b = dene.paths.join(root.clone(), "sandbox-b")
+        dene.test_support.mkdir_path(sandbox_b.clone())?
+        dene.test_support.mkdir_path(dene.paths.join(trash.clone(), "sandbox-b"))?
+        dene.test_support.write_path(dene.paths.join(trash.clone(), "sandbox-b/keep"), "x")?
+        assert !dene.backend.detach_cleanup_with(sandbox_b.clone(), trash.clone(), "/bin/rm")
+        assert dene.test_support.path_exists(sandbox_b.clone())
+        dene.test_support.remove_path(sandbox_b.clone())
+        dene.test_support.symlink(trash.clone(), sandbox_b.clone())
+        assert !dene.backend.detach_cleanup_with(sandbox_b.clone(), trash.clone(), "/bin/rm")
+        assert dene.test_support.is_symlink(sandbox_b.clone())
+        std.sys.Fs.remove(sandbox_b.clone())?
+        let stale = dene.paths.join(trash.clone(), "stale-tree")
+        dene.test_support.mkdir_path(dene.paths.join(stale.clone(), "sub"))?
+        dene.test_support.write_path(dene.paths.join(stale.clone(), "sub/f.txt"), "x")?
+        let old = std.sys.Clock.wall().ns - 7_200_000_000_000i64
+        dene.test_support.set_mtime(stale.clone(), old)
+        let sandbox_c = dene.paths.join(root.clone(), "sandbox-c")
+        dene.test_support.mkdir_path(sandbox_c.clone())?
+        assert dene.backend.detach_cleanup_with(sandbox_c.clone(), trash.clone(), "/bin/rm")
+        let deadline: u64 = std.sys.Clock.now() + 10_000_000_000u64
+        while dene.test_support.path_exists(stale) && std.sys.Clock.now() < deadline {
+            std.sys.Clock.sleep(std.time.millis(20i64))
+        }
+        assert !dene.test_support.path_exists(stale)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "detach_cleanup_rejects_bad_trash_and_root" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-detach2") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        dene.test_support.mkdir_path(root.clone())?
+        let sandbox = dene.paths.join(root.clone(), "sandbox")
+        dene.test_support.mkdir_path(sandbox.clone())?
+        let file_trash = dene.paths.join(root.clone(), "trash-file")
+        dene.test_support.write_path(file_trash.clone(), "x")?
+        assert !dene.backend.detach_cleanup_with(sandbox.clone(), file_trash.clone(), "/bin/rm")
+        assert dene.test_support.path_exists(sandbox.clone())
+        let trash = dene.paths.join(root.clone(), "trash")
+        dene.test_support.mkdir_path(trash.clone())?
+        assert !dene.backend.detach_cleanup_with("/", trash.clone(), "/bin/rm")
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "reset_worker_without_base_index_falls_back" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-reset2") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let src = dene.paths.join(root.clone(), "src")
+        dene.test_support.mkdir_path(src.clone())?
+        dene.test_support.write_path(dene.paths.join(src.clone(), "f.txt"), "x")?
+        let base = dene.backend.create_snapshot_inner(src.clone(), dene.paths.join(root.clone(), "base"), [], true)?
+        let worker = dene.backend.create_snapshot_inner(src.clone(), dene.paths.join(root.clone(), "worker"), [], true)?
+        assert !dene.backend.reset_worker(base.clone(), worker.clone(), [])
+        dene.backend.SnapshotHandle.destroy_if_owned(worker)
+        dene.backend.SnapshotHandle.destroy_if_owned(base)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "reset_worker_apply_failure_returns_false" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-reset3") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let src = dene.paths.join(root.clone(), "src")
+        dene.test_support.mkdir_path(src.clone())?
+        dene.test_support.write_path(dene.paths.join(src.clone(), "f.txt"), "base")?
+        let base = dene.backend.create_snapshot(src.clone(), dene.paths.join(root.clone(), "base"), [])?
+        let worker = dene.backend.create_snapshot(base.path(), dene.paths.join(root.clone(), "worker"), [])?
+        dene.test_support.write_path(dene.paths.join(worker.path(), "f.txt"), "dirty")?
+        dene.test_support.chmod_path(worker.path(), 0o555u32)
+        assert !dene.backend.reset_worker(base.clone(), worker.clone(), [])
+        dene.test_support.chmod_path(worker.path(), 0o755u32)
+        dene.backend.SnapshotHandle.destroy_if_owned(worker)
+        dene.backend.SnapshotHandle.destroy_if_owned(base)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "overlay_declines_target_inside_source" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-tis") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let src = dene.paths.join(root.clone(), "src")
+        let inside = dene.paths.join(src.clone(), "sandbox")
+        let outside = dene.paths.join(root.clone(), "other")
+        dene.test_support.mkdir_path(inside.clone())?
+        dene.test_support.mkdir_path(outside.clone())?
+        assert dene.backend.target_inside_source(src.clone(), inside.clone())
+        assert dene.backend.target_inside_source(src.clone(), src.clone())
+        assert !dene.backend.target_inside_source(src.clone(), outside)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "legacy_copy_parallel_large_tree_preserves_contents_and_modes" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-copypar") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let src = dene.paths.join(root.clone(), "src")
+        for d in 0..4u64 {
+            let sub = dene.paths.join(src, "d${d}")
+            dene.test_support.mkdir_path(sub.clone())?
+            for f in 0..100u64 {
+                let path = dene.paths.join(sub, "f${f}.txt")
+                dene.test_support.write_path(path.clone(), "${d}-${f}".clone())?
+                dene.test_support.chmod_path(path, 0o640u32)
+            }
+        }
+        let dst = dene.paths.join(root.clone(), "dst")
+        let handle = dene.backend.create_snapshot_inner(src.clone(), dst.clone(), [], true)?
+        for d in 0..4u64 {
+            for f in [0u64, 99u64] {
+                let path = dene.paths.join(dst, "d${d}/f${f}.txt")
+                assert dene.test_support.read_path(path.clone()) == .Some("${d}-${f}".clone())
+                match dene.test_support.file_mode(path.clone()) {
+                    .Some(m) => assert (m & 0o777u32) == 0o640u32,
+                    .None => assert false,
+                }
+            }
+        }
+        dene.backend.SnapshotHandle.destroy_if_owned(handle)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "relink_hardlink_groups_reports_failure" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-relink") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        dene.test_support.mkdir_path(root.clone())?
+        dene.test_support.write_path(dene.paths.join(root.clone(), "a.txt"), "x")?
+        dene.test_support.write_path(dene.paths.join(root.clone(), "b.txt"), "y")?
+        let groups: Vec<Vec<str>> = [["a.txt", "b.txt"]]
+        assert dene.backend.relink_hardlink_groups(root.clone(), groups)
+        let ma: std.sys.Stat = std.sys.Fs.stat(dene.paths.join(root.clone(), "a.txt"))?
+        let mb: std.sys.Stat = std.sys.Fs.stat(dene.paths.join(root.clone(), "b.txt"))?
+        assert ma.inode == mb.inode
+        let missing_groups: Vec<Vec<str>> = [["nope.txt", "b.txt"]]
+        assert !dene.backend.relink_hardlink_groups(root.clone(), missing_groups)
+        let empty_group: Vec<str> = []
+        let empty_groups: Vec<Vec<str>> = [empty_group]
+        assert dene.backend.relink_hardlink_groups(root.clone(), empty_groups)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "relink_hardlink_groups_reports_remove_failure" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-relink2") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let sub = dene.paths.join(root.clone(), "sub")
+        dene.test_support.mkdir_path(sub.clone())?
+        dene.test_support.write_path(dene.paths.join(sub.clone(), "a.txt"), "x")?
+        dene.test_support.write_path(dene.paths.join(sub.clone(), "b.txt"), "y")?
+        dene.test_support.chmod_path(sub.clone(), 0o555u32)
+        let groups: Vec<Vec<str>> = [["sub/a.txt", "sub/b.txt"]]
+        assert !dene.backend.relink_hardlink_groups(root.clone(), groups)
+        dene.test_support.chmod_path(sub, 0o755u32)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "wide_root_snapshot_preserves_modes_and_kinds" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-wide") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let src = dene.paths.join(root.clone(), "src")
+        dene.test_support.mkdir_path(src.clone())?
+        let modes: Vec<u32> = [0o600u32, 0o644u32, 0o755u32]
+        for i in 0..300u64 {
+            let path = dene.paths.join(src, "f${bu_pad3(i)}.txt")
+            dene.test_support.write_path(path.clone(), "data-${i}".clone())?
+            dene.test_support.chmod_path(path, modes[i % 3u64])
+        }
+        dene.test_support.symlink("f000.txt", dene.paths.join(src.clone(), "link"))
+        dene.backend.make_fifo(dene.paths.join(src.clone(), "pipe"), 0o666u32)?
+        dene.test_support.mkdir_path(dene.paths.join(src.clone(), "sub"))?
+        dene.test_support.write_path(dene.paths.join(src.clone(), "sub/inner.txt"), "inner")?
+        let dst = dene.paths.join(root.clone(), "dst")
+        let handle = dene.backend.create_snapshot_inner(src.clone(), dst.clone(), [], false)?
+        for i in [0u64, 1u64, 2u64, 299u64] {
+            let path = dene.paths.join(dst, "f${bu_pad3(i)}.txt")
+            assert dene.test_support.read_path(path.clone()) == .Some("data-${i}".clone())
+            match dene.test_support.file_mode(path.clone()) {
+                .Some(m) => assert (m & 0o777u32) == modes[i % 3u64],
+                .None => assert false,
+            }
+        }
+        assert dene.test_support.read_link_path(dene.paths.join(dst.clone(), "link")) == .Some("f000.txt")
+        assert dene.test_support.is_fifo(dene.paths.join(dst.clone(), "pipe"))
+        assert dene.test_support.read_path(dene.paths.join(dst.clone(), "sub/inner.txt")) == .Some("inner")
+        dene.backend.SnapshotHandle.destroy_if_owned(handle)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "whole_clone_removes_sockets_and_replaces_excluded_file" {
+    if std.os.macos() {
+        let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-wc") }
+        let p = fix.p.clone()
+        provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+            let root = dene.paths.join(p.dir.clone(), "r")
+            let src = dene.paths.join(root.clone(), "s")
+            dene.test_support.mkdir_path(src.clone())?
+            dene.test_support.write_path(dene.paths.join(src.clone(), "f.txt"), "data")?
+            dene.test_support.write_path(dene.paths.join(src.clone(), "skip.txt"), "skip")?
+            let lfd_res: Result<std.os.Fd, std.os.Errno> = try {
+                .Ok(std.os.unix_listen(dene.paths.join(src.clone(), "sock"), 1i32)?)
+            } catch {
+                e => .Err(e),
+            }
+            let lfd: std.os.Fd = match lfd_res {
+                .Ok(v) => v,
+                .Err(_) => { assert false; return },
+            }
+            let dst = dene.paths.join(root.clone(), "d")
+            let snap_res: Result<dene.backend.SnapshotHandle, dene.error.Error> = try {
+                .Ok(dene.backend.create_snapshot_inner(src.clone(), dst.clone(), ["skip.txt"], false)?)
+            } catch {
+                e => .Err(e),
+            }
+            std.os.close_quiet(move lfd)
+            let handle = match snap_res {
+                .Ok(h) => h,
+                .Err(_) => { assert false; return },
+            }
+            assert dene.test_support.read_path(dene.paths.join(dst.clone(), "f.txt")) == .Some("data")
+            assert !bu_lstat_exists(dene.paths.join(dst.clone(), "sock"))
+            assert dene.test_support.read_link_path(dene.paths.join(dst.clone(), "skip.txt")) == .Some(dene.paths.join(src.clone(), "skip.txt"))
+            dene.backend.SnapshotHandle.destroy_if_owned(handle)
+            dene.test_support.remove_path(root)
+        }
+    } else {
+        assert std.os.linux()
+    }
+}
+
+test "whole_clone_fixup_failure_falls_back_to_copy" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-whole-ro") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let src = dene.paths.join(root.clone(), "src")
+        let ro = dene.paths.join(src.clone(), "ro")
+        dene.test_support.mkdir_path(ro.clone())?
+        dene.test_support.write_path(dene.paths.join(src.clone(), "normal.txt"), "ok")?
+        dene.test_support.write_path(dene.paths.join(ro.clone(), "inner.txt"), "inner")?
+        dene.test_support.chmod_path(ro.clone(), 0o555u32)
+        let dst = dene.paths.join(root.clone(), "dst")
+        let handle = dene.backend.create_snapshot_inner(src.clone(), dst.clone(), ["ro"], false)?
+        assert dene.test_support.read_path(dene.paths.join(dst.clone(), "normal.txt")) == .Some("ok")
+        assert dene.test_support.read_link_path(dene.paths.join(dst.clone(), "ro")) == .Some(dene.paths.join(src.clone(), "ro"))
+        dene.test_support.chmod_path(ro, 0o755u32)
+        dene.backend.SnapshotHandle.destroy_if_owned(handle)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "descend_exec_path_handles_kinds_when_target_inside_source" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-descend") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let src = dene.paths.join(root.clone(), "src")
+        dene.test_support.mkdir_path(dene.paths.join(src.clone(), "sub/nested"))?
+        dene.test_support.mkdir_path(dene.paths.join(src.clone(), "cache"))?
+        dene.test_support.write_path(dene.paths.join(src.clone(), "f.txt"), "root-file")?
+        dene.test_support.write_path(dene.paths.join(src.clone(), "sub/inner.txt"), "inner")?
+        dene.test_support.write_path(dene.paths.join(src.clone(), "sub/skipme.txt"), "skip")?
+        dene.test_support.write_path(dene.paths.join(src.clone(), "sub/nested/deep.txt"), "deep")?
+        dene.test_support.write_path(dene.paths.join(src.clone(), "cache/x.txt"), "cached")?
+        dene.test_support.symlink("f.txt", dene.paths.join(src.clone(), "link"))
+        dene.backend.make_fifo(dene.paths.join(src.clone(), "pipe"), 0o666u32)?
+        let dst = dene.paths.join(src.clone(), "sandbox")
+        let handle = dene.backend.create_snapshot_inner(
+            src.clone(), dst.clone(), ["cache", "sub/skipme.txt"], false,
+        )?
+        assert dene.test_support.read_path(dene.paths.join(dst.clone(), "f.txt")) == .Some("root-file")
+        assert dene.test_support.read_path(dene.paths.join(dst.clone(), "sub/inner.txt")) == .Some("inner")
+        assert dene.test_support.read_path(dene.paths.join(dst.clone(), "sub/nested/deep.txt")) == .Some("deep")
+        assert dene.test_support.read_link_path(dene.paths.join(dst.clone(), "cache")) == .Some(dene.paths.join(src.clone(), "cache"))
+        assert dene.test_support.read_link_path(dene.paths.join(dst.clone(), "sub/skipme.txt")) == .Some(dene.paths.join(src.clone(), "sub/skipme.txt"))
+        assert dene.test_support.read_link_path(dene.paths.join(dst.clone(), "link")) == .Some("f.txt")
+        assert dene.test_support.is_fifo(dene.paths.join(dst.clone(), "pipe"))
+        assert !bu_lstat_exists(dene.paths.join(dst.clone(), "sandbox"))
+        dene.backend.SnapshotHandle.destroy_if_owned(handle)
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "reap_sync_removes_unreadable_tree" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-reap") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        dene.test_support.mkdir_path(dene.paths.join(root.clone(), "sub/deep"))?
+        dene.test_support.write_path(dene.paths.join(root.clone(), "sub/deep/f.txt"), "x")?
+        dene.test_support.chmod_path(dene.paths.join(root.clone(), "sub/deep"), 0u32)
+        dene.test_support.chmod_path(dene.paths.join(root.clone(), "sub"), 0u32)
+        dene.backend.reap_sync(root.clone())
+        assert !dene.test_support.path_exists(root.clone())
+        dene.test_support.mkdir_path(dene.paths.join(root.clone(), "sub/deep"))?
+        dene.test_support.write_path(dene.paths.join(root.clone(), "sub/deep/f.txt"), "x")?
+        dene.test_support.chmod_path(dene.paths.join(root.clone(), "sub/deep"), 0u32)
+        dene.backend.remove_tree_fast(root.clone())
+        assert !dene.test_support.path_exists(root.clone())
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "copies_content_and_permissions" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-fallback") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        dene.test_support.mkdir_path(root.clone())?
+        let src = dene.paths.join(root.clone(), "src.bin")
+        let dst = dene.paths.join(root.clone(), "dst.bin")
+        dene.test_support.write_path(src.clone(), "payload")?
+        dene.test_support.chmod_path(src.clone(), 0o640u32)
+        dene.backend.fallback_clone_file(src, dst.clone())?
+        match dene.test_support.read_path_bytes(dst.clone()) {
+            .Some(bytes) => assert std.bytes.eq(bytes.view_of(), std.bytes.of_str("payload").view_of()),
+            .None => assert false,
+        }
+        match dene.test_support.file_mode(dst) {
+            .Some(m) => assert (m & 0o777u32) == 0o640u32,
+            .None => assert false,
+        }
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "cloned_file_keeps_source_permissions" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-lcow") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        dene.test_support.mkdir_path(root.clone())?
+        let src = dene.paths.join(root.clone(), "tool.sh")
+        let dst = dene.paths.join(root.clone(), "copy.sh")
+        dene.test_support.write_path(src.clone(), "#!/bin/sh\n")?
+        dene.test_support.chmod_path(src.clone(), 0o751u32)
+        dene.backend.clone_one_file(src, dst.clone())?
+        assert dene.test_support.read_path(dst.clone()) == .Some("#!/bin/sh\n")
+        match dene.test_support.file_mode(dst) {
+            .Some(m) => assert (m & 0o777u32) == 0o751u32,
+            .None => assert false,
+        }
+        dene.test_support.remove_path(root)
+    }
+}
+
+test "nul_in_paths_is_invalid_input" {
+    if std.os.macos() {
+        let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-nul") }
+        let p = fix.p.clone()
+        provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+            let _ = p
+            let bad = bu_nul_path()
+            let r1: Result<(), dene.error.Error> = try {
+                .Ok(dene.backend.macos_clone_file(bad.clone(), "/tmp/dene-dst")?)
+            } catch {
+                e => .Err(e),
+            }
+            match r1 {
+                .Err(e) => match e {
+                    dene.error.Error.Io { kind, path: _ } => assert kind is .Invalid,
+                    dene.error.Error.Msg { .. } => assert false,
+                },
+                .Ok(_) => assert false,
+            }
+            let r2: Result<(), dene.error.Error> = try {
+                .Ok(dene.backend.macos_clone_file("/tmp/dene-src", bad.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match r2 {
+                .Err(e) => match e {
+                    dene.error.Error.Io { kind, path: _ } => assert kind is .Invalid,
+                    dene.error.Error.Msg { .. } => assert false,
+                },
+                .Ok(_) => assert false,
+            }
+        }
+    } else {
+        assert std.os.linux()
+    }
+}
+
+test "overlay_paths_safe_rejects_option_breakers" {
+    assert dene.backend.overlay_paths_safe(["/tmp/a/b"])
+    assert !dene.backend.overlay_paths_safe(["/tmp/a,b"])
+    assert !dene.backend.overlay_paths_safe(["/tmp/a:b"])
+    assert !dene.backend.overlay_paths_safe(["/tmp/a b"])
+    assert !dene.backend.overlay_paths_safe(["/tmp/ok", "/tmp/bad\npath"])
+}
+
+test "mountinfo_matches_exact_mountpoint_field" {
+    let info = "36 35 98:0 / /mnt/slhower rw\n37 36 0:32 / /mnt/slhower/sub rw\n"
+    assert dene.backend.mountinfo_contains(info.clone(), "/mnt/slhower")
+    assert !dene.backend.mountinfo_contains(info.clone(), "/mnt/slhowe")
+    assert !dene.backend.mountinfo_contains(info.clone(), "/mnt")
+    assert !dene.backend.mountinfo_contains("", "/mnt/slhower")
+}
+
+test "find_binary_searches_path_and_absolute" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } { dene.test_support.fixture("bu-overlay") }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let root = dene.paths.join(p.dir.clone(), "r")
+        let a = dene.paths.join(root.clone(), "a")
+        let b = dene.paths.join(root.clone(), "b")
+        dene.test_support.mkdir_path(a.clone())?
+        dene.test_support.mkdir_path(b.clone())?
+        let tool = dene.paths.join(b.clone(), "fuse-overlayfs")
+        dene.test_support.write_path(tool.clone(), "#!/bin/sh\n")?
+        dene.test_support.chmod_path(tool.clone(), 0o755u32)
+        let path = "${a}:${b}"
+        assert dene.backend.find_binary_in("fuse-overlayfs", .Some(path)) == .Some(tool.clone())
+        assert dene.backend.find_binary_in(tool.clone(), .None) == .Some(tool.clone())
+        let empty = "${a}"
+        assert dene.backend.find_binary_in("fuse-overlayfs", .Some(empty)) == .None
+        assert dene.backend.find_binary_in("fuse-overlayfs", .Some("")) == .None
+        dene.test_support.remove_path(root)
+    }
+}

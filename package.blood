@@ -1,0 +1,23 @@
+Package {
+    name: "dene"
+    version: "0.1.0"
+    src: "src"
+    entry: "dene.main"
+    ffi: Ffi { symbols: ["clonefile", "mkfifo", "geteuid", "kill", "chmod", "link", "dene_signal_*"] }
+    deps: [
+        Dep { name: "natives", source: .Path { path: "natives" }, allow_ffi: true }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "lz4", source: .Blood }
+        Dep {
+            name: "diff"
+            source: .Blood
+            allow_ffi: true
+            allow_callbacks: [
+                "blood_diff_abi_version", "blood_diff_unified", "blood_diff_patch",
+                "blood_diff_lines", "blood_edit_find", "blood_edit_replace",
+                "blood_differ_new", "blood_differ_lines", "blood_differ_unified",
+                "blood_differ_free"
+            ]
+        }
+    ]
+}

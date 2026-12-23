@@ -1,0 +1,80 @@
+fn oc_unwrap_s(r: Result<str, str>) -> str {
+    match r { .Ok(v) => v.clone(), .Err(_) => { assert false; "".clone() } }
+}
+
+test "opencode_paths_and_version_helpers" {
+    let home = "/home/u"
+    assert dene.agent.opencode.config_dir(.Some(home.clone()), .Some("/xdg")) == .Some("/xdg/opencode")
+    assert dene.agent.opencode.config_dir(.Some(home.clone()), .Some("relative")) == .Some("/home/u/.config/opencode")
+    assert dene.agent.opencode.config_dir(.Some(home.clone()), .Some("")) == .Some("/home/u/.config/opencode")
+    assert dene.agent.opencode.config_dir(.Some(home.clone()), .None) == .Some("/home/u/.config/opencode")
+    assert dene.agent.opencode.config_dir(.None, .None) == .None
+    let cwd = "/work/proj"
+    assert oc_unwrap_s(dene.agent.opencode.plugin_path(false, cwd.clone(), .Some(home.clone()), .None)) == "/work/proj/.opencode/plugins/dene.ts"
+    assert oc_unwrap_s(dene.agent.opencode.plugin_path(true, cwd.clone(), .Some(home.clone()), .None)) == "/home/u/.config/opencode/plugins/dene.ts"
+    assert dene.agent.opencode.plugin_path(true, cwd.clone(), .None, .None).is_err()
+    assert dene.agent.opencode.parse_opencode_version("opencode v2.5.1") == .Some((2u32, 5u32, 1u32))
+    assert dene.agent.opencode.parse_opencode_version("1.18.29") == .Some((1u32, 18u32, 29u32))
+    assert dene.agent.opencode.parse_opencode_version("garbage") == .None
+    assert dene.agent.opencode.parse_opencode_version("1.2") == .None
+    assert !dene.agent.opencode.opencode_supported((1u32, 18u32, 28u32))
+    assert dene.agent.opencode.opencode_supported((1u32, 18u32, 29u32))
+    assert dene.agent.opencode.opencode_supported((2u32, 0u32, 0u32))
+}
+
+test "version_of_binary_runs_and_parses" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("oc-version")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let script = dene.paths.join(p.dir.clone(), "opencode")
+        dene.test_support.write_path(script.clone(), "#!/bin/sh\necho 'opencode v1.19.2'\n")?
+        dene.test_support.chmod_path(script.clone(), 0o755u32)
+        assert dene.agent.opencode.version_of_binary(script) == .Some((1u32, 19u32, 2u32))
+        assert dene.agent.opencode.version_of_binary(dene.paths.join(p.dir.clone(), "missing")) == .None
+    }
+}
+
+test "find_in_path_searches_in_order" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("oc-findpath")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.mkdir(p.clone(), "a")?
+        dene.test_support.mkdir(p.clone(), "b")?
+        dene.test_support.write(p.clone(), "b/opencode", "#!/bin/sh\n")?
+        let path = "${p.dir.clone()}/a:${p.dir.clone()}/b"
+        assert dene.agent.opencode.find_in_path("opencode", .Some(path.clone())) == .Some("${p.dir.clone()}/b/opencode")
+        assert dene.agent.opencode.find_in_path("opencode", .None) == .None
+        assert dene.agent.opencode.find_in_path("missing-tool", .Some(path)) == .None
+    }
+}
+
+test "instructions_paths_per_agent_and_scope" {
+    let home = "/home/u"
+    let xdg = "/xdg"
+    let cc = dene.agent.Ctx { cwd: "/work/proj", global: false, home: .Some(home.clone()), xdg: .None, codex_home: .None, copilot_home: .None }
+    assert oc_unwrap_s(dene.agent.instructions_path(.Claude, cc.clone())) == "/work/proj/CLAUDE.md"
+    let cg = dene.agent.Ctx { cwd: "/work/proj", global: true, home: .Some(home.clone()), xdg: .None, codex_home: .None, copilot_home: .None }
+    assert oc_unwrap_s(dene.agent.instructions_path(.Claude, cg.clone())) == "/home/u/.claude/CLAUDE.md"
+    assert oc_unwrap_s(dene.agent.instructions_path(.Codex, cc.clone())) == "/work/proj/AGENTS.md"
+    assert oc_unwrap_s(dene.agent.instructions_path(.Codex, cg.clone())) == "/home/u/.codex/AGENTS.md"
+    assert oc_unwrap_s(dene.agent.instructions_path(.Copilot, cc.clone())) == "/work/proj/.github/copilot-instructions.md"
+    assert oc_unwrap_s(dene.agent.instructions_path(.Copilot, cg.clone())) == "/home/u/.copilot/copilot-instructions.md"
+    assert oc_unwrap_s(dene.agent.instructions_path(.Cursor, cc.clone())) == "/work/proj/.cursor/rules/dene.mdc"
+    assert dene.agent.instructions_path(.Cursor, cg.clone()).is_err()
+    assert oc_unwrap_s(dene.agent.instructions_path(.OpenCode, cc.clone())) == "/work/proj/AGENTS.md"
+    let cx = dene.agent.Ctx { cwd: "/work/proj", global: true, home: .Some(home.clone()), xdg: .Some(xdg), codex_home: .None, copilot_home: .None }
+    assert oc_unwrap_s(dene.agent.instructions_path(.OpenCode, cx)) == "/xdg/opencode/AGENTS.md"
+    let cn = dene.agent.Ctx { cwd: "/work/proj", global: true, home: .None, xdg: .None, codex_home: .None, copilot_home: .None }
+    assert dene.agent.instructions_path(.Claude, cn.clone()).is_err()
+    assert dene.agent.instructions_path(.Codex, cn.clone()).is_err()
+    assert dene.agent.instructions_path(.Copilot, cn.clone()).is_err()
+    assert dene.agent.instructions_path(.OpenCode, cn).is_err()
+    let wch = dene.agent.Ctx { cwd: "/work/proj", global: true, home: .None, xdg: .None, codex_home: .Some("/cc"), copilot_home: .None }
+    assert oc_unwrap_s(dene.agent.instructions_path(.Codex, wch)) == "/cc/AGENTS.md"
+    let wcp = dene.agent.Ctx { cwd: "/work/proj", global: true, home: .None, xdg: .None, codex_home: .None, copilot_home: .Some("/cp") }
+    assert oc_unwrap_s(dene.agent.instructions_path(.Copilot, wcp)) == "/cp/copilot-instructions.md"
+}

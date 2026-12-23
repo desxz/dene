@@ -1,0 +1,359 @@
+/// Checkpoint store: private roots, content-addressed blobs, budget eviction,
+/// and garbage collection.
+namespace dene.checkpoint.store
+
+pub fn ensure_store() -> str needs { dene.Host } fails { dene.error.Error } {
+    let workspaces: str = dene.paths.join(dene.fs.temp_dir(), "dene_workspaces")
+    let rooted: Result<(), dene.error.Error> = try {
+        dene.backend.ensure_private_sandbox_root(workspaces.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(dene.error.Error.msg("cannot create checkpoint store: ${dene.error.Error.text(e)}")),
+    }
+    match rooted {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    let root: str = dene.paths.join(workspaces, "checkpoints")
+    ensure_private_dir(root.clone())?
+    ensure_private_dir(dene.paths.join(root.clone(), "blobs"))?
+    root
+}
+
+pub fn ensure_private_dir(path: str) -> () needs { dene.Host } fails { dene.error.Error } {
+    let got: Result<std.sys.Stat, dene.error.Error> = try {
+        .Ok(dene.fs.stat(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(st) => {
+            if st.kind is .Symlink || !(st.kind is .Dir) {
+                fail dene.error.Error.msg("checkpoint store ${path} is not a usable directory")
+            }
+            if (st.mode.to_u32() & 0o777u32) != 0o700u32 {
+                let ch: Result<(), dene.error.Error> = try {
+                    dene.sys.chmod(path.clone(), 0o700u32)?
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                }
+                match ch { .Ok(_) => (), .Err(_) => () }
+            }
+            ()
+        },
+        .Err(e) => {
+            if !dene.error.Error.is_not_found(e) {
+                fail dene.error.Error.msg("cannot create checkpoint store: ${dene.error.Error.text(e)}")
+            }
+            let made: Result<(), dene.error.Error> = try {
+                dene.fs.make_dir_all(path.clone())?
+                .Ok(())
+            } catch {
+                er => .Err(dene.error.Error.msg("cannot create checkpoint store: ${dene.error.Error.text(er)}")),
+            }
+            match made {
+                .Ok(_) => ensure_private_dir(path)?
+                .Err(er) => fail er,
+            }
+        },
+    }
+}
+
+pub fn blob_path(root: str, hash: str) -> str {
+    let shard: str = if hash.len() >= 2u64 { hash[0..2].clone() } else { "invalid" }
+    dene.paths.join(dene.paths.join(root, "blobs"), dene.paths.join(shard, hash))
+}
+
+pub fn materialize_blob(root: str, src: str, mut shards: std.Set<str>) -> Option<str> needs { dene.Host } {
+    let hash: Option<str> = dene.sha256.hash_file_hex(src.clone())
+    match hash {
+        .None => .None,
+        .Some(h) => materialize_blob_with_hash(root, src, h, mut shards),
+    }
+}
+
+pub fn materialize_blob_with_hash(
+    root: str,
+    src: str,
+    hash: str,
+    mut shards: std.Set<str>,
+) -> Option<str> needs { dene.Host } {
+    let dst: str = blob_path(root.clone(), hash.clone())
+    let shard: str = match dene.paths.parent(dst.clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let shard_ok: Result<(), dene.error.Error> = try {
+        ensure_shard(shard.clone(), mut shards)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match shard_ok {
+        .Err(_) => return .None,
+        .Ok(_) => (),
+    }
+    let pid: u32 = std.sys.Process.pid()
+    let seq: u64 = std.sys.Clock.now()
+    let tmp: str = dene.paths.join(shard, ".tmp-${hash}-${pid}-${seq}")
+    let cloned: Result<(), dene.error.Error> = try {
+        dene.backend.clone_one_file(src, tmp.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match cloned {
+        .Err(_) => {
+            dene.fs.remove_quiet(tmp)
+            return .None
+        },
+        .Ok(_) => (),
+    }
+    let renamed: Result<(), dene.error.Error> = try {
+        dene.fs.rename(tmp.clone(), dst.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match renamed {
+        .Ok(_) => .Some(hash.clone()),
+        .Err(_) => {
+            dene.fs.remove_quiet(tmp)
+            .None
+        },
+    }
+}
+
+pub fn ensure_shard(shard: str, mut shards: std.Set<str>) -> () needs { dene.Host } fails { dene.error.Error } {
+    if shards.contains(shard.clone()) {
+        return
+    }
+    let _ = shards.insert(shard.clone())
+    let made: Result<(), dene.error.Error> = try {
+        dene.fs.make_dir_all(shard.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match made {
+        .Ok(_) => (),
+        .Err(e) => {
+            let _ = shards.remove(shard.clone())
+            fail e
+        },
+    }
+}
+
+pub fn blob_files(root: str) -> Vec<str> needs { dene.Host } {
+    let out: Vec<str> = []
+    let blobs: str = dene.paths.join(root, "blobs")
+    let dirs: Result<Vec<std.sys.DirEntry>, dene.error.Error> = try {
+        .Ok(dene.fs.list(blobs.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match dirs {
+        .Err(_) => out.clone(),
+        .Ok(shards) => {
+            for shard in shards {
+                let name: str = shard.name.clone()
+                if name == "packs" { continue }
+                let shard_path: str = dene.paths.join(blobs, name)
+                let files: Result<Vec<std.sys.DirEntry>, dene.error.Error> = try {
+                    .Ok(dene.fs.list(shard_path.clone())?)
+                } catch {
+                    e => .Err(e),
+                }
+                match files {
+                    .Err(_) => (),
+                    .Ok(entries) => {
+                        for entry in entries {
+                            let fname: str = entry.name.clone()
+                            if fname.starts_with(".tmp-") { continue }
+                            out.push(dene.paths.join(shard_path, fname))
+                        }
+                    },
+                }
+            }
+            out
+        },
+    }
+}
+
+pub fn store_pack_files(root: str) -> Vec<str> needs { dene.Host } {
+    dene.checkpoint.pack.pack_files(root)
+}
+
+pub fn blob_bytes(root: str) -> u64 needs { dene.Host } {
+    let files: Vec<str> = blob_files(root.clone())
+    for p in store_pack_files(root) { files.push(p.clone()) }
+    let total: u64 = 0u64
+    for path in files {
+        let st: Result<std.sys.Stat, dene.error.Error> = try {
+            .Ok(dene.fs.stat(path.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        match st {
+            .Ok(v) => total += v.len,
+            .Err(_) => (),
+        }
+    }
+    total
+}
+
+pub fn gc_blobs(root: str) needs { dene.Host } {
+    let reachable: std.Set<str> = std.Set.new<str>()
+    let reachable_packs: std.Set<u64> = std.Set.new<u64>()
+    let metas: Vec<(str, dene.checkpoint.Meta)> = dene.checkpoint.read_metas(root.clone())
+    for pair in metas {
+        let (id, meta) = pair
+        let loaded: Result<dene.checkpoint.manifest.Manifest, dene.error.Error> = try {
+            .Ok(dene.checkpoint.manifest.load_manifest(root, id.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        match loaded {
+            .Err(_) => return,
+            .Ok(manifest) => {
+                for entry in manifest.upserts {
+                    if entry.hash.len() > 0u64 {
+                        let _ = reachable.insert(entry.hash.clone())
+                    }
+                    if entry.pack != 0u64 {
+                        let _ = reachable_packs.insert(entry.pack)
+                    }
+                }
+            },
+        }
+    }
+    for path in blob_files(root.clone()) {
+        let name: str = match dene.paths.file_name(path.clone()) {
+            .Some(v) => v,
+            .None => "",
+        }
+        if !reachable.contains(name.clone()) {
+            dene.fs.remove_quiet(path)
+        }
+    }
+    for path in store_pack_files(root) {
+        let stem: Option<str> = dene.paths.file_stem(path.clone())
+        let pid_opt: Option<u64> = match stem {
+            .Some(s) => parse_hex_u64(s),
+            .None => .None,
+        }
+        let keep: bool = match pid_opt {
+            .Some(id) => reachable_packs.contains(id),
+            .None => false,
+        }
+        if !keep {
+            dene.fs.remove_quiet(path)
+        }
+    }
+}
+
+fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let val: u64 = 0u64
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+            else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10u64 }
+            else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10u64 }
+            else { return .None }
+        val = (val << 4u32) | d
+    }
+    .Some(val)
+}
+
+pub fn gc_throttled(root: str, min_interval_secs: u64) needs { dene.Host } {
+    gc_throttled_at(root, min_interval_secs, dene.checkpoint.now_secs())
+}
+
+pub fn gc_throttled_at(root: str, min_interval_secs: u64, now: u64) needs { dene.Host } {
+    let marker: str = dene.paths.join(root.clone(), ".gc-ts")
+    let fresh: bool = try {
+        let text: str = dene.fs.read_text(marker.clone())?
+        let ts_opt: Option<u64> = try {
+            .Some(std.num.parse_u64(text.trim())?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        match ts_opt {
+            .Some(ts) => now >= ts && (now - ts) < min_interval_secs,
+            .None => false,
+        }
+    } catch {
+        dene.error.Error.Io { .. } => false,
+        dene.error.Error.Msg { .. } => false,
+    }
+    if fresh {
+        return
+    }
+    gc_blobs(root.clone())
+    let pid: u32 = std.sys.Process.pid()
+    let tmp: str = dene.paths.join(root.clone(), ".gc-ts.tmp-${pid}")
+    let wrote: Result<(), dene.error.Error> = try {
+        dene.fs.write_str(tmp.clone(), "${now}")?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match wrote {
+        .Err(_) => (),
+        .Ok(_) => {
+            let ren: Result<(), dene.error.Error> = try {
+                dene.fs.rename(tmp.clone(), marker)?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            match ren {
+                .Ok(_) => (),
+                .Err(_) => dene.fs.remove_quiet(tmp),
+            }
+        },
+    }
+}
+
+pub fn evict_to_budget(root: str, budget: u64) needs { dene.Host } {
+    loop {
+        if blob_bytes(root) <= budget {
+            break
+        }
+        let metas: Vec<(str, dene.checkpoint.Meta)> = dene.checkpoint.read_metas(root)
+        let oldest: Option<(str, dene.checkpoint.Meta)> = .None
+        for pair in metas {
+            let (id, meta) = pair
+            if meta.origin != "run" && meta.origin != "turn" {
+                continue
+            }
+            match oldest.clone() {
+                .None => oldest = .Some((id.clone(), meta.clone())),
+                .Some((oid, ometa)) => {
+                    if dene.checkpoint.meta_less(id.clone(), meta.clone(), oid.clone(), ometa.clone()) {
+                        oldest = .Some((id.clone(), meta.clone()))
+                    }
+                },
+            }
+        }
+        match oldest {
+            .None => break,
+            .Some(pair) => {
+                let (id, meta) = pair
+                let dropped: Result<(), dene.error.Error> = if meta.kind == "full" {
+                    try { .Ok(dene.checkpoint.manifest.drop_full(root, meta.workspace.clone(), id.clone())?) } catch { e => .Err(e) }
+                } else {
+                    dene.checkpoint.manifest.remove_meta_files(root, id.clone())
+                    .Ok(())
+                }
+                match dropped {
+                    .Err(_) => break,
+                    .Ok(_) => gc_blobs(root),
+                }
+            },
+        }
+    }
+}

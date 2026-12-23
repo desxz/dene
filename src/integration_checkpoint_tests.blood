@@ -1,0 +1,773 @@
+fn ckpt_try_parse(s: str) -> Option<std.json.Value> {
+    let parsed: Result<std.json.Value, dene.error.Error> = try { .Ok(dene.json.parse(s)?) } catch { e => .Err(e) }
+    match parsed { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+fn ckpt_jget(v: std.json.Value, key: str) -> std.json.Value {
+    match dene.json.get(v, key.clone()) { .Some(x) => x, .None => std.json.Value.Null }
+}
+
+fn ckpt_has_line_prefix(text: str, prefix: str) -> bool {
+    let found: bool = false
+    for line in text.split("\n") {
+        if line.starts_with(prefix) {
+            found = true
+        }
+    }
+    found
+}
+
+fn ckpt_count_lines_prefix(text: str, prefix: str) -> u64 {
+    let count: u64 = 0u64
+    for line in text.split("\n") {
+        if line.starts_with(prefix) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+fn ckpt_path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match res { .Ok(st) => st.kind is .Dir, .Err(_) => false }
+}
+
+fn ckpt_remove_file(path: str) needs { std.sys.Fs } {
+    let _: bool = try { std.sys.Fs.remove(path.clone())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn ckpt_sibling(p: dene.test_support.Proj, name: str) -> dene.test_support.Proj {
+    let base: str = match dene.paths.parent(p.dir.clone()) {
+        .Some(v) => v,
+        .None => p.dir.clone(),
+    }
+    dene.test_support.Proj { dir: dene.paths.join(base, name.clone()), tmpdir: p.tmpdir.clone() }
+}
+
+fn ckpt_turn_payload(session_id: str, dir: str) -> str {
+    "{\"hook_event_name\": \"UserPromptSubmit\", \"session_id\": \"${session_id}\", \"cwd\": \"${dir}\"}"
+}
+
+test "checkpoint_create_list_restore_drop" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("checkpoint-basic")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "original\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "before"], "")
+        assert out.code == 0i32
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "before"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("already exists")
+        dene.test_support.write(p.clone(), "f.txt", "changed\n")?
+        dene.test_support.write(p.clone(), "added.txt", "new\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "list"], "")
+        assert out.code == 0i32
+        assert dene.test_support.combined(out.clone()).contains("before")
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "restore", "before", "--yes"], "")
+        assert out.code == 0i32
+        assert dene.test_support.read(p.clone(), "f.txt") == .Some("original\n")
+        assert !dene.test_support.exists(p.clone(), "added.txt")
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "drop", "before"], "")
+        assert out.code == 0i32
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "list"], "")
+        assert dene.test_support.combined(out.clone()).contains("no checkpoints")
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "restore", "before", "--yes"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("no checkpoint")
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "drop", "before"], "")
+        assert out.code == 1i32
+    }
+}
+
+test "checkpoint_restore_prompts_without_yes" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("checkpoint-prompt")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "original\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "base"], "")
+        assert out.code == 0i32
+        dene.test_support.write(p.clone(), "f.txt", "changed\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "restore", "base"], "n\n")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cancelled")
+        assert dene.test_support.read(p.clone(), "f.txt") == .Some("changed\n")
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "restore", "base"], "y\n")
+        assert out.code == 0i32
+        assert dene.test_support.read(p.clone(), "f.txt") == .Some("original\n")
+    }
+}
+
+test "checkpoint_scoped_to_workspace" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("checkpoint-scope")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "a\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "mine"], "")
+        assert out.code == 0i32
+        let other = ckpt_sibling(p.clone(), "checkpoint-scope-other")
+        dene.test_support.mkdir_path(other.dir.clone())?
+        let shared: str = p.tmpdir.clone()
+        let out = dene.test_support.dene_env(
+            other.clone(),
+            ["checkpoint", "restore", "mine", "--yes"],
+            [("TMPDIR", shared.clone())],
+            "",
+        )
+        assert out.code == 1i32
+        let out = dene.test_support.dene_env(
+            other.clone(),
+            ["checkpoint", "list"],
+            [("TMPDIR", shared.clone())],
+            "",
+        )
+        assert dene.test_support.combined(out.clone()).contains("no checkpoints")
+    }
+}
+
+test "checkpoint_default_label_and_corrupt_sidecars" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("checkpoint-default")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "x\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create"], "")
+        assert out.code == 0i32
+        let store: str = dene.paths.join(p.tmpdir.clone(), "dene_workspaces/checkpoints")
+        dene.test_support.write_path(dene.paths.join(store.clone(), "broken.json"), "not json")?
+        dene.test_support.mkdir_path(dene.paths.join(store.clone(), "dirsidecar.json"))?
+        dene.test_support.mkdir_path(dene.paths.join(store.clone(), "dene-9-9-9.json"))?
+        dene.test_support.write_path(dene.paths.join(store.clone(), "dene-9-9-8.json"), "not json")?
+        dene.test_support.write_path(dene.paths.join(store.clone(), "empty.json"), "{}\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "list"], "")
+        assert out.code == 0i32
+        assert dene.test_support.combined(out.clone()).contains("checkpoint-")
+    }
+}
+
+test "session_start_hook_creates_checkpoint" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("checkpoint-session")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "x\n")?
+        for agent in ["claude", "codex"] {
+            let payload = "{\"hook_event_name\": \"SessionStart\", \"session_id\": \"s/1\", \"source\": \"startup\", \"cwd\": \"${p.dir}\"}"
+            let out = dene.test_support.dene(p, ["hook", agent.clone()], payload)
+            assert out.code == 0i32
+            assert out.stdout.len() == 0u64
+        }
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "list"], "")
+        assert dene.test_support.combined(out.clone()).contains("session-s-1")
+        let payload = "{\"hook_event_name\": \"SessionStart\", \"session_id\": \"s/1\", \"source\": \"resume\"}"
+        let out = dene.test_support.dene(p.clone(), ["hook", "claude"], payload)
+        assert out.code == 0i32
+    }
+}
+
+test "checkpoint_replaced_blob_errors_and_drop_removes_link_only" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("checkpoint-replaced")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "x\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "base"], "")
+        assert out.code == 0i32
+        let store: str = dene.paths.join(p.tmpdir.clone(), "dene_workspaces/checkpoints")
+        let victim: str = dene.paths.join(p.tmpdir.clone(), "victim")
+        dene.test_support.mkdir_path(victim.clone())?
+        dene.test_support.write_path(dene.paths.join(victim.clone(), "keep.txt"), "keep\n")?
+        let blob: str = dene.paths.join(store.clone(), "blobs")
+        let shards = dene.test_support.list(p.clone(), blob.clone())
+        let blob_path: str = "";
+        for shard in shards {
+            if shard == "packs" { continue }
+            let shard_dir: str = dene.paths.join(blob, shard.clone())
+            let files = dene.test_support.list(p, shard_dir.clone())
+            if files.len() > 0u64 {
+                blob_path = dene.paths.join(shard_dir, files[0].clone())
+                break
+            }
+        }
+        assert blob_path.len() > 0u64
+        ckpt_remove_file(blob_path.clone())
+        dene.test_support.symlink(victim.clone(), blob_path.clone())
+        dene.test_support.write(p.clone(), "f.txt", "changed\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "restore", "base", "--yes"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("was replaced")
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "drop", "base"], "")
+        assert out.code == 0i32
+        assert dene.test_support.read_path(dene.paths.join(victim, "keep.txt")) == .Some("keep\n")
+    }
+}
+
+test "checkpoint_store_symlink_refused" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("checkpoint-store-link")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "x\n")?
+        let workspaces: str = dene.paths.join(p.tmpdir.clone(), "dene_workspaces")
+        dene.test_support.mkdir_path(workspaces.clone())?
+        let victim: str = dene.paths.join(p.tmpdir.clone(), "victim-store")
+        dene.test_support.mkdir_path(victim.clone())?
+        dene.test_support.symlink(victim.clone(), dene.paths.join(workspaces, "checkpoints"))
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "base"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("checkpoint store")
+        assert dene.test_support.list(p.clone(), victim.clone()).len() == 0u64
+    }
+}
+
+test "checkpoint_restore_apply_failure_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("checkpoint-restore-fail")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        dene.test_support.write(p.clone(), "sub/f.txt", "original\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "base"], "")
+        assert out.code == 0i32
+        dene.test_support.write(p.clone(), "sub/f.txt", "changed\n")?
+        let sub: str = dene.paths.join(p.dir.clone(), "sub")
+        dene.test_support.chmod_path(sub.clone(), 0o500u32)
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "restore", "base", "--yes"], "")
+        dene.test_support.chmod_path(sub, 0o755u32)
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("restore incomplete")
+    }
+}
+
+test "checkpoint_store_as_file_refused" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("checkpoint-store-file")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "x\n")?
+        dene.test_support.write_path(dene.paths.join(p.tmpdir.clone(), "dene_workspaces"), "not a dir")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "base"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("checkpoint store")
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "list"], "")
+        assert out.code == 1i32
+    }
+}
+
+test "checkpoint_create_unreadable_workspace_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("checkpoint-unreadable")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        dene.test_support.write(p.clone(), "locked/f.txt", "x\n")?
+        let locked: str = dene.paths.join(p.dir.clone(), "locked")
+        dene.test_support.chmod_path(locked.clone(), 0o000u32)
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "base"], "")
+        dene.test_support.chmod_path(locked, 0o755u32)
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("cannot create checkpoint")
+    }
+}
+
+test "checkpoint_drop_with_missing_tree" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("checkpoint-drop-missing-tree")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "x\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "base"], "")
+        assert out.code == 0i32
+        let store: str = dene.paths.join(p.tmpdir.clone(), "dene_workspaces/checkpoints")
+        let names = dene.test_support.list(p.clone(), store.clone())
+        let tree: str = "";
+        for name in names {
+            let candidate: str = dene.paths.join(store, name.clone())
+            if ckpt_path_is_dir(candidate.clone()) && !dene.test_support.is_symlink(candidate.clone()) {
+                tree = candidate
+                break
+            }
+        }
+        assert tree.len() > 0u64
+        dene.test_support.remove_path(tree)
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "drop", "base"], "")
+        assert out.code == 0i32
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "list"], "")
+        assert dene.test_support.combined(out.clone()).contains("no checkpoints")
+    }
+}
+
+test "undo_restores_latest_and_labeled" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("undo-basic")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "v1\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "first"], "")
+        assert out.code == 0i32
+        dene.test_support.write(p.clone(), "f.txt", "v2\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "second"], "")
+        assert out.code == 0i32
+        dene.test_support.write(p.clone(), "f.txt", "v3\n")?
+        let out = dene.test_support.dene(p.clone(), ["undo", "--yes"], "")
+        assert out.code == 0i32
+        assert dene.test_support.combined(out.clone()).contains("second")
+        assert dene.test_support.read(p.clone(), "f.txt") == .Some("v2\n")
+        let out = dene.test_support.dene(p.clone(), ["undo", "first", "--yes"], "")
+        assert out.code == 0i32
+        assert dene.test_support.read(p.clone(), "f.txt") == .Some("v1\n")
+        dene.test_support.write(p.clone(), "f.txt", "v9\n")?
+        let out = dene.test_support.dene(p.clone(), ["undo"], "y\n")
+        assert out.code == 0i32
+        assert dene.test_support.read(p.clone(), "f.txt") == .Some("v2\n")
+    }
+}
+
+test "undo_and_status_without_checkpoints_error" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("undo-empty")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        let out = dene.test_support.dene(p.clone(), ["undo", "--yes"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("no checkpoints")
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "status"], "")
+        assert out.code == 1i32
+    }
+}
+
+test "checkpoint_status_direction_and_clean" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("status-basic")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "keep.txt", "v1\n")?
+        dene.test_support.write(p.clone(), "gone.txt", "bye\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "base"], "")
+        assert out.code == 0i32
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "status", "base"], "")
+        assert out.code == 0i32
+        assert dene.test_support.combined(out.clone()).contains("no changes")
+        dene.test_support.write(p.clone(), "keep.txt", "v2\n")?
+        dene.test_support.write(p.clone(), "new.txt", "hi\n")?
+        dene.fs.remove(dene.paths.join(p.dir.clone(), "gone.txt"))?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "status", "base"], "")
+        assert out.code == 0i32
+        let text = dene.test_support.combined(out.clone())
+        assert text.contains("new.txt")
+        assert text.contains("gone.txt")
+        assert text.contains("keep.txt")
+        assert text.contains("A  new.txt")
+        assert text.contains("D  gone.txt")
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "status"], "")
+        assert out.code == 0i32
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "status", "nope"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("no checkpoint named")
+    }
+}
+
+test "user_prompt_submit_creates_turn_checkpoint_and_prunes" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("turn-checkpoints")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "x\n")?
+        for agent in ["claude", "codex"] {
+            let out = dene.test_support.dene(
+                p,
+                ["hook", agent.clone()],
+                ckpt_turn_payload("sess1", p.dir),
+            )
+            assert out.code == 0i32
+            assert out.stdout.len() == 0u64
+        }
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "list"], "")
+        assert dene.test_support.combined(out.clone()).contains("turn-sess1-")
+        for i in 0..25u64 {
+            dene.test_support.write(p, "f.txt", "x${i}\n")?
+            let out = dene.test_support.dene(
+                p,
+                ["hook", "claude"],
+                ckpt_turn_payload("sess1", p.dir),
+            )
+            assert out.code == 0i32
+        }
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "list"], "")
+        let text = dene.test_support.combined(out.clone())
+        assert ckpt_count_lines_prefix(text, "turn-sess1-") == 20u64
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["hook", "claude"],
+            "{\"hook_event_name\": \"UserPromptSubmit\", \"session_id\": \"nocwd\"}",
+        )
+        assert out.code == 0i32
+        assert out.stdout.len() == 0u64
+    }
+}
+
+test "user_prompt_submit_broken_store_stays_silent" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("turn-broken-store")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "x\n")?
+        dene.test_support.write_path(dene.paths.join(p.tmpdir.clone(), "dene_workspaces"), "not a dir")?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["hook", "claude"],
+            ckpt_turn_payload("s1", p.dir.clone()),
+        )
+        assert out.code == 0i32
+        assert out.stdout.len() == 0u64
+    }
+}
+
+test "user_prompt_submit_create_failure_stays_silent" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("turn-create-fails")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        dene.test_support.write(p.clone(), "locked/f.txt", "x\n")?
+        let locked: str = dene.paths.join(p.dir.clone(), "locked")
+        dene.test_support.chmod_path(locked.clone(), 0o000u32)
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["hook", "claude"],
+            ckpt_turn_payload("s1", p.dir.clone()),
+        )
+        dene.test_support.chmod_path(locked, 0o755u32)
+        assert out.code == 0i32
+        assert out.stdout.len() == 0u64
+    }
+}
+
+test "undo_duplicate_label_picks_newest_tree" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("undo-duplicate-label")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "v1\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "base"], "")
+        assert out.code == 0i32
+        dene.test_support.write(p.clone(), "f.txt", "v2-newer\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "second"], "")
+        assert out.code == 0i32
+        let store: str = dene.paths.join(p.tmpdir.clone(), "dene_workspaces/checkpoints")
+        let names = dene.test_support.list(p.clone(), store.clone())
+        let second_name: str = "";
+        let second_meta: std.json.Value = .Null
+        for name in names {
+            if !name.ends_with(".json") || name.contains("manifest") { continue }
+            let text = dene.test_support.read_path(dene.paths.join(store, name.clone())) ?? ""
+            match ckpt_try_parse(text) {
+                .Some(v) => {
+                    if dene.json.get_str(v.clone(), "label") == .Some("second") {
+                        second_name = name.clone()
+                        second_meta = v
+                    }
+                },
+                .None => (),
+            }
+        }
+        assert second_name.len() > 0u64
+        let second_id: str = second_name[0..second_name.len() - 5u64].clone()
+        let new_id: str = "dene-9-9999999999999999999-0"
+        let manifest_src: str = dene.paths.join(store.clone(), "${second_id}.manifest.json".clone())
+        let manifest_bytes: Vec<u8> = match dene.test_support.read_path_bytes(manifest_src) {
+            .Some(v) => v,
+            .None => { assert false; Vec.new<u8>() },
+        }
+        dene.test_support.write_path_bytes(
+            dene.paths.join(store.clone(), "${new_id}.manifest.json".clone()),
+            manifest_bytes,
+        )?
+        let meta = dene.json.set(second_meta.clone(), "label", .Str { value: "base" })
+        let meta = dene.json.set(meta, "created", std.json.Value.from_u64(9999999999u64))
+        dene.test_support.write_path(
+            dene.paths.join(store.clone(), "${new_id}.json".clone()),
+            dene.json.encode(meta),
+        )?
+        dene.test_support.write(p.clone(), "f.txt", "current\n")?
+        let out = dene.test_support.dene(p.clone(), ["undo", "base", "--yes"], "")
+        assert out.code == 0i32
+        assert dene.test_support.read(p.clone(), "f.txt") == .Some("v2-newer\n")
+    }
+}
+
+test "hook_empty_cwd_and_missing_session_id" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("turn-empty-cwd")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "x\n")?
+        let payload = "{\"hook_event_name\": \"UserPromptSubmit\", \"session_id\": \"emptycwd\", \"cwd\": \"\"}"
+        let out = dene.test_support.dene(p.clone(), ["hook", "claude"], payload)
+        assert out.code == 0i32
+        assert out.stdout.len() == 0u64
+        dene.test_support.write(p.clone(), "f.txt", "y\n")?
+        let payload = "{\"hook_event_name\": \"UserPromptSubmit\", \"cwd\": \"${p.dir.clone()}\"}"
+        let out = dene.test_support.dene(p.clone(), ["hook", "codex"], payload)
+        assert out.code == 0i32
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "list"], "")
+        let text = dene.test_support.combined(out.clone())
+        assert text.contains("turn-emptycwd-")
+        assert text.contains("turn--")
+    }
+}
+
+test "checkpoint_status_ignores_dotgit_churn" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("status-dotgit")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), ".git/HEAD", "ref: refs/heads/main\n")?
+        dene.test_support.write(p.clone(), "f.txt", "v1\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "base"], "")
+        assert out.code == 0i32
+        dene.test_support.write(p.clone(), ".git/HEAD", "ref: refs/heads/other\n")?
+        dene.test_support.write(p.clone(), "f.txt", "v2\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "status", "base"], "")
+        assert out.code == 0i32
+        let text = dene.test_support.combined(out.clone())
+        assert text.contains("f.txt")
+        assert !text.contains(".git")
+    }
+}
+
+test "undo_unknown_label_errors" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("undo-unknown-label")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "x\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "base"], "")
+        assert out.code == 0i32
+        let out = dene.test_support.dene(p.clone(), ["undo", "nope", "--yes"], "")
+        assert out.code == 1i32
+        assert dene.test_support.combined(out.clone()).contains("no checkpoint named")
+    }
+}
+
+test "run_apply_retains_undo_point" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("run-retain")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if !std.os.macos() { return }
+        dene.test_support.write(p.clone(), "f.txt", "v1\n")?
+        let out = dene.test_support.dene(p.clone(), ["run", "--apply", "--", "sh", "-c", "printf v2 > f.txt"], "")
+        assert out.code == 0i32
+        assert dene.test_support.read(p.clone(), "f.txt") == .Some("v2")
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "list"], "")
+        assert dene.test_support.combined(out.clone()).contains("run-")
+        let out = dene.test_support.dene(p.clone(), ["undo", "--yes"], "")
+        assert out.code == 0i32
+        assert dene.test_support.read(p.clone(), "f.txt") == .Some("v1\n")
+    }
+}
+
+test "run_no_retention_when_nothing_applied" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("run-no-retain")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "v1\n")?
+        let out = dene.test_support.dene(p.clone(), ["run", "--apply", "--", "true"], "")
+        assert out.code == 0i32
+        let out = dene.test_support.dene(p.clone(), ["run", "--discard", "--", "sh", "-c", "printf v2 > f.txt"], "")
+        assert out.code == 0i32
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--apply", "--", "sh", "-c", "printf v3 > f.txt; exit 1"],
+            "",
+        )
+        assert out.code == 1i32
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "list"], "")
+        let text = dene.test_support.combined(out.clone())
+        assert !ckpt_has_line_prefix(text, "run-")
+        assert dene.test_support.read(p.clone(), "f.txt") == .Some("v1\n")
+    }
+}
+
+test "run_keep_sandbox_skips_retention" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("run-keep-noretain")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "v1\n")?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--apply", "--keep-sandbox", "--", "sh", "-c", "printf v2 > f.txt"],
+            "",
+        )
+        assert out.code == 0i32
+        assert dene.test_support.combined(out.clone()).contains("Sandbox kept at")
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "list"], "")
+        let list_text = dene.test_support.combined(out.clone())
+        assert ckpt_has_line_prefix(list_text, "run-")
+    }
+}
+
+test "run_retention_delta_preserves_intervening_edits" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("run-delta")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "v1\n")?
+        dene.test_support.write(p.clone(), "other.txt", "keep me\n")?
+        let out = dene.test_support.dene(p.clone(), ["run", "--apply", "--", "sh", "-c", "printf v2 > f.txt"], "")
+        assert out.code == 0i32
+        dene.test_support.write(p.clone(), "other.txt", "user edit after run\n")?
+        let out = dene.test_support.dene(p.clone(), ["undo", "--yes"], "")
+        assert out.code == 0i32
+        assert dene.test_support.read(p.clone(), "f.txt") == .Some("v1\n")
+        assert dene.test_support.read(p.clone(), "other.txt") == .Some("user edit after run\n")
+    }
+}
+
+test "run_no_retain_flag_and_env" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("run-noretain")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "v1\n")?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--apply", "--no-retain", "--", "sh", "-c", "printf v2 > f.txt"],
+            "",
+        )
+        assert out.code == 0i32
+        let out = dene.test_support.dene_env(
+            p.clone(),
+            ["run", "--apply", "--", "sh", "-c", "printf v3 > f.txt"],
+            [("DENE_RUN_RETENTION", "0")],
+            "",
+        )
+        assert out.code == 0i32
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "list"], "")
+        let text = dene.test_support.combined(out.clone())
+        assert !ckpt_has_line_prefix(text, "run-")
+    }
+}
+
+test "run_quiet_retention_default_off_env_force_on" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("run-quiet-retain")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "v1\n")?
+        let out = dene.test_support.dene_env(
+            p.clone(),
+            ["run", "--apply", "--", "sh", "-c", "printf v2 > f.txt"],
+            [("DENE_QUIET", "1")],
+            "",
+        )
+        assert out.code == 0i32
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "list"], "")
+        assert !ckpt_has_line_prefix(dene.test_support.combined(out.clone()), "run-")
+        let out = dene.test_support.dene_env(
+            p.clone(),
+            ["run", "--apply", "--", "sh", "-c", "printf v3 > f.txt"],
+            [("DENE_QUIET", "1"), ("DENE_RUN_RETENTION", "1")],
+            "",
+        )
+        assert out.code == 0i32
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "list"], "")
+        assert ckpt_has_line_prefix(dene.test_support.combined(out.clone()), "run-")
+    }
+}
+
+test "run_keep_sandbox_still_retains_delta" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("run-keep-retains")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "v1\n")?
+        let out = dene.test_support.dene(
+            p.clone(),
+            ["run", "--apply", "--keep-sandbox", "--", "sh", "-c", "printf v2 > f.txt"],
+            "",
+        )
+        assert out.code == 0i32
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "list"], "")
+        assert ckpt_has_line_prefix(dene.test_support.combined(out.clone()), "run-")
+    }
+}
+
+test "checkpoint_status_warns_on_unreadable_workspace" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("status-locked")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        if dene.test_support.running_as_root() { return }
+        dene.test_support.write(p.clone(), "sub/keep.txt", "x\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "base"], "")
+        assert out.code == 0i32
+        dene.test_support.lock_dir(p.clone(), "sub")
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "status"], "")
+        dene.test_support.unlock_dir(p.clone(), "sub")
+        assert dene.test_support.combined(out.clone()).contains("could not be read")
+        assert dene.test_support.read(p.clone(), "sub/keep.txt") == .Some("x\n")
+    }
+}
+
+test "checkpoint_restore_corrupt_manifest_fails_safely" {
+    let fix = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        dene.test_support.fixture("corrupt-manifest")
+    }
+    let p = fix.p.clone()
+    provide { dene.test_support.TestBase, dene.vars.Fixed(move fix.vars), std.sys.Stdio.Capture } {
+        dene.test_support.write(p.clone(), "f.txt", "original\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "create", "base"], "")
+        assert out.code == 0i32
+        let store: str = dene.paths.join(p.tmpdir.clone(), "dene_workspaces/checkpoints")
+        let names = dene.test_support.list(p.clone(), store.clone())
+        for name in names {
+            if name.ends_with(".manifest.json") {
+                dene.test_support.write_path(dene.paths.join(store, name.clone()), "garbage")?
+            }
+        }
+        dene.test_support.write(p.clone(), "f.txt", "changed\n")?
+        let out = dene.test_support.dene(p.clone(), ["checkpoint", "restore", "base", "--yes"], "")
+        assert out.code != 0i32
+        assert dene.test_support.combined(out.clone()).contains("corrupt")
+        assert dene.test_support.read(p.clone(), "f.txt") == .Some("changed\n")
+    }
+}

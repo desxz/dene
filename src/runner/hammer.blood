@@ -1,0 +1,302 @@
+/// `dene hammer`: run a command N times in parallel pristine snapshots
+/// and report determinism / flakiness.
+namespace dene.runner.hammer
+
+pub struct RunResult {
+    pub run: u64,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+pub fn avg_duration_ms(results: Vec<RunResult>) -> u64 {
+    if results.len() == 0u64 {
+        return 0u64
+    }
+    let sum: u64 = 0u64
+    for r in results {
+        sum += r.duration_ms
+    }
+    sum / results.len()
+}
+
+fn any_failed_val(s: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    s.with(|a: std.sync.Atomic<u64>| -> bool { a.load(std.sync.Ordering.Acquire) != 0u64 })
+}
+
+fn next_run_no(s: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    s.with(|a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(1u64, std.sync.Ordering.SeqCst) })
+}
+
+fn mark_failed(s: std.sync.Shared<std.sync.Atomic<u64>>) {
+    s.with(|a: std.sync.Atomic<u64>| -> () { a.store(1u64, std.sync.Ordering.SeqCst) })
+}
+
+fn push_result(
+    s: std.sync.Shared<std.sync.Mutex<Vec<RunResult>>>,
+    r: RunResult,
+) {
+    std.sync.Shared.with_mutex<Vec<RunResult>, ()>(s, |mut list: Vec<RunResult>| {
+        list.push(r.clone())
+    })
+}
+
+fn snapshot_results(s: std.sync.Shared<std.sync.Mutex<Vec<RunResult>>>) -> Vec<RunResult> {
+    std.sync.Shared.with_mutex<Vec<RunResult>, Vec<RunResult>>(s, |mut list: Vec<RunResult>| {
+        let out: Vec<RunResult> = []
+        for r in list.clone() { out.push(r.clone()) }
+        out
+    })
+}
+
+pub fn run(args: dene.cli.HammerArgs) -> i32 needs { dene.Host } {
+    if args.runs == 0u64 {
+        return dene.runner.report_error("hammer", args.json, 2, "--runs must be at least 1")
+    }
+    let raw_source: str = dene.runner.current_workspace()
+    let source: str = dene.backend.canonicalize_or_self(raw_source)
+    let bypass: bool = !args.no_cache_bypass
+    let excludes: Vec<str> = dene.cache_bypass.snapshot_excludes(source.clone(), bypass)
+    let created: Result<dene.backend.SnapshotHandle, dene.error.Error> = try {
+        .Ok(dene.backend.create_snapshot(source.clone(), dene.backend.unique_sandbox_path(), excludes.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    let base: dene.backend.SnapshotHandle = match created {
+        .Ok(h) => h,
+        .Err(e) => {
+            return dene.runner.report_error("hammer", args.json, 1, "cannot create base snapshot: ${dene.error.Error.text(e)}")
+        },
+    }
+    defer { dene.backend.SnapshotHandle.destroy_if_owned(base.clone()) }
+    let total_runs: u64 = args.runs
+    let fail_fast: bool = args.fail_fast
+    let default_jobs: u64 = {
+        let cores: u64 = std.os.cpu_count()
+        let half: u64 = cores / 2u64
+        if half < 1u64 { 1u64 } else { half }
+    }
+    let raw_jobs: u64 = match args.jobs {
+        .Some(v) => v,
+        .None => default_jobs,
+    }
+    let jobs: u64 = std.num.clamp<u64>(raw_jobs, 1u64, total_runs)
+    let next: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1u64)
+    let any_failed: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let results: std.sync.Shared<std.sync.Mutex<Vec<RunResult>>> =
+        std.sync.Shared.new_mutex<Vec<RunResult>>(Vec.new<RunResult>())
+    let base_shared: std.sync.Shared<std.sync.Mutex<dene.backend.SnapshotHandle>> =
+        std.sync.Shared.new_mutex<dene.backend.SnapshotHandle>(base.clone())
+    let timeout_ns: Option<u64> = dene.runner.single.secs_to_nanos(args.timeout)
+    let timeout_secs: u64 = match args.timeout {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    let command: Vec<str> = args.command.clone()
+    let no_network: bool = args.no_network
+    std.tasks.parallel_for(jobs, |_worker_idx: u64| {
+        let worker: Option<dene.backend.SnapshotHandle> = .None
+        loop {
+            if dene.signal.pending() {
+                dene.signal.clear()
+                dene.state.State.set_interrupted()
+                dene.runner.interrupt_children()
+            }
+            if dene.state.State.interrupted() || (fail_fast && any_failed_val(any_failed)) {
+                break
+            }
+            let run_no: u64 = next_run_no(next)
+            if run_no > total_runs {
+                break
+            }
+            let base_copy: dene.backend.SnapshotHandle =
+                std.sync.Shared.with_mutex<dene.backend.SnapshotHandle, dene.backend.SnapshotHandle>(
+                    base_shared, |mut b: dene.backend.SnapshotHandle| -> dene.backend.SnapshotHandle { b.clone() },
+                )
+            let reset_ok: bool = match worker.clone() {
+                .Some(w) => dene.backend.reset_worker(base_copy.clone(), w, excludes.clone()),
+                .None => false,
+            }
+            if !reset_ok {
+                match worker.clone() {
+                    .Some(old) => dene.backend.SnapshotHandle.destroy_if_owned(old),
+                    .None => (),
+                }
+                let made: Result<dene.backend.SnapshotHandle, dene.error.Error> = try {
+                    .Ok(dene.backend.create_snapshot(base_copy.path.clone(), dene.backend.unique_sandbox_path(), excludes.clone())?)
+                } catch {
+                    e => .Err(e),
+                }
+                match made {
+                    .Ok(h) => {
+                        worker = .Some(h)
+                    },
+                    .Err(e) => {
+                        mark_failed(any_failed)
+                        push_result(results, RunResult {
+                            run: run_no,
+                            exit_code: 1,
+                            duration_ms: 0u64,
+                            stdout: "",
+                            stderr: "snapshot failed: ${dene.error.Error.text(e)}",
+                        })
+                        continue
+                    },
+                }
+            }
+            let worker_val: dene.backend.SnapshotHandle = match worker.clone() {
+                .Some(w) => w,
+                .None => continue,
+            }
+            let env: Vec<(str, str)> = dene.runner.command_env(source.clone(), worker_val.path.clone(), bypass)
+            let started: u64 = std.sys.Clock.now()
+            let ran: Result<dene.runner.Captured, dene.error.Error> = try {
+                .Ok(dene.runner.run_capture(command.clone(), worker_val.path.clone(), env, timeout_ns, no_network)?)
+            } catch {
+                e => .Err(e),
+            }
+            let code: i32 = 0i32
+            let stdout: str = ""
+            let stderr: str = ""
+            match ran {
+                .Ok(cap) => {
+                    code = dene.runner.exit_code(cap.status)
+                    stdout = cap.stdout
+                    stderr = cap.stderr
+                    if cap.timed_out {
+                        stderr.push("\n[dene hammer: timed out after ${timeout_secs}s; process killed]\n")
+                    }
+                },
+                .Err(e) => {
+                    code = 1i32
+                    stdout = ""
+                    stderr = "spawn failed: ${dene.error.Error.text(e)}"
+                },
+            }
+            if code == 0i32 {
+                let intact: Result<(), dene.error.Error> = try {
+                    .Ok(dene.backend.SnapshotHandle.verify_intact(worker_val.clone())?)
+                } catch {
+                    e => .Err(e),
+                }
+                match intact {
+                    .Ok(_) => (),
+                    .Err(e) => {
+                        code = 1i32
+                        stderr.push("\nsnapshot integrity check failed: ${dene.error.Error.text(e)}\n")
+                    },
+                }
+            }
+            if code != 0i32 {
+                mark_failed(any_failed)
+                if fail_fast {
+                    dene.runner.cancel_children()
+                }
+            }
+            let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1_000_000u64
+            push_result(results, RunResult {
+                run: run_no,
+                exit_code: code,
+                duration_ms: elapsed_ms,
+                stdout,
+                stderr,
+            })
+        }
+        match worker {
+            .Some(w) => dene.backend.SnapshotHandle.destroy_if_owned(w),
+            .None => (),
+        }
+    })
+    std.sync.Shared.release_mutex_with<dene.backend.SnapshotHandle>(
+        move base_shared,
+        |move _b: dene.backend.SnapshotHandle| -> () {},
+    )
+    let mut_results: Vec<RunResult> = snapshot_results(results)
+    mut_results.sort_by { a, b => a.run.cmp(b.run) }
+    let completed: u64 = mut_results.len()
+    let passed: u64 = {
+        let p: u64 = 0u64
+        for r in mut_results.clone() {
+            if r.exit_code == 0i32 { p += 1u64 }
+        }
+        p
+    }
+    let failed: u64 = completed - passed
+    let flaky: bool = passed > 0u64 && failed > 0u64
+    let interrupted: bool = dene.state.State.interrupted()
+    let avg_ms: u64 = avg_duration_ms(mut_results.clone())
+    let final_code: i32 = if interrupted {
+        130i32
+    } else if failed == 0u64 && completed == total_runs {
+        0i32
+    } else {
+        1i32
+    }
+    if args.json {
+        let arr: Vec<std.json.Value> = []
+        for r in mut_results.clone() {
+            if r.exit_code != 0i32 {
+                let obj: std.json.Value = dene.json.object_new()
+                obj = dene.json.set(obj, "run", std.json.Value.from_u64(r.run))
+                obj = dene.json.set(obj, "exit_code", std.json.Value.from_i64(r.exit_code.to_i64()))
+                obj = dene.json.set(obj, "duration_ms", std.json.Value.from_u64(r.duration_ms))
+                obj = dene.json.set(obj, "stdout", .Str { value: r.stdout.clone() })
+                obj = dene.json.set(obj, "stderr", .Str { value: r.stderr.clone() })
+                arr.push(obj)
+            }
+        }
+        let root: std.json.Value = dene.runner.envelope_map("hammer", final_code == 0i32, final_code)
+        root = dene.json.set(root, "runs", std.json.Value.from_u64(total_runs))
+        root = dene.json.set(root, "completed", std.json.Value.from_u64(completed))
+        root = dene.json.set(root, "passed", std.json.Value.from_u64(passed))
+        root = dene.json.set(root, "failed", std.json.Value.from_u64(failed))
+        root = dene.json.set(root, "flaky", .Bool { value: flaky })
+        root = dene.json.set(root, "deterministic_failure", .Bool { value: passed == 0u64 && !interrupted })
+        root = dene.json.set(root, "interrupted", .Bool { value: interrupted })
+        root = dene.json.set(root, "avg_duration_ms", std.json.Value.from_u64(avg_ms))
+        root = dene.json.set(root, "results", dene.json.list_from(arr))
+        dene.ui.print_line(dene.json.encode(root))
+    } else if interrupted {
+        dene.ui.print_line("${dene.ui.yellow("⚠")} Interrupted: ${completed}/${total_runs} runs completed.")
+    } else if passed == completed && completed > 0u64 {
+        dene.ui.print_line("${dene.ui.green("✔")} Deterministic: ${passed}/${total_runs} runs passed (avg ${avg_ms}ms).")
+    } else if flaky {
+        let rate_x10: u64 = if completed > 0u64 { failed * 1000u64 / completed } else { 0u64 }
+        let whole: u64 = rate_x10 / 10u64
+        let frac: u64 = rate_x10 % 10u64
+        dene.ui.print_line("${dene.ui.yellow("⚠")} FLAKY DETECTED: ${passed} passed, ${failed} failed (${whole}.${frac}% failure rate).")
+    } else {
+        dene.ui.print_line("${dene.ui.red("✖")} Deterministic failure: 0/${total_runs} runs passed.")
+    }
+    if !args.json && !interrupted {
+        let first_fail: Option<RunResult> = .None
+        for r in mut_results.clone() {
+            if r.exit_code != 0i32 {
+                first_fail = .Some(r.clone())
+                break
+            }
+        }
+        match first_fail {
+            .Some(first) => {
+                dene.ui.print_line("First failing run (run ${first.run}, exit code ${first.exit_code}):")
+                dene.ui.print_raw(first.stdout)
+                dene.ui.print_raw(first.stderr)
+                if first.stdout.len() > 0u64 && !first.stdout.ends_with("\n") {
+                    dene.ui.print_line("")
+                }
+                if first.stderr.len() > 0u64 && !first.stderr.ends_with("\n") {
+                    dene.ui.print_line("")
+                }
+            },
+            .None => (),
+        }
+        if completed < total_runs {
+            dene.ui.print_line("(stopped early: ${completed}/${total_runs} runs completed, --fail-fast)")
+        }
+    }
+    std.sync.Shared.release_atomic<u64>(move next)
+    std.sync.Shared.release_atomic<u64>(move any_failed)
+    std.sync.Shared.release_mutex<Vec<RunResult>>(move results)
+    final_code
+}

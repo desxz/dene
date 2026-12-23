@@ -1,0 +1,34 @@
+test "standard_test_vectors" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fix = dene.test_support.fixture("sha-vec")
+        let p = fix.p.clone()
+        let cases: Vec<(Vec<u8>, str)> = [
+            ([], "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            ([97u8, 98u8, 99u8], "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            (std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"),
+        ]
+        for pair in cases {
+            let (data, expected) = pair
+            dene.test_support.write_bytes(p, "f.bin", data)?
+            assert dene.sha256.hash_file_hex(dene.paths.join(p.dir, "f.bin")) == .Some(expected.clone())
+        }
+        let huge: Vec<u8> = []
+        for _ in 0..1_000_000u64 { huge.push(97u8) }
+        dene.test_support.write_bytes(p.clone(), "f.bin", huge)?
+        assert dene.sha256.hash_file_hex(dene.paths.join(p.dir.clone(), "f.bin")) == .Some("cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+        let a64: Vec<u8> = []
+        for _ in 0..64u64 { a64.push(97u8) }
+        assert dene.sha256.hash_bytes_hex(a64.view_of()) == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+    }
+}
+
+test "hash_file_errors_are_none" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fix = dene.test_support.fixture("sha-errs")
+        let p = fix.p.clone()
+        dene.test_support.write(p.clone(), "f.bin", "payload")?
+        assert dene.sha256.hash_file_hex(dene.paths.join(p.dir.clone(), "f.bin")) == .Some(dene.sha256.hash_bytes_hex(std.bytes.of_str("payload")))
+        assert dene.sha256.hash_file_hex(dene.paths.join(p.dir.clone(), "missing")) == .None
+        assert dene.sha256.hash_file_hex(p.dir.clone()) == .None
+    }
+}

@@ -1,0 +1,90 @@
+/// Host calls that `std.sys.Fs` does not expose: APFS clonefile, FIFO creation,
+/// chmod, hard links, group signals, and the effective uid.
+namespace dene.sys
+
+
+priv fn invalid_path(path: str) -> dene.error.Error {
+    dene.error.Error.Io { kind: std.sys.IoKind.Invalid, path: path.clone() }
+}
+
+pub fn clone_file_raw(src: str, dst: str) -> () needs { dene.natives.RawSys } fails { dene.error.Error } {
+    if !std.os.macos() {
+        fail dene.error.Error.Io { kind: .Other { code: std.os.ENOSYS }, path: dst.clone() }
+    }
+    provide { std.mem.Arena } {
+        let cs: std.ffi.CStr = try { std.ffi.CStr.from_str(src)? } catch { std.Malformed { .. } => fail invalid_path(src) }
+        let cd: std.ffi.CStr = try { std.ffi.CStr.from_str(dst)? } catch { std.Malformed { .. } => fail invalid_path(dst) }
+        try {
+            let _rc: i32 = provide { dene.natives.RawSys } { dene.natives.RawSys.clonefile(cs, cd, 0u32)? }
+            ()
+        } catch {
+            std.os.Errno { code } => fail dene.error.Error.io_code(code, dst),
+        }
+    }
+}
+
+pub fn mkfifo(path: str, mode: u32) -> () needs { dene.natives.RawSys } fails { dene.error.Error } {
+    provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => fail invalid_path(path) }
+        try {
+            let _rc: i32 = provide { dene.natives.RawSys } { dene.natives.RawSys.mkfifo(cp, mode)? }
+            ()
+        } catch {
+            std.os.Errno { code } => fail dene.error.Error.io_code(code, path),
+        }
+    }
+}
+
+pub fn geteuid() -> u32 needs { dene.natives.RawSys } {
+    provide { dene.natives.RawSys } { dene.natives.RawSys.geteuid() }
+}
+
+pub fn kill_raw(pid: i32, sig: i32) -> i32 needs { dene.natives.RawSys } {
+    provide { dene.natives.RawSys } { dene.natives.RawSys.kill(pid, sig) }
+}
+
+/// Signal a child's process group, falling back to the direct pid when the
+/// group is not visible yet.
+pub fn signal_group(pid: i32, sig: i32) -> () needs { dene.natives.RawSys } {
+    if pid <= 0 {
+        return
+    }
+    if kill_raw(-pid, sig) != 0 {
+        let _ = kill_raw(pid, sig)
+    }
+}
+
+pub fn chmod(path: str, mode: u32) -> () needs { dene.natives.RawSys } fails { dene.error.Error } {
+    provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => fail invalid_path(path) }
+        try {
+            let _rc: i32 = provide { dene.natives.RawSys } { dene.natives.RawSys.chmod(cp, mode)? }
+            ()
+        } catch {
+            std.os.Errno { code } => fail dene.error.Error.io_code(code, path),
+        }
+    }
+}
+
+pub fn link(from: str, to: str) -> () needs { dene.natives.RawSys } fails { dene.error.Error } {
+    provide { std.mem.Arena } {
+        let cf: std.ffi.CStr = try { std.ffi.CStr.from_str(from)? } catch { std.Malformed { .. } => fail invalid_path(from) }
+        let ct: std.ffi.CStr = try { std.ffi.CStr.from_str(to)? } catch { std.Malformed { .. } => fail invalid_path(to) }
+        try {
+            let _rc: i32 = provide { dene.natives.RawSys } { dene.natives.RawSys.link(cf, ct)? }
+            ()
+        } catch {
+            std.os.Errno { code } => fail dene.error.Error.io_code(code, to),
+        }
+    }
+}
+
+/// Link count from the host `struct stat` (std.sys.Stat omits nlink).
+pub fn nlink(path: str) -> u64 needs { std.os.Libc } fails { dene.error.Error } {
+    try {
+        let st: std.sys.CStat = std.os.lstat(path)?
+        std.sys.stat_nlink(st)
+    } catch {
+        std.os.Errno { code } => fail dene.error.Error.io_code(code, path),
+    }
+}
