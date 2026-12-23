@@ -94,11 +94,11 @@ macOS（Apple Silicon）与 Linux 的预编译二进制发布在
 
 ```sh
 # macOS（示例为 Apple Silicon；请从发布页选择你的目标平台）
-tar -xzf dene-v0.1.0-aarch64-apple-darwin.tar.gz
-sudo cp dene-v0.1.0-aarch64-apple-darwin/dene /usr/local/bin/
+tar -xzf dene-v0.2.0-aarch64-apple-darwin.tar.gz
+sudo cp dene-v0.2.0-aarch64-apple-darwin/dene /usr/local/bin/
 
 # 校验下载完整性（Linux：sha256sum -c ...）
-shasum -a 256 -c dene-v0.1.0-aarch64-apple-darwin.tar.gz.sha256
+shasum -a 256 -c dene-v0.2.0-aarch64-apple-darwin.tar.gz.sha256
 ```
 
 或使用 Blood 0.0.19 从源码构建（[安装 Blood](https://github.com/anomalyco/blood)）：

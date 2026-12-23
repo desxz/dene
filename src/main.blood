@@ -37,7 +37,7 @@ pub fn main() -> u8 {
                 0i32
             },
             .Version => {
-                dene.ui.print_line("dene 0.1.0")
+                dene.ui.print_line("dene ${dene.version.VERSION}")
                 0i32
             },
         }

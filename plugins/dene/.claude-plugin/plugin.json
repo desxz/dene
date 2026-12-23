@@ -1,6 +1,6 @@
 {
   "name": "dene",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Runs file-mutating Bash commands inside a dene Copy-on-Write snapshot so failures roll back cleanly",
   "author": {
     "name": "Murat Gun"

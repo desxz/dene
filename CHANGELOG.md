@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
 ### Fixed
 
 - `dene run --apply` no longer deletes workspace files when part of
@@ -28,13 +30,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Migrated the implementation from Rust to Blood 0.0.19. Removed the
+  Cargo/Rust source tree and ported the CLI, snapshot backends,
+  checkpoint store, agent hooks, CI runner, and MCP server to Blood
+  with a small native FFI package. All 444 original tests are
+  preserved and pass (`blood test`), `blood lint` is warning-free, and
+  the benchmark regression gate passes. Linux snapshots currently use
+  the copy fallback (`FICLONE`/OverlayFS pending); macOS keeps the APFS
+  `clonefile` path.
 - Snapshot creation on macOS clones the whole tree with one kernel
   `clonefile` (wide single-directory workspaces: 1.8 s → 0.3 s on
   the 10k-file bench); placement, line stats, byte compares, and
   run-delta capture run in parallel. A same-size edit in a 300 MB
   file's turn checkpoint drops from 1.78 s to 0.17 s (hardware
-  SHA-256 via the `sha2` crate + single-hash capture against the
-  stored hash).
+  SHA-256 + single-hash capture against the stored hash).
 - Checkpoint manifests are now v3 binary (`DENE-MF3` header: raw
   32-byte digests, tagged kinds, front-coded sorted paths, and
   delta-encoded stat fields; 1.14 MB → 0.57 MB for a 10k-file
@@ -46,17 +55,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a first 10k-file checkpoint drops from ~6.3 MiB to ~1.4 MiB actual
   disk, 1.16 s → ~0.15 s, and the store creates 10 files instead of
   10,002. Larger files and small batches keep reflink blobs; GC and
-  budget eviction cover both. Adds the pure-Rust `lz4_flex` crate.
+  budget eviction cover both. Uses Blood's LZ4 package.
 - Snapshot planning scans top-level entries in parallel and skips
   indexing `.git` (still cloned and fixup-scanned); apply's atomic
-  rename fast path no longer lstats every destination first; the
-  repeated scoped-thread pool pattern is consolidated in
-  `parallel::map_chunks`.
+  rename fast path no longer lstats every destination first; shared
+  runner parallelism uses `std.tasks.parallel_for` / `par_map`.
 - `scripts/bench.sh` strips ambient `DENE_*` knobs, waits for async
   teardown between scenarios, records actual first-checkpoint disk
   allocation, and tightens regression ceilings (including storage).
-- Windows: applying a symlink/fifo change now reports an error
-  instead of silently succeeding without writing it.
 
 ## [0.1.0] - 2026-12-13
 
@@ -85,5 +91,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   escaping-symlink neutralization, sandbox-root integrity checks,
   workflow size cap, SHA-pinned GitHub Actions.
 
-[Unreleased]: https://github.com/desxz/dene/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/desxz/dene/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/desxz/dene/releases/tag/v0.2.0
 [0.1.0]: https://github.com/desxz/dene/releases/tag/v0.1.0

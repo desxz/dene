@@ -106,11 +106,11 @@ Prebuilt binaries for macOS (Apple Silicon) and Linux are on
 
 ```sh
 # macOS (Apple Silicon shown; pick your target from the release page)
-tar -xzf dene-v0.1.0-aarch64-apple-darwin.tar.gz
-sudo cp dene-v0.1.0-aarch64-apple-darwin/dene /usr/local/bin/
+tar -xzf dene-v0.2.0-aarch64-apple-darwin.tar.gz
+sudo cp dene-v0.2.0-aarch64-apple-darwin/dene /usr/local/bin/
 
 # verify the download (Linux: sha256sum -c ...)
-shasum -a 256 -c dene-v0.1.0-aarch64-apple-darwin.tar.gz.sha256
+shasum -a 256 -c dene-v0.2.0-aarch64-apple-darwin.tar.gz.sha256
 ```
 
 Or build from source with Blood 0.0.19 ([install Blood](https://github.com/anomalyco/blood)):

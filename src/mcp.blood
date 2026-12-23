@@ -55,7 +55,7 @@ fn initialize_result(params: std.json.Value) -> std.json.Value {
     let info: std.json.Value = dene.json.object_new()
     info = dene.json.set(info, "name", .Str { value: "dene" })
     info = dene.json.set(info, "title", .Str { value: "dene — snapshot runner for coding agents" })
-    info = dene.json.set(info, "version", .Str { value: "0.1.0" })
+    info = dene.json.set(info, "version", .Str { value: dene.version.VERSION })
     let out: std.json.Value = dene.json.object_new()
     out = dene.json.set(out, "protocolVersion", .Str { value: version })
     out = dene.json.set(out, "capabilities", caps)
